@@ -6,6 +6,9 @@
 go get -u github.com/xiaoqidun/jxrgo
 ```
 
+# 应用案例
+[OFDGo](https://github.com/xiaoqidun/ofdgo)、[XPSGo](https://github.com/xiaoqidun/xpsgo)：使用 JXRGo 实现 OFD、XPS 中的图像编解码
+
 # 解码图像
 ```go
 package main

@@ -212,16 +212,25 @@ type Limits struct {
 	MaxMemoryBytes uint64
 }
 
-// DecodeOptions 指定解码并发上限、频带截断、方向策略、资源上限及兼容选项
+// Diagnostic 记录解码非标准JPEG XR封装或码流时触发的恢复警告
+// Offset为触发恢复处在输入流或文件中的字节位置，Message描述具体非标准原因与恢复方式
+type Diagnostic struct {
+	Offset  int64
+	Message string
+}
+
+// DecodeOptions 指定解码并发上限、频带截断、方向策略、资源上限及非标准警告回调
 // Workers限制并发Goroutine上限，零值按CPU核数和分块规模自动选择；KeepOrientation为真时保留原始编码方向不旋转翻转
 // Band指定全分辨率及降采样解码的频带上限，零值BandAll保留全部频带，其余值跳过或置零更高频带以支持渐进预览
 // 默认按反量化前低通系数确定高通预测方向，LegacyHighpassPrediction启用按反量化后低通系数预测的旧版模式
+// Warning为nil时严格遵循ITU-T T.832标准拒绝非标准封装与码流；非nil时对可确定的非标准容器码流长度越界及频率模式0xFF逃逸后续头执行恢复并回调通知
 type DecodeOptions struct {
 	Workers                  int
 	Limits                   Limits
 	Band                     Band
 	LegacyHighpassPrediction bool
 	KeepOrientation          bool
+	Warning                  func(Diagnostic)
 }
 
 // ProfileLevel 表示JPEG XR码流与容器声明的档次及级别对
@@ -288,7 +297,6 @@ type EncodeOptions struct {
 	Quantization             *Quantization
 	Alpha                    *PlaneOptions
 	SeparateAlpha            bool
-	MirrorSeparateAlpha      bool
 	Profiles                 []ProfileLevel
 	Resolution               *Resolution
 	ICCProfile               []byte
@@ -925,7 +933,7 @@ func (r *Raster) WriteRowNRGBA(y int, src []byte) error {
 }
 
 // WriteRowNRGBA64 将大端十六位非预乘RGBA扫描行零分配写入原生十六位非预乘无符号RGB图像
-// src长度须不少于图像宽度乘以八，字节序与image.NRGBA64.Pix一致；目标无Alpha时忽略源Alpha字；预乘、非RGB或非十六位返回ErrUnsupported
+// src长度须不少于图像宽度乘以八，字节序与image.NRGBA64.Pix一致；目标无Alpha时忽略源Alpha字节；预乘、非RGB或非十六位返回ErrUnsupported
 // 入参: y 图像行坐标, src 源大端十六位非预乘RGBA字节缓冲
 // 返回: error 参数、坐标、缓冲或格式能力错误
 func (r *Raster) WriteRowNRGBA64(y int, src []byte) error {

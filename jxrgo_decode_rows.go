@@ -374,11 +374,16 @@ func (d *Decoder) decodeRowsFullParallel(ctx context.Context, target *Raster, pl
 		if err != nil {
 			return true, err
 		}
-		_, interleaved, err := alphaState.reconstructContext(ctx)
+		alphaPrimary, interleaved, err := alphaState.reconstructContext(ctx)
 		if err != nil {
 			return true, err
 		}
-		alphaHeader, alphaPlane, alphaView = &alphaState.header, alphaState.alpha, interleaved
+		alphaHeader = &alphaState.header
+		if alphaState.alpha != nil {
+			alphaPlane, alphaView = alphaState.alpha, interleaved
+		} else {
+			alphaPlane, alphaView = &alphaState.primary, &alphaPrimary[0]
+		}
 	}
 	p := &state.primary.plane
 	if err := checkJXRPlaneComponents(p); err != nil {
@@ -765,6 +770,9 @@ func (a *jxrStripAlphaRows) copy(ctx context.Context, output *jxrRegionRowOutput
 			return fmt.Errorf("%w: JPEG XR strip alpha pairing", ErrInvalid)
 		}
 		plane := a.state.alpha
+		if plane == nil {
+			plane = &a.state.primary
+		}
 		views := plane.componentViewsStorage(&a.state.header, true, storage[:])
 		sy := (y+int(a.source.header.top))%16 + int(a.state.header.top)
 		for x := range output.width {

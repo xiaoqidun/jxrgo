@@ -56,7 +56,6 @@ type jxrSeparateTileInput struct {
 	file   jxrSeparateOutput
 	info   [2]Info
 	output [2]jxrStreamOutput
-	mirror bool
 }
 
 // encodeJXRSeparateAlpha 将颜色与透明度写入独立码流，共用输入、已编码数据和封装的容量预算
@@ -89,7 +88,7 @@ func encodeJXRSeparateAlpha(ctx context.Context, raster *Raster, options EncodeO
 	if inputWork >= limits.MaxMemoryBytes {
 		return nil, &LimitError{Resource: "separate alpha input memory", Limit: limits.MaxMemoryBytes, Required: jxrSaturatedAdd(inputWork, 1)}
 	}
-	alpha, err := newJXRAlphaRaster(ctx, raster, options.MirrorSeparateAlpha, limits.MaxMemoryBytes-inputWork, limits.MaxPixels)
+	alpha, err := newJXRAlphaRaster(ctx, raster, limits.MaxMemoryBytes-inputWork, limits.MaxPixels)
 	if err != nil {
 		return nil, err
 	}
@@ -106,7 +105,7 @@ func encodeJXRSeparateAlpha(ctx context.Context, raster *Raster, options EncodeO
 		return nil, &LimitError{Resource: "separate alpha options memory", Limit: limits.MaxMemoryBytes, Required: jxrSaturatedAdd(inputWork+alphaWork+alphaOptionsWork, 1)}
 	}
 	mainOptions := options
-	mainOptions.Format, mainOptions.SeparateAlpha, mainOptions.MirrorSeparateAlpha, mainOptions.Alpha = FormatCodestream, false, false, nil
+	mainOptions.Format, mainOptions.SeparateAlpha, mainOptions.Alpha = FormatCodestream, false, nil
 	mainOptions.Limits = limits
 	mainOptions.Limits.MaxMemoryBytes -= additional + alphaOptionsWork
 	main, mainOutput, err := makeJXREncodingPlan(ctx, &primary, &mainOptions)
@@ -139,7 +138,7 @@ func encodeJXRSeparateAlpha(ctx context.Context, raster *Raster, options EncodeO
 	if err != nil {
 		return nil, jxrPlanLimitError(err, alphaOutput.stream.maxMemory, alphaWork)
 	}
-	prepareJXRSeparateAlphaPrimary(&secondary, &alphaOutput.stream, options.MirrorSeparateAlpha)
+	prepareJXRSeparateAlphaPrimary(&secondary, &alphaOutput.stream)
 	if secondary.headerWork() >= alphaOutput.stream.maxMemory {
 		return nil, &LimitError{Resource: "separate alpha secondary plan memory", Limit: alphaOutput.stream.maxMemory, Required: jxrSaturatedAdd(secondary.headerWork(), 1)}
 	}
@@ -163,7 +162,7 @@ func encodeJXRSeparateAlpha(ctx context.Context, raster *Raster, options EncodeO
 		return nil, &LimitError{Resource: "separate alpha container metadata memory", Limit: limits.MaxMemoryBytes, Required: max(required, jxrSaturatedAdd(nextRetained, 1))}
 	}
 	retained = nextRetained
-	c := jxrContainer{width: main.header.width, height: main.header.height, format: format, pixelFormat: identifier, transform: uint32(main.header.transform), image: codedPrimary, alpha: codedAlpha, profiles: main.profiles, imageBands: uint32(main.primary.bands), alphaBands: uint32(secondary.alpha.bands)}
+	c := jxrContainer{width: main.header.width, height: main.header.height, format: format, pixelFormat: identifier, transform: uint32(main.header.transform), image: codedPrimary, alpha: codedAlpha, profiles: main.profiles, imageBands: uint32(main.primary.bands), alphaBands: uint32(secondary.primary.bands)}
 	c.setInfoMetadata(jxrWithContainerMetadata(raster.info, &options))
 	w := newJXRBitWriter(ctx, mainOutput.stream.maxBytes, limits.MaxMemoryBytes-retained)
 	writeJXRContainer(&w, &c, limits.MaxPixels)
@@ -173,10 +172,10 @@ func encodeJXRSeparateAlpha(ctx context.Context, raster *Raster, options EncodeO
 	return w.data, ctx.Err()
 }
 
-// newJXRAlphaRaster 创建标准独立透明度的辅助主图及透明度，十位格式采用RGB输出及单分量内部主平面
-// 入参: ctx Context, raster 原始图像, mirror 是否向辅助主平面复制样本, maxMemory 新图像字节上限, maxPixels 像素上限
-// 返回: *Raster 占位主图及透明度, error 参数、资源或取消错误
-func newJXRAlphaRaster(ctx context.Context, raster *Raster, mirror bool, maxMemory, maxPixels uint64) (*Raster, error) {
+// newJXRAlphaRaster 创建标准单平面独立透明度光栅，十位格式采用RGB输出及单分量内部主平面
+// 入参: ctx Context, raster 原始图像, maxMemory 新图像字节上限, maxPixels 像素上限
+// 返回: *Raster 单平面独立透明度光栅, error 参数、资源或取消错误
+func newJXRAlphaRaster(ctx context.Context, raster *Raster, maxMemory, maxPixels uint64) (*Raster, error) {
 	component, err := raster.component(raster.info.Channels)
 	if err != nil {
 		return nil, err
@@ -186,42 +185,33 @@ func newJXRAlphaRaster(ctx context.Context, raster *Raster, mirror bool, maxMemo
 	if err != nil {
 		return nil, err
 	}
-	if err := copyJXRComponentRect(ctx, &output.planes[info.Channels], component, component.info.Bounds.Min.X, component.info.Bounds.Min.Y, info.Bounds.Dx(), info.Bounds.Dy()); err != nil {
+	if err := copyJXRComponentRect(ctx, &output.planes[0], component, component.info.Bounds.Min.X, component.info.Bounds.Min.Y, info.Bounds.Dx(), info.Bounds.Dy()); err != nil {
 		return nil, err
 	}
-	if mirror {
-		srcPlane := &output.planes[info.Channels]
+	if info.Channels > 1 {
+		srcPlane := &output.planes[0]
 		width, height := info.Bounds.Dx(), info.Bounds.Dy()
-		for index := range info.Channels {
+		for index := 1; index < info.Channels; index++ {
 			dstPlane := &output.planes[index]
-			if srcPlane.words != nil {
-				for y := range height {
-					if err := ctx.Err(); err != nil {
-						return nil, err
-					}
-					copy(dstPlane.words[y*width:(y+1)*width], srcPlane.words[y*width:(y+1)*width])
+			for y := range height {
+				if err := ctx.Err(); err != nil {
+					return nil, err
 				}
-			} else {
-				for y := range height {
-					if err := ctx.Err(); err != nil {
-						return nil, err
-					}
-					copy(dstPlane.values[y*width:(y+1)*width], srcPlane.values[y*width:(y+1)*width])
-				}
+				copy(dstPlane.values[y*width:(y+1)*width], srcPlane.values[y*width:(y+1)*width])
 			}
 		}
 	}
 	return output, ctx.Err()
 }
 
-// jxrAlphaRasterInfo 共用独立透明度及其辅助主平面的原生描述，十位输出采用标准RGB格式
+// jxrAlphaRasterInfo 共用单平面独立透明度的原生描述，十位输出采用标准RGB格式
 // 入参: bounds 显示方向原生范围, component 透明度原生分量描述
-// 返回: Info 辅助码流的原生描述，不包含或伪造样本存储
+// 返回: Info 独立透明度码流的原生描述，不包含或伪造样本存储
 func jxrAlphaRasterInfo(bounds image.Rectangle, component ComponentInfo) Info {
-	info := Info{Bounds: bounds, Channels: 1, ColorSpace: ColorGray, Alpha: true, Components: []ComponentInfo{component, component}}
+	info := Info{Bounds: bounds, Channels: 1, ColorSpace: ColorGray, Components: []ComponentInfo{component}}
 	if component.Precision == 10 {
 		info.Channels, info.ColorSpace = 3, ColorRGB
-		info.Components = []ComponentInfo{component, component, component, component}
+		info.Components = []ComponentInfo{component, component, component}
 	}
 	return info
 }
@@ -233,9 +223,9 @@ func jxrHeaderWindow(h *jxrHeader) *WindowMargins {
 	return &WindowMargins{Top: uint8(h.top), Left: uint8(h.left), Bottom: uint8(h.bottom), Right: uint8(h.right)}
 }
 
-// jxrSeparateAlphaOptions 在预算内快照独立透明度，同步展开质量预设，默认逐组继承主平面首分量及完整宏块索引
+// jxrSeparateAlphaOptions 在预算内快照独立透明度单平面编码选项，同步展开质量预设，默认逐组继承主平面首分量及完整宏块索引
 // 入参: ctx Context, o 原始文件编码选项, maximum 原配置与独占副本的共同容量上限
-// 返回: EncodeOptions 独立透明度选项, uint64 原配置与副本的保守常驻容量, error 资源或取消错误
+// 返回: EncodeOptions 独立透明度单平面选项, uint64 原配置与副本的保守常驻容量, error 资源或取消错误
 func jxrSeparateAlphaOptions(ctx context.Context, o EncodeOptions, maximum uint64) (EncodeOptions, uint64, error) {
 	alphaLossy := o.Lossy || o.Quality > 0 && o.Quality < 100
 	p := PlaneOptions{Band: o.Band, Scaled: o.Scaled, Shift: o.Shift, Float: o.Float}
@@ -259,6 +249,11 @@ func jxrSeparateAlphaOptions(ctx context.Context, o EncodeOptions, maximum uint6
 			q = jxrQualityQuantization(o.Quality)
 		}
 	}
+	if !first && q != nil {
+		if err := checkJXRAlphaQuantChannels(ctx, q); err != nil {
+			return EncodeOptions{}, 0, err
+		}
+	}
 	retained, err := jxrQuantizationWork(ctx, q, maximum)
 	if err != nil {
 		return EncodeOptions{}, 0, err
@@ -267,7 +262,6 @@ func jxrSeparateAlphaOptions(ctx context.Context, o EncodeOptions, maximum uint6
 	if err != nil {
 		return EncodeOptions{}, 0, err
 	}
-	p.Quantization = quantization
 	if p.Float != nil {
 		value := *p.Float
 		p.Float = &value
@@ -279,29 +273,67 @@ func jxrSeparateAlphaOptions(ctx context.Context, o EncodeOptions, maximum uint6
 	}
 	return EncodeOptions{Format: FormatCodestream, Layout: o.Layout, Overlap: o.Overlap, Orientation: o.Orientation, TileSize: o.TileSize,
 		HardTiles: o.HardTiles, Lossy: alphaLossy, LegacyHighpassPrediction: o.LegacyHighpassPrediction, Workers: o.Workers,
-		Band: p.Band, Trim: o.Trim, Scaled: p.Scaled, Shift: p.Shift, Float: p.Float, Alpha: &p, Window: window, MaxOutputBytes: o.MaxOutputBytes}, retained + owned, ctx.Err()
+		Band: p.Band, Trim: o.Trim, Scaled: p.Scaled, Shift: p.Shift, Float: p.Float, Quantization: quantization, Window: window, MaxOutputBytes: o.MaxOutputBytes}, retained + owned, ctx.Err()
 }
 
-// prepareJXRSeparateAlphaPrimary 确定辅助主平面的灰度布局，镜像时复用透明度的编码参数和量化表
-// 入参: layout 已建立的双平面布局, output 含独占逐块量化表的输出计划, mirror 是否采用同一透明度编码参数
-func prepareJXRSeparateAlphaPrimary(layout *jxrStream, output *jxrStreamOutput, mirror bool) {
-	if mirror {
-		layout.primary = *layout.alpha
-		for index := range output.tiles {
-			output.tiles[index].quant[0] = output.tiles[index].quant[1]
-		}
-		return
+// checkJXRAlphaQuantChannels 校验显式透明度量化配置的所有向量分量数不超过单通道
+// 入参: ctx Context, q 透明度量化配置
+// 返回: error 分量数错误或取消错误
+func checkJXRAlphaQuantChannels(ctx context.Context, q *Quantization) error {
+	if len(q.DC) > 1 || len(q.Lowpass) > 1 || len(q.Highpass) > 1 {
+		return fmt.Errorf("%w: encode alpha quantization component count", ErrInvalid)
 	}
+	for index, tile := range q.Tiles {
+		if index&1023 == 0 {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+		}
+		if len(tile.DC) > 1 {
+			return fmt.Errorf("%w: encode alpha tile quantization component count", ErrInvalid)
+		}
+		for _, groups := range [2][][]uint8{tile.Lowpass, tile.Highpass} {
+			for _, values := range groups {
+				if len(values) > 1 {
+					return fmt.Errorf("%w: encode alpha tile quantization component count", ErrInvalid)
+				}
+			}
+		}
+	}
+	return ctx.Err()
+}
+
+// prepareJXRSeparateAlphaPrimary 将十位独立透明度码流的内部主平面收缩为单分量灰度并保留单通道量化配置
+// 入参: layout 已建立的独立透明度单平面布局, output 含独占逐块量化表的输出计划
+func prepareJXRSeparateAlphaPrimary(layout *jxrStream, output *jxrStreamOutput) {
 	if layout.header.depth != 9 {
 		return
 	}
 	layout.primary.color, layout.primary.channels = 0, 1
-	layout.primary.dcQuant, layout.primary.lpQuant, layout.primary.hpQuant = nil, nil, nil
-	layout.primary.dcUniform, layout.primary.lpUniform, layout.primary.hpUniform = true, true, true
+	if len(layout.primary.dcQuant) > 1 {
+		layout.primary.dcQuant = layout.primary.dcQuant[:1:1]
+	}
+	if len(layout.primary.lpQuant) > 1 {
+		layout.primary.lpQuant = layout.primary.lpQuant[:1:1]
+	}
+	if len(layout.primary.hpQuant) > 1 {
+		layout.primary.hpQuant = layout.primary.hpQuant[:1:1]
+	}
 	for index := range output.tiles {
 		q := &output.tiles[index].quant[0]
-		q.dc, q.lp[0], q.hp[0] = q.dc[:1], q.lp[0][:1], q.hp[0][:1]
-		q.dc[0], q.lp[0][0], q.hp[0][0] = 0, 0, 0
+		if len(q.dc) > 1 {
+			q.dc = q.dc[:1:1]
+		}
+		for g := range q.lp {
+			if len(q.lp[g]) > 1 {
+				q.lp[g] = q.lp[g][:1:1]
+			}
+		}
+		for g := range q.hp {
+			if len(q.hp[g]) > 1 {
+				q.hp[g] = q.hp[g][:1:1]
+			}
+		}
 	}
 }
 
@@ -396,7 +428,7 @@ func encodeJXRSeparateRowsPreparedAt(ctx context.Context, w io.WriteSeeker, info
 		}
 		selected := input.output[index]
 		selected.maxBytes, selected.rowOrder = maximum, true
-		return encodeJXRProjectedTilesTo(ctx, w, input.file.info, input.info[index], &input.file.layout[index], selected, source.load, index == 1, input.mirror)
+		return encodeJXRProjectedTilesTo(ctx, w, input.file.info, input.info[index], &input.file.layout[index], selected, source.load, index == 1)
 	})
 }
 
@@ -493,7 +525,7 @@ func readJXRAlphaRowStorage(ctx context.Context, source io.Reader, target []byte
 	return ctx.Err()
 }
 
-// makeJXRSeparateInput 在共用预算内建立主图视图和完整透明度副本，保留标准辅助主平面
+// makeJXRSeparateInput 在共用预算内建立主图视图和标准单平面独立透明度副本
 // 入参: ctx Context, raster 原生图像, options 已校验文件选项
 // 返回: jxrSeparateInput 常驻输入和编码计划, error 参数、能力、资源或取消错误
 func makeJXRSeparateInput(ctx context.Context, raster *Raster, options EncodeOptions) (jxrSeparateInput, error) {
@@ -521,7 +553,7 @@ func makeJXRSeparateInput(ctx context.Context, raster *Raster, options EncodeOpt
 	result.primary = *raster
 	result.primary.info.Alpha, result.primary.info.Premultiplied, result.primary.info.PixelFormat = false, false, ""
 	result.primary.info.Components = result.primary.info.Components[:raster.info.Channels:raster.info.Channels]
-	result.alpha, err = newJXRAlphaRaster(ctx, raster, options.MirrorSeparateAlpha, limits.MaxMemoryBytes-result.working, limits.MaxPixels)
+	result.alpha, err = newJXRAlphaRaster(ctx, raster, limits.MaxMemoryBytes-result.working, limits.MaxPixels)
 	if err != nil {
 		return result, err
 	}
@@ -534,7 +566,7 @@ func makeJXRSeparateInput(ctx context.Context, raster *Raster, options EncodeOpt
 	}
 	result.working += alphaWork
 	mainOptions := options
-	mainOptions.Format, mainOptions.SeparateAlpha, mainOptions.MirrorSeparateAlpha, mainOptions.Alpha = FormatCodestream, false, false, nil
+	mainOptions.Format, mainOptions.SeparateAlpha, mainOptions.Alpha = FormatCodestream, false, nil
 	alphaOptions, alphaOptionsWork, err := jxrSeparateAlphaOptions(ctx, options, limits.MaxMemoryBytes-result.working)
 	if err != nil {
 		return result, err
@@ -560,7 +592,7 @@ func makeJXRSeparateInput(ctx context.Context, raster *Raster, options EncodeOpt
 			return result, jxrPlanLimitError(err, output.stream.maxMemory, sourceWork)
 		}
 		if index == 1 {
-			prepareJXRSeparateAlphaPrimary(&layout, &output.stream, options.MirrorSeparateAlpha)
+			prepareJXRSeparateAlphaPrimary(&layout, &output.stream)
 		}
 		settingsWork, err := output.stream.tileWork(ctx, limits.MaxMemoryBytes-result.working)
 		if err != nil {
@@ -711,7 +743,7 @@ func patchJXRSeparateAlphaFields(ctx context.Context, w io.WriteSeeker, delta ui
 // 返回: jxrSeparateTileInput 两个真实码流的布局, error 参数、能力、资源或取消错误
 func makeJXRSeparateTileInput(ctx context.Context, info Info, options EncodeOptions, retained uint64) (jxrSeparateTileInput, error) {
 	options = jxrResolveEncodeOptions(options)
-	result := jxrSeparateTileInput{mirror: options.MirrorSeparateAlpha}
+	var result jxrSeparateTileInput
 	if !info.Alpha || info.Channels < 1 || len(info.Components) != info.Channels+1 {
 		return result, fmt.Errorf("%w: separate tile alpha source components", ErrInvalid)
 	}
@@ -725,7 +757,7 @@ func makeJXRSeparateTileInput(ctx context.Context, info Info, options EncodeOpti
 	result.info[0].Components = result.info[0].Components[:info.Channels:info.Channels]
 	result.info[1] = jxrAlphaRasterInfo(info.Bounds, info.Components[info.Channels])
 	mainOptions := options
-	mainOptions.Format, mainOptions.SeparateAlpha, mainOptions.MirrorSeparateAlpha, mainOptions.Alpha = FormatCodestream, false, false, nil
+	mainOptions.Format, mainOptions.SeparateAlpha, mainOptions.Alpha = FormatCodestream, false, nil
 	alphaOptions, alphaOptionsWork, err := jxrSeparateAlphaOptions(ctx, options, limits.MaxMemoryBytes-working)
 	if err != nil {
 		return result, err
@@ -748,7 +780,7 @@ func makeJXRSeparateTileInput(ctx context.Context, info Info, options EncodeOpti
 			return result, jxrPlanLimitError(err, limits.MaxMemoryBytes, working)
 		}
 		if index == 1 {
-			prepareJXRSeparateAlphaPrimary(&layout, &output.stream, options.MirrorSeparateAlpha)
+			prepareJXRSeparateAlphaPrimary(&layout, &output.stream)
 		}
 		settingsWork, err := output.stream.tileWork(ctx, limits.MaxMemoryBytes-working)
 		if err != nil {
@@ -789,14 +821,14 @@ func writeJXRSeparateTileAt(ctx context.Context, w io.WriteSeeker, input *jxrSep
 	return writeJXRSeparatePacketsAt(ctx, w, input.file, directory, func(index int, maximum uint64) error {
 		selected := input.output[index]
 		selected.maxBytes = maximum
-		return encodeJXRProjectedTilesTo(ctx, w, input.file.info, input.info[index], &input.file.layout[index], selected, read, index == 1, input.mirror)
+		return encodeJXRProjectedTilesTo(ctx, w, input.file.info, input.info[index], &input.file.layout[index], selected, read, index == 1)
 	})
 }
 
 // encodeJXRProjectedTilesTo 保留有界原始块供回调写入，再只复制当前码流需要的颜色或透明度
-// 入参: ctx Context, w 当前码流输出, original 回调原生描述, coded 当前码流原生描述, source 完整头部, options 除全局元数据外的额度, read 稳定提供器, alpha 是否只提取透明度, mirror 是否向辅助主平面复制透明度
+// 入参: ctx Context, w 当前码流输出, original 回调原生描述, coded 当前码流原生描述, source 完整头部, options 除全局元数据外的额度, read 稳定提供器, alpha 是否只提取透明度
 // 返回: error 原生网格、容量、样本、提供器、取消或I/O错误
-func encodeJXRProjectedTilesTo(ctx context.Context, w io.WriteSeeker, original, coded Info, source *jxrStream, options jxrStreamOutput, read RasterTileReader, alpha, mirror bool) error {
+func encodeJXRProjectedTilesTo(ctx context.Context, w io.WriteSeeker, original, coded Info, source *jxrStream, options jxrStreamOutput, read RasterTileReader, alpha bool) error {
 	tiles := (len(source.header.columns) - 1) * (len(source.header.rows) - 1)
 	var largest jxrHardTileInput
 	for tile := range tiles {
@@ -855,9 +887,6 @@ func encodeJXRProjectedTilesTo(ctx context.Context, w io.WriteSeeker, original, 
 		for index := range local.info.Components {
 			from := index
 			if alpha {
-				if index != coded.Channels && !mirror {
-					continue
-				}
 				from = original.Channels
 			}
 			src, dst := &raw.planes[from], &local.planes[index]

@@ -303,17 +303,6 @@ func (d *jxrDirectory) jxrNumber(tag uint16, required bool, fallback uint32) (ui
 	}
 }
 
-// jxrStreamMin 按给定最小长度检查码流或无压缩像素数据的文件范围
-// 入参: offsetTag 偏移标签, countTag 长度标签, remainder 是否允许零长度延伸, minSize 最小字节数
-// 返回: []byte 数据视图, bool 是否由零长度延伸至文件末尾, error 范围或资源错误
-func (d *jxrDirectory) jxrStreamMin(offsetTag, countTag uint16, remainder bool, minSize uint64) ([]byte, bool, error) {
-	offset, size, usedRemainder, err := d.jxrStreamRangeMin(offsetTag, countTag, remainder, minSize)
-	if err != nil {
-		return nil, false, err
-	}
-	return d.data[offset : offset+size], usedRemainder, nil
-}
-
 // jxrStreamRangeMin 按给定最小长度校验完整文件中的码流或无压缩数据范围
 // 入参: offsetTag 偏移标签, countTag 长度标签, remainder 是否允许零长度延伸, minSize 最小字节数
 // 返回: uint64 全文件偏移, uint64 数据长度, bool 是否零长度延伸, error 范围或资源错误
@@ -329,11 +318,20 @@ func (d *jxrDirectory) jxrStreamRangeMin(offsetTag, countTag uint16, remainder b
 	if uint64(offset) > d.dataSize() {
 		return 0, 0, false, fmt.Errorf("%w: JPEG XR codestream offset", ErrInvalid)
 	}
+	available := d.dataSize() - uint64(offset)
 	size, usedRemainder := uint64(count), false
 	if count == 0 && remainder {
-		size, usedRemainder = d.dataSize()-uint64(offset), true
+		size, usedRemainder = available, true
 	}
-	if size < minSize || size > d.dataSize()-uint64(offset) {
+	if size > available && available >= minSize && d.parser.canRecover() {
+		diagOffset := uint64(offset)
+		if d.input != nil {
+			diagOffset += d.input.base
+		}
+		d.parser.addWarning(int64(diagOffset), fmt.Sprintf("JPEG XR container tag 0x%04X byte count %d exceeds available %d, truncated", countTag, size, available))
+		size = available
+	}
+	if size < minSize || size > available {
 		return 0, 0, false, fmt.Errorf("%w: JPEG XR codestream size", ErrInvalid)
 	}
 	return uint64(offset), size, usedRemainder, nil
@@ -341,20 +339,19 @@ func (d *jxrDirectory) jxrStreamRangeMin(offsetTag, countTag uint16, remainder b
 
 // jxrStreamViewMin 取得零复制切片或独立有界随机视图，分配固定窗前检查共用预算
 // 入参: offsetTag 偏移标签, countTag 长度标签, remainder 是否允许延伸至文件末尾, minSize 最小字节数
-// 返回: []byte 可选切片, *jxrReaderAt 可选随机视图, bool 是否零长度延伸, error 范围、资源或读取错误
-func (d *jxrDirectory) jxrStreamViewMin(offsetTag, countTag uint16, remainder bool, minSize uint64) ([]byte, *jxrReaderAt, bool, error) {
-	if d.input == nil {
-		data, usedRemainder, err := d.jxrStreamMin(offsetTag, countTag, remainder, minSize)
-		return data, nil, usedRemainder, err
-	}
+// 返回: []byte 可选切片, *jxrReaderAt 可选随机视图, uint64 全文件偏移, bool 是否零长度延伸, error 范围、资源或读取错误
+func (d *jxrDirectory) jxrStreamViewMin(offsetTag, countTag uint16, remainder bool, minSize uint64) ([]byte, *jxrReaderAt, uint64, bool, error) {
 	offset, size, usedRemainder, err := d.jxrStreamRangeMin(offsetTag, countTag, remainder, minSize)
 	if err != nil {
-		return nil, nil, false, err
+		return nil, nil, 0, false, err
+	}
+	if d.input == nil {
+		return d.data[offset : offset+size], nil, offset, usedRemainder, nil
 	}
 	if err := d.parser.reserve(jxrReaderAtWork); err != nil {
-		return nil, nil, false, err
+		return nil, nil, 0, false, err
 	}
-	return nil, &jxrReaderAt{source: d.input.source, ctx: d.input.ctx, base: d.input.base + offset, size: size}, usedRemainder, nil
+	return nil, &jxrReaderAt{source: d.input.source, ctx: d.input.ctx, base: d.input.base + offset, size: size}, d.input.base + offset, usedRemainder, nil
 }
 
 // container 在共享解析预算内读取首个图像的元数据及码流范围，常规切片输入下不复制码流字节，Sub-IFD与描述标签独立解析
@@ -374,6 +371,7 @@ func (parser *jxrParser) container(data []byte, maxPixels uint64) (jxrContainer,
 func (parser *jxrParser) directoryContainer(d *jxrDirectory, maxPixels uint64) (jxrContainer, error) {
 	c := jxrContainer{dpi: Resolution{96, 96}, missingBandTags: jxrMissingImageBandTag | jxrMissingAlphaBandTag}
 	d.parser = parser
+	parser.imageOffset, parser.alphaOffset = 0, 0
 	if err := parser.reserve(512); err != nil {
 		return c, err
 	}
@@ -444,7 +442,7 @@ func (parser *jxrParser) directoryContainer(d *jxrDirectory, maxPixels uint64) (
 	if c.uncompressed {
 		minStreamSize = 1
 	}
-	c.image, c.imageInput, c.imageRemainder, err = d.jxrStreamViewMin(0xbcc0, 0xbcc1, true, minStreamSize)
+	c.image, c.imageInput, parser.imageOffset, c.imageRemainder, err = d.jxrStreamViewMin(0xbcc0, 0xbcc1, true, minStreamSize)
 	if err != nil {
 		return c, err
 	}
@@ -460,7 +458,7 @@ func (parser *jxrParser) directoryContainer(d *jxrDirectory, maxPixels uint64) (
 		return c, fmt.Errorf("%w: JPEG XR separate alpha fields", ErrInvalid)
 	}
 	if alphaOffset != nil {
-		c.alpha, c.alphaInput, _, err = d.jxrStreamViewMin(0xbcc2, 0xbcc3, false, minStreamSize)
+		c.alpha, c.alphaInput, parser.alphaOffset, _, err = d.jxrStreamViewMin(0xbcc2, 0xbcc3, false, minStreamSize)
 		if err != nil {
 			return c, err
 		}
@@ -1358,7 +1356,7 @@ func writeJXRContainerBytes(b *jxrBitWriter, c *jxrContainer, prefix, separate b
 	fields[count] = jxrOutputField{tag: 0xbc01, typ: 1, count: 16, data: c.pixelFormat[:]}
 	count++
 	if c.transform != 0 {
-		fields[count] = jxrOutputField{tag: 0xbc02, typ: 1, count: 1, value: c.transform}
+		fields[count] = jxrOutputField{tag: 0xbc02, typ: 4, count: 1, value: c.transform}
 		count++
 	}
 	if c.uncompressed {
@@ -1682,24 +1680,11 @@ func newDecoderAt(ctx context.Context, r io.ReaderAt, size int64, opts *DecodeOp
 	if r == nil || size < 8 {
 		return nil, fmt.Errorf("%w: JPEG XR random input", ErrInvalid)
 	}
-	limits := DefaultLimits()
-	workers := 0
-	band := BandAll
-	legacyHighpass := false
-	keepOrientation := false
-	if opts != nil {
-		if opts.Workers < 0 {
-			return nil, fmt.Errorf("%w: negative decode workers", ErrInvalid)
-		}
-		if opts.Band > BandDC {
-			return nil, fmt.Errorf("%w: decode band", ErrInvalid)
-		}
-		limits = opts.Limits.normalized()
-		workers = opts.Workers
-		band = opts.Band
-		legacyHighpass = opts.LegacyHighpassPrediction
-		keepOrientation = opts.KeepOrientation
+	resolved, warning, err := parseJXRDecodeOptions(opts)
+	if err != nil {
+		return nil, err
 	}
+	limits := resolved.Limits
 	if uint64(size) > limits.MaxInputBytes {
 		return nil, &LimitError{Resource: "JPEG XR random input bytes", Limit: limits.MaxInputBytes, Required: uint64(size)}
 	}
@@ -1709,7 +1694,7 @@ func newDecoderAt(ctx context.Context, r io.ReaderAt, size int64, opts *DecodeOp
 	if limits.MaxMemoryBytes < 8 {
 		return nil, &LimitError{Resource: "JPEG XR random input memory", Limit: limits.MaxMemoryBytes, Required: 8}
 	}
-	parser := jxrParser{ctx: ctx, limit: limits.MaxMemoryBytes - 8, legacyHighpassPrediction: legacyHighpass}
+	parser := jxrParser{ctx: ctx, limit: limits.MaxMemoryBytes - 8, legacyHighpassPrediction: resolved.LegacyHighpassPrediction, warning: warning}
 	if err := parser.reserve(jxrReaderAtWork); err != nil {
 		return nil, err
 	}
@@ -1724,12 +1709,12 @@ func newDecoderAt(ctx context.Context, r io.ReaderAt, size int64, opts *DecodeOp
 		if first&255 != 1 {
 			return nil, fmt.Errorf("%w: JPEG XR file version", ErrUnsupported)
 		}
-		decoder, err := fileDecoderAt(ctx, input, &parser, limits, keepOrientation)
+		decoder, err := fileDecoderAt(ctx, input, &parser, limits, resolved.KeepOrientation)
 		if err != nil {
 			return nil, err
 		}
-		decoder.setWorkers(workers)
-		decoder.setDecodeBand(band)
+		decoder.setWorkers(resolved.Workers)
+		decoder.setDecodeBand(resolved.Band)
 		return decoder, nil
 	}
 	if err := input.copy(4, signature[4:]); err != nil {
@@ -1751,19 +1736,20 @@ func newDecoderAt(ctx context.Context, r io.ReaderAt, size int64, opts *DecodeOp
 		return nil, err
 	}
 	source := jxrCodedSource(stream, nil)
-	if keepOrientation {
+	if resolved.KeepOrientation {
 		source.container.transform = 0
 	}
 	info, err := parser.info(&source)
 	if err != nil {
 		return nil, err
 	}
-	decoder := &Decoder{data: []byte("WMPHOTO\x00"), source: source, info: info, limits: limits, legacyHighpassPrediction: legacyHighpass, keepOrientation: keepOrientation}
-	decoder.setWorkers(workers)
-	decoder.setDecodeBand(band)
+	decoder := &Decoder{data: []byte("WMPHOTO\x00"), source: source, info: info, limits: limits, legacyHighpassPrediction: resolved.LegacyHighpassPrediction, keepOrientation: resolved.KeepOrientation, warning: warning, diagnostics: parser.diagnostics}
+	decoder.setWorkers(resolved.Workers)
+	decoder.setDecodeBand(resolved.Band)
 	if err := decoder.checkInfoCopy(); err != nil {
 		return nil, err
 	}
+	parser.emitWarnings()
 	return decoder, nil
 }
 
@@ -1980,11 +1966,12 @@ func fileDecoderAt(ctx context.Context, input *jxrReaderAt, parser *jxrParser, l
 		return nil, err
 	}
 	extra := uint64(cap(container.profile)) + uint64(cap(container.exif)) + uint64(cap(container.gps)) + uint64(cap(container.xmp)) + uint64(cap(container.iptc))
-	decoder := &Decoder{data: header[:], source: source, info: info, limits: limits, fileInput: input, inputExtra: extra, legacyHighpassPrediction: parser.legacyHighpassPrediction, keepOrientation: keepOrientation}
+	decoder := &Decoder{data: header[:], source: source, info: info, limits: limits, fileInput: input, inputExtra: extra, legacyHighpassPrediction: parser.legacyHighpassPrediction, keepOrientation: keepOrientation, warning: parser.warning, diagnostics: parser.diagnostics}
 	decoder.bindInputContext(nil)
 	if err := decoder.checkInfoCopy(); err != nil {
 		return nil, err
 	}
+	parser.emitWarnings()
 	return decoder, nil
 }
 

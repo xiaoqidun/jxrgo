@@ -76,7 +76,10 @@ type jxrStream struct {
 type jxrParser struct {
 	ctx                      context.Context
 	limit, used              uint64
+	imageOffset, alphaOffset uint64
 	legacyHighpassPrediction bool
+	warning                  func(Diagnostic)
+	diagnostics              []Diagnostic
 }
 
 // jxrHeader 保存输出尺寸、宏块边界、窗口及码流控制标志
@@ -150,6 +153,37 @@ func (s *jxrStream) headerWork() uint64 {
 	return work
 }
 
+// separateAlphaPlane 返回独立透明度码流中承载透明度样本的平面
+// 返回: *jxrPlane 透明度平面
+func (s *jxrStream) separateAlphaPlane() *jxrPlane {
+	if s.alpha != nil {
+		return s.alpha
+	}
+	return &s.primary
+}
+
+// canRecover 判断当前解析器是否允许在警告模式下恢复非标准封装或码流
+// 返回: bool 是否启用可恢复诊断
+func (p *jxrParser) canRecover() bool {
+	return p != nil && p.warning != nil
+}
+
+// addWarning 暂存单条非标准恢复诊断，待当前图像头部与绑定全部校验通过后再统一发出
+// 入参: offset 触发位置字节偏移, message 警告描述
+func (p *jxrParser) addWarning(offset int64, message string) {
+	p.diagnostics = append(p.diagnostics, Diagnostic{Offset: offset, Message: message})
+}
+
+// emitWarnings 在当前图像解析及校验全部成功后按序上报已暂存的恢复诊断
+func (p *jxrParser) emitWarnings() {
+	if p.warning == nil {
+		return
+	}
+	for _, diag := range p.diagnostics {
+		p.warning(diag)
+	}
+}
+
 // stream 在共用预算内解析平面、量化、索引及声明，分配前检查容量
 // 入参: data 独立码流, maxPixels 输出像素预算
 // 返回: jxrStream 解析结果, error 数据、能力或资源错误
@@ -158,16 +192,19 @@ func (parser *jxrParser) stream(data []byte, maxPixels uint64) (jxrStream, error
 }
 
 // streamView 解析目录已校验的切片或随机码流，两个来源共用相同位语法与容量检查
-// 入参: data 可选完整码流切片, input 可选随机视图, maxPixels 输出像素预算
+// 入参: data 可选完整码流切片, input 可选随机视图, base 码流在完整输入中的起始字节偏移, maxPixels 输出像素预算
 // 返回: jxrStream 已解析码流, error 数据、读取、能力或资源错误
-func (parser *jxrParser) streamView(data []byte, input *jxrReaderAt, maxPixels uint64) (jxrStream, error) {
-	return parser.streamReader(jxrBits{data: data, input: input, parser: parser}, maxPixels)
+func (parser *jxrParser) streamView(data []byte, input *jxrReaderAt, base, maxPixels uint64) (jxrStream, error) {
+	return parser.streamReader(jxrBits{data: data, base: base, input: input, parser: parser}, maxPixels)
 }
 
 // streamReader 共用切片及随机输入解析头部、索引和平面，包边界按逻辑范围校验而不下载包数据
 // 入参: b 独立码流起点读取器, maxPixels 输出像素预算
 // 返回: jxrStream 解析结果, error 数据、读取、能力或资源错误
 func (parser *jxrParser) streamReader(b jxrBits, maxPixels uint64) (jxrStream, error) {
+	if b.input != nil {
+		b.base = b.input.base
+	}
 	s, err := parser.imageHeaders(&b, maxPixels)
 	if err != nil {
 		return s, err
@@ -230,12 +267,17 @@ func (parser *jxrParser) streamIndex(b jxrBits, s jxrStream) (jxrStream, error) 
 			s.packets[i] = value
 		}
 	}
+	subsequentOffset := b.base + b.bit/8
 	subsequent, escape := b.variableWord()
 	if b.err != nil {
 		return s, b.err
 	}
 	if escape != 0 {
-		return s, fmt.Errorf("%w: JPEG XR escaped subsequent header bytes", ErrInvalid)
+		if !(escape == 0xff && s.header.frequency && parser.canRecover()) {
+			return s, fmt.Errorf("%w: JPEG XR escaped subsequent header bytes", ErrInvalid)
+		}
+		parser.addWarning(int64(subsequentOffset), "JPEG XR frequency mode subsequent header bytes used 0xFF escape, treated as 0")
+		subsequent = 0
 	}
 	if subsequent > b.length()-b.bit/8 {
 		return s, fmt.Errorf("%w: JPEG XR subsequent header bytes", ErrInvalid)

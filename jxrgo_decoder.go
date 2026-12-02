@@ -37,6 +37,8 @@ type Decoder struct {
 	singleImage              bool
 	legacyHighpassPrediction bool
 	keepOrientation          bool
+	warning                  func(Diagnostic)
+	diagnostics              []Diagnostic
 	decodeBand               Band
 	workers                  int
 	fileInput                *jxrReaderAt
@@ -82,40 +84,26 @@ func newDecoder(ctx context.Context, r io.Reader, opts *DecodeOptions) (*Decoder
 	if r == nil {
 		return nil, fmt.Errorf("%w: nil input", ErrInvalid)
 	}
-	limits := DefaultLimits()
-	workers := 0
-	band := BandAll
-	legacyHighpass := false
-	keepOrientation := false
-	if opts != nil {
-		if opts.Workers < 0 {
-			return nil, fmt.Errorf("%w: negative decode workers", ErrInvalid)
-		}
-		if opts.Band > BandDC {
-			return nil, fmt.Errorf("%w: decode band", ErrInvalid)
-		}
-		limits = opts.Limits.normalized()
-		workers = opts.Workers
-		band = opts.Band
-		legacyHighpass = opts.LegacyHighpassPrediction
-		keepOrientation = opts.KeepOrientation
+	resolved, warning, err := parseJXRDecodeOptions(opts)
+	if err != nil {
+		return nil, err
 	}
-	data, err := readDecoderInput(&decoderInput{ctx: ctx, source: r}, limits)
+	data, err := readDecoderInput(&decoderInput{ctx: ctx, source: r}, resolved.Limits)
 	if err != nil {
 		return nil, err
 	}
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	if uint64(cap(data)) > limits.MaxMemoryBytes {
-		return nil, &LimitError{Resource: "max memory bytes", Limit: limits.MaxMemoryBytes, Required: uint64(cap(data)), Detail: "decoder retained input memory"}
+	if uint64(cap(data)) > resolved.Limits.MaxMemoryBytes {
+		return nil, &LimitError{Resource: "max memory bytes", Limit: resolved.Limits.MaxMemoryBytes, Required: uint64(cap(data)), Detail: "decoder retained input memory"}
 	}
-	parser := jxrParser{ctx: ctx, limit: limits.MaxMemoryBytes - uint64(cap(data)), legacyHighpassPrediction: legacyHighpass}
-	source, err := parser.rasterSource(data, limits.MaxPixels)
+	parser := jxrParser{ctx: ctx, limit: resolved.Limits.MaxMemoryBytes - uint64(cap(data)), legacyHighpassPrediction: resolved.LegacyHighpassPrediction, warning: warning}
+	source, err := parser.rasterSource(data, resolved.Limits.MaxPixels)
 	if err != nil {
 		return nil, err
 	}
-	if keepOrientation {
+	if resolved.KeepOrientation {
 		source.container.transform = 0
 	}
 	if err := ctx.Err(); err != nil {
@@ -126,13 +114,57 @@ func newDecoder(ctx context.Context, r io.Reader, opts *DecodeOptions) (*Decoder
 		return nil, err
 	}
 	extra := uint64(cap(source.container.exif)) + uint64(cap(source.container.gps))
-	decoder := &Decoder{data: data, source: source, limits: limits, info: info, inputExtra: extra, legacyHighpassPrediction: legacyHighpass, keepOrientation: keepOrientation}
-	decoder.setWorkers(workers)
-	decoder.setDecodeBand(band)
+	decoder := &Decoder{data: data, source: source, limits: resolved.Limits, info: info, inputExtra: extra, legacyHighpassPrediction: resolved.LegacyHighpassPrediction, keepOrientation: resolved.KeepOrientation, warning: warning, diagnostics: parser.diagnostics}
+	decoder.setWorkers(resolved.Workers)
+	decoder.setDecodeBand(resolved.Band)
 	if err := decoder.checkInfoCopy(); err != nil {
 		return nil, err
 	}
+	parser.emitWarnings()
 	return decoder, nil
+}
+
+// parseJXRDecodeOptions 校验并规范化公开解码选项，未提供时填充默认上限与全频带配置
+// 入参: opts 调用方可选解码选项
+// 返回: DecodeOptions 已规范化选项副本, func(Diagnostic) 并发安全警告回调, error 参数错误
+func parseJXRDecodeOptions(opts *DecodeOptions) (DecodeOptions, func(Diagnostic), error) {
+	if opts == nil {
+		return DecodeOptions{Limits: DefaultLimits(), Band: BandAll}, nil, nil
+	}
+	if opts.Workers < 0 {
+		return DecodeOptions{}, nil, fmt.Errorf("%w: negative decode workers", ErrInvalid)
+	}
+	if opts.Band > BandDC {
+		return DecodeOptions{}, nil, fmt.Errorf("%w: decode band", ErrInvalid)
+	}
+	resolved := *opts
+	resolved.Limits = opts.Limits.normalized()
+	return resolved, syncJXRWarning(opts.Warning), nil
+}
+
+// syncJXRWarning 包装可恢复诊断回调以支持多子解码器并发上报
+// 入参: warning 原始警告回调
+// 返回: func(Diagnostic) 并发安全的警告回调
+func syncJXRWarning(warning func(Diagnostic)) func(Diagnostic) {
+	if warning == nil {
+		return nil
+	}
+	var mu sync.Mutex
+	return func(diag Diagnostic) {
+		mu.Lock()
+		defer mu.Unlock()
+		warning(diag)
+	}
+}
+
+// emitWarnings 向当前解码器绑定的警告回调按序发送非标准恢复诊断
+func (d *Decoder) emitWarnings() {
+	if d.warning == nil {
+		return
+	}
+	for _, diag := range d.diagnostics {
+		d.warning(diag)
+	}
 }
 
 // setWorkers 将规范化后的并发上限同步至解码器及其内部图像源
@@ -278,7 +310,7 @@ func (d *Decoder) Close() error {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	d.data, d.source, d.info, d.closed = nil, jxrRasterSource{}, Info{}, true
-	d.fileInput, d.inputExtra = nil, 0
+	d.fileInput, d.inputExtra, d.diagnostics = nil, 0, nil
 	return nil
 }
 
@@ -388,7 +420,7 @@ func (parser *jxrParser) containerSource(container *jxrContainer, maxPixels uint
 	if c.uncompressed {
 		return parser.bindUncompressedSource(source)
 	}
-	source.primary, err = parser.streamView(c.image, c.imageInput, maxPixels)
+	source.primary, err = parser.streamView(c.image, c.imageInput, parser.imageOffset, maxPixels)
 	if err != nil {
 		return source, err
 	}
@@ -462,16 +494,18 @@ func (parser *jxrParser) bindContainerSource(source jxrRasterSource, maxPixels u
 		if h.alpha || !c.format.alpha {
 			return source, fmt.Errorf("%w: JPEG XR separate primary alpha layout", ErrInvalid)
 		}
-		alpha, err := parser.streamView(c.alpha, c.alphaInput, maxPixels)
+		alpha, err := parser.streamView(c.alpha, c.alphaInput, parser.alphaOffset, maxPixels)
 		if err != nil {
 			return source, err
 		}
-		if !alpha.header.alpha || alpha.alpha == nil || alpha.primary.channels != 1 || alpha.header.width != h.width || alpha.header.height != h.height ||
-			alpha.header.depth != h.depth || c.missingBandTags&jxrMissingAlphaBandTag == 0 && alpha.alpha.bands != uint8(c.alphaBands) ||
+		alphaPlane := alpha.separateAlphaPlane()
+		if alpha.header.alpha != (alpha.alpha != nil) || alpha.primary.color != 0 || alpha.primary.channels != 1 || alphaPlane.color != 0 || alphaPlane.channels != 1 ||
+			alpha.header.width != h.width || alpha.header.height != h.height ||
+			alpha.header.depth != h.depth || c.missingBandTags&jxrMissingAlphaBandTag == 0 && alphaPlane.bands != uint8(c.alphaBands) ||
 			alpha.header.premultiply && !c.format.premultiply {
 			return source, fmt.Errorf("%w: JPEG XR separate alpha stream", ErrInvalid)
 		}
-		c.alphaBands = uint32(alpha.alpha.bands)
+		c.alphaBands = uint32(alphaPlane.bands)
 		source.alpha = &alpha
 	}
 	if c.format.channels > 8 {
@@ -603,11 +637,16 @@ func (source *jxrRasterSource) decodeContext(ctx context.Context, maxPixels, max
 		if err != nil {
 			return nil, err
 		}
-		_, interleaved, err := alphaState.reconstructContext(ctx)
+		alphaPrimary, interleaved, err := alphaState.reconstructContext(ctx)
 		if err != nil {
 			return nil, err
 		}
-		alphaHeader, alphaPlane, alphaView = &alphaState.header, alphaState.alpha, interleaved
+		alphaHeader = &alphaState.header
+		if alphaState.alpha != nil {
+			alphaPlane, alphaView = alphaState.alpha, interleaved
+		} else {
+			alphaPlane, alphaView = &alphaState.primary, &alphaPrimary[0]
+		}
 	}
 	if c.format.color == 1 || c.format.color == 2 {
 		return source.decodeSubsampled(ctx, state, views, alphaView, alphaHeader, alphaPlane, maxPixels)

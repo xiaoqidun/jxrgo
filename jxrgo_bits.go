@@ -73,6 +73,7 @@ type jxrBits struct {
 	data   []byte
 	bit    uint64
 	end    uint64
+	base   uint64
 	err    error
 	parser *jxrParser
 	input  *jxrReaderAt

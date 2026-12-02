@@ -1269,9 +1269,6 @@ func checkJXREncodeOptions(o EncodeOptions) error {
 			}
 		}
 	}
-	if o.MirrorSeparateAlpha && !o.SeparateAlpha {
-		return fmt.Errorf("%w: mirrored alpha requires separate alpha", ErrInvalid)
-	}
 	if o.SeparateAlpha && o.Format == FormatCodestream {
 		return fmt.Errorf("%w: separate alpha requires a file container", ErrInvalid)
 	}
@@ -1283,7 +1280,7 @@ func checkJXREncodeOptions(o EncodeOptions) error {
 		return fmt.Errorf("%w: encode color hint", ErrInvalid)
 	}
 	if o.Uncompressed {
-		if o.Format == FormatCodestream || o.Layout != LayoutSpatial || o.Overlap != OverlapNone || o.Subsampling != SubsamplingNone || o.TileSize != (image.Point{}) || o.HardTiles || o.Lossy || o.Quality != 0 || o.LegacyHighpassPrediction || o.Band != BandAll || o.Trim != 0 || o.Scaled || o.Shift != 0 || o.Float != nil || o.Quantization != nil || o.Alpha != nil || o.MirrorSeparateAlpha || len(o.Profiles) != 0 || o.Window != nil || o.ChromaCenteringX != nil || o.ChromaCenteringY != nil {
+		if o.Format == FormatCodestream || o.Layout != LayoutSpatial || o.Overlap != OverlapNone || o.Subsampling != SubsamplingNone || o.TileSize != (image.Point{}) || o.HardTiles || o.Lossy || o.Quality != 0 || o.LegacyHighpassPrediction || o.Band != BandAll || o.Trim != 0 || o.Scaled || o.Shift != 0 || o.Float != nil || o.Quantization != nil || o.Alpha != nil || len(o.Profiles) != 0 || o.Window != nil || o.ChromaCenteringX != nil || o.ChromaCenteringY != nil {
 			return fmt.Errorf("%w: uncompressed mode conflicts with compression options", ErrInvalid)
 		}
 	}

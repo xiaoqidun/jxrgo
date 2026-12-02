@@ -409,7 +409,7 @@ func jxrICCProfileView(profile []byte) ([]byte, error) {
 		return nil, fmt.Errorf("%w: ICC profile header", ErrInvalid)
 	}
 	size := uint64(binary.BigEndian.Uint32(profile))
-	if size < 132 || size > uint64(len(profile)) || size%4 != 0 {
+	if size < 132 || size > uint64(len(profile)) {
 		return nil, fmt.Errorf("%w: ICC profile size", ErrInvalid)
 	}
 	if profile[8] != 2 && profile[8] != 4 {
@@ -753,7 +753,7 @@ func jxrReadICCCurve(data []byte) (jxrICCCurve, error) {
 	if err != nil {
 		return curve, err
 	}
-	if size != len(data) {
+	if pad := len(data) - size; pad > (-size&3) || !jxrICCZero(data[size:]) {
 		return curve, fmt.Errorf("%w: ICC tone curve extent", ErrInvalid)
 	}
 	if string(data[:4]) == "curv" {
@@ -763,7 +763,7 @@ func jxrReadICCCurve(data []byte) (jxrICCCurve, error) {
 			curve.params[0] = float64(binary.BigEndian.Uint16(data[12:])) / 256
 		case size == 16 && binary.BigEndian.Uint16(data[12:]) == 0 && binary.BigEndian.Uint16(data[14:]) == 65535:
 		case size > 14:
-			curve.table = data[12:]
+			curve.table = data[12:size]
 		}
 		return curve, nil
 	}
@@ -987,23 +987,25 @@ func jxrReadICCLegacyLUT(data []byte, channels, outputs int, target uint8, xyzIn
 		}
 	}
 	inputEnd := header + channels*inputs*precision
-	outputStart := len(data) - outputs*outEntries*precision
-	if inputEnd > outputStart {
+	outputLen := outputs * outEntries * precision
+	if inputEnd > len(data) || outputLen > len(data)-inputEnd {
 		return nil, fmt.Errorf("%w: ICC lookup table extent", ErrInvalid)
 	}
 	var points [jxrICCMaxGridAxes]byte
 	for index := range channels {
 		points[index] = data[10]
 	}
-	grid, err := jxrReadICCGrid(data[inputEnd:outputStart], points[:channels], outputs, precision)
+	grid, err := jxrReadICCGrid(data[inputEnd:len(data)-outputLen], points[:channels], outputs, precision)
 	if err != nil {
 		return nil, err
 	}
-	if len(grid.data) != outputStart-inputEnd {
+	outputStart := inputEnd + len(grid.data)
+	exactEnd := outputStart + outputLen
+	if pad := len(data) - exactEnd; pad > (-exactEnd&3) || !jxrICCZero(data[exactEnd:]) {
 		return nil, fmt.Errorf("%w: ICC lookup grid extent", ErrInvalid)
 	}
 	return &jxrICCLUT{
-		grid: grid, input: data[header:inputEnd], output: data[outputStart:],
+		grid: grid, input: data[header:inputEnd], output: data[outputStart:exactEnd],
 		inputMatrix: inputMatrix, hasMatrix: hasMatrix,
 		inputEntries: inputs, outputEntries: outEntries, outputs: outputs,
 		target: target, legacyLab: target == jxrICCTargetLab && precision == 2,

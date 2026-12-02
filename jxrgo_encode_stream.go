@@ -866,7 +866,7 @@ func writeJXRForwardTileFile(ctx context.Context, w io.Writer, input *jxrSeparat
 	}
 	encode := func(index int, destination io.WriteSeeker) error {
 		if separate {
-			return encodeJXRProjectedTilesTo(ctx, destination, input.file.info, input.info[index], &input.file.layout[index], options[index], read, index == 1, input.mirror)
+			return encodeJXRProjectedTilesTo(ctx, destination, input.file.info, input.info[index], &input.file.layout[index], options[index], read, index == 1)
 		}
 		return encodeJXRProvidedTilesTo(ctx, destination, input.info[0], &input.file.layout[0], options[0], read)
 	}
@@ -1032,10 +1032,11 @@ func makeJXRFilePrefixParts(ctx context.Context, info Info, source, alpha *jxrSt
 	c := jxrContainer{width: source.header.width, height: source.header.height, transform: uint32(source.header.transform), format: format, pixelFormat: identifier, imageBands: uint32(source.primary.bands), profiles: source.profiles}
 	c.setInfoMetadata(info)
 	if alpha != nil {
-		if !info.Alpha || source.header.alpha || !alpha.header.alpha || alpha.alpha == nil || source.header.width != alpha.header.width || source.header.height != alpha.header.height || source.header.depth != alpha.header.depth || alpha.primary.channels != 1 {
+		alphaPlane := alpha.separateAlphaPlane()
+		if !info.Alpha || source.header.alpha || alpha.header.alpha != (alpha.alpha != nil) || alpha.primary.color != 0 || alpha.primary.channels != 1 || alphaPlane.color != 0 || alphaPlane.channels != 1 || source.header.width != alpha.header.width || source.header.height != alpha.header.height || source.header.depth != alpha.header.depth {
 			return nil, jxrContainerOffsets{}, fmt.Errorf("%w: incremental separate alpha stream layout", ErrInvalid)
 		}
-		c.alphaBands = uint32(alpha.alpha.bands)
+		c.alphaBands = uint32(alphaPlane.bands)
 	}
 	exifNode, gpsNode, err := checkJXRContainerMetadataLayout(ctx, &c, maxPixels, maxMemory, alpha != nil)
 	if err != nil {

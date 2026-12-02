@@ -330,6 +330,9 @@ func (d *Decoder) decodeReducedLocked(ctx context.Context, divisor int) (*Raster
 					stream, reader, pass = source.alpha, readers[1], 1
 				}
 				component, plane := stream.primary.channels, stream.alpha
+				if source.alpha != nil && stream.alpha == nil {
+					component, plane = 0, &stream.primary
+				}
 				ax, _, err := reader.position(component, float64(stream.header.left)+visibleX, float64(stream.header.top)+visibleY)
 				if err != nil {
 					return nil, err

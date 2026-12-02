@@ -96,6 +96,7 @@ func (d *Decoder) decodeRegionLocked(ctx context.Context, region image.Rectangle
 		passes++
 		s := d.source.alpha
 		sources[1] = jxrCodedSource(*s, d.source.container.alpha)
+		sources[1].container.imageInput = d.source.container.alphaInput
 		sources[1].container.transform = 0
 		sources[1].setWorkers(d.workers)
 	}
@@ -269,11 +270,15 @@ func (source *jxrRasterSource) copyRegionTile(ctx context.Context, target *Raste
 	if err != nil {
 		return err
 	}
-	start := 0
+	start, end := 0, len(tile.info.Components)
 	if alphaOnly {
-		start = len(tile.info.Components) - 1
+		if source.container.format.alpha {
+			start = end - 1
+		} else {
+			end = 1
+		}
 	}
-	for index := start; index < len(tile.info.Components); index++ {
+	for index := start; index < end; index++ {
 		component, err := tile.component(index)
 		if err != nil {
 			return err

@@ -1419,7 +1419,7 @@ func (e *RowEncoder) finishSeparateAlpha(ctx context.Context) error {
 		e.memStage.maxMemory = selected.maxMemory
 		selected.maxMemory -= memCap
 	}
-	if err := encodeJXRProjectedTilesTo(ctx, e.stageWriter, e.separateIn.file.info, e.separateIn.info[1], &e.separateIn.file.layout[1], selected, alphaSource.load, true, e.separateIn.mirror); err != nil {
+	if err := encodeJXRProjectedTilesTo(ctx, e.stageWriter, e.separateIn.file.info, e.separateIn.info[1], &e.separateIn.file.layout[1], selected, alphaSource.load, true); err != nil {
 		return err
 	}
 	alphaEnd, err := e.stageWriter.Seek(0, io.SeekCurrent)

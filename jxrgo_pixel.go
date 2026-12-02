@@ -412,7 +412,7 @@ func jxrFloatBits(value int64, depth, mantissa, bias uint8) (uint32, error) {
 		sig ^= 1 << 23
 	}
 	if exponent > 255 {
-		return 0, fmt.Errorf("%w: JPEG XR floating-point exponent", ErrInvalid)
+		return sign<<31 | 0x7f7fffff, nil
 	}
 	return sign<<31 | uint32(exponent)<<23 | uint32(sig), nil
 }
@@ -969,7 +969,7 @@ func (s *jxrRasterSource) decodeSubsampled(ctx context.Context, state *jxrCoeffi
 				if isAlpha {
 					values[0] = alpha.at(x+int(alphaHeader.left), y+int(alphaHeader.top))
 					var codes [1]uint32
-					if _, err := jxrRasterBitsComponents(alphaHeader, &alphaPlane.plane, opacityNumber, values[:], alphaHeader.alpha, codes[:]); err != nil {
+					if _, err := jxrRasterBitsComponents(alphaHeader, &alphaPlane.plane, opacityNumber, values[:], true, codes[:]); err != nil {
 						return nil, err
 					}
 					bits = codes[0]

@@ -107,11 +107,14 @@ func (d *Decoder) ImageInfo(ctx context.Context, index int) (Info, error) {
 	if err := ctx.Err(); err != nil {
 		return Info{}, err
 	}
+	if selected != d {
+		selected.emitWarnings()
+	}
 	return info, nil
 }
 
 // ImageDecoder 按ImageCount的索引顺序创建指定图像的独立子解码器，共享底层随机读取源与只读输入
-// 子解码器继承KeepOrientation、Band、Workers及受控内存预算，支持Info、Decode、DecodeStrips、DecodeRegion、DecodeReduced与独立Close，与父解码器严格并发安全
+// 子解码器继承KeepOrientation、Band、Workers、LegacyHighpassPrediction、Warning及受控内存预算，支持Info、Decode、DecodeStrips、DecodeRegion、DecodeReduced与独立Close，与父解码器严格并发安全
 // 入参: ctx Context，nil采用Background, index 从零开始的目录序号
 // 返回: *Decoder 独立子图像解码器, error 序号、数据、资源、取消或关闭错误
 func (d *Decoder) ImageDecoder(ctx context.Context, index int) (*Decoder, error) {
@@ -131,7 +134,7 @@ func (d *Decoder) ImageDecoder(ctx context.Context, index int) (*Decoder, error)
 }
 
 // ImageDecoderWithOptions 按ImageCount的索引顺序创建指定图像的独立子解码器并允许显式覆写解码选项与独立预算
-// opts为nil时等价于ImageDecoder继承父解码器选项与剩余预算；opts非nil时为子解码器启用独立Limits、Workers、Band、KeepOrientation与LegacyHighpassPrediction，不受父第0页预算永久缩水影响
+// opts为nil时等价于ImageDecoder继承父解码器选项与剩余预算；opts非nil时为子解码器启用独立Limits、Workers、Band、KeepOrientation、LegacyHighpassPrediction与Warning，不受父第0页预算永久缩水影响
 // 入参: ctx Context，nil采用Background, index 从零开始的目录序号, opts 可选独立解码选项
 // 返回: *Decoder 独立子图像解码器, error 序号、选项、数据、资源、取消或关闭错误
 func (d *Decoder) ImageDecoderWithOptions(ctx context.Context, index int, opts *DecodeOptions) (*Decoder, error) {
@@ -141,13 +144,8 @@ func (d *Decoder) ImageDecoderWithOptions(ctx context.Context, index int, opts *
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	if opts != nil {
-		if opts.Workers < 0 {
-			return nil, wrapJXRError("Decoder.ImageDecoderWithOptions", fmt.Errorf("%w: negative decode workers", ErrInvalid))
-		}
-		if opts.Band > BandDC {
-			return nil, wrapJXRError("Decoder.ImageDecoderWithOptions", fmt.Errorf("%w: decode band", ErrInvalid))
-		}
+	if _, _, err := parseJXRDecodeOptions(opts); err != nil {
+		return nil, wrapJXRError("Decoder.ImageDecoderWithOptions", err)
 	}
 	d.mu.Lock()
 	defer d.mu.Unlock()
@@ -189,6 +187,7 @@ func (d *Decoder) decodeImageLocked(ctx context.Context, index int) (*Raster, er
 	if selected == d {
 		return d.decodeLocked(ctx, 0)
 	}
+	selected.emitWarnings()
 	return selected.decodeLocked(ctx, 0)
 }
 
@@ -378,6 +377,8 @@ func (d *Decoder) imageDecoderIndependent(ctx context.Context, index int, opts *
 		band := d.decodeBand
 		legacyHighpass := d.legacyHighpassPrediction
 		keepOrientation := d.keepOrientation
+		warning := d.warning
+		diagnostics := d.diagnostics
 		info := cloneInfo(d.info)
 		if opts == nil {
 			retained, input := d.retainedHeaderWork(), d.inputWork()
@@ -391,11 +392,28 @@ func (d *Decoder) imageDecoderIndependent(ctx context.Context, index int, opts *
 			}
 			limits.MaxMemoryBytes -= parentExtra
 		} else {
-			limits = opts.Limits.normalized()
-			workers = opts.Workers
-			band = opts.Band
-			legacyHighpass = opts.LegacyHighpassPrediction
-			keepOrientation = opts.KeepOrientation
+			resolved, optWarning, err := parseJXRDecodeOptions(opts)
+			if err != nil {
+				return nil, err
+			}
+			limits = resolved.Limits
+			workers = resolved.Workers
+			band = resolved.Band
+			legacyHighpass = resolved.LegacyHighpassPrediction
+			keepOrientation = resolved.KeepOrientation
+			warning = optWarning
+			if len(diagnostics) != 0 && warning == nil {
+				return nil, fmt.Errorf("%w: non-standard JPEG XR input", ErrInvalid)
+			}
+			if primaryInput != nil && primaryInput.size > limits.MaxInputBytes {
+				return nil, &LimitError{Resource: "JPEG XR random input bytes", Limit: limits.MaxInputBytes, Required: primaryInput.size}
+			}
+			if alphaInput != nil && alphaInput != primaryInput && alphaInput.size > limits.MaxInputBytes {
+				return nil, &LimitError{Resource: "JPEG XR random input bytes", Limit: limits.MaxInputBytes, Required: alphaInput.size}
+			}
+			if primaryInput == nil && uint64(len(d.data)) > limits.MaxInputBytes {
+				return nil, &LimitError{Resource: "max input bytes", Limit: limits.MaxInputBytes, Required: uint64(len(d.data)), Detail: "input byte budget"}
+			}
 			if keepOrientation {
 				source.container.transform = 0
 			} else {
@@ -418,12 +436,15 @@ func (d *Decoder) imageDecoderIndependent(ctx context.Context, index int, opts *
 				return nil, err
 			}
 		}
-		selected := &Decoder{data: d.data, source: source, info: info, limits: limits, singleImage: true, inputExtra: d.inputExtra, legacyHighpassPrediction: legacyHighpass, keepOrientation: keepOrientation}
+		selected := &Decoder{data: d.data, source: source, info: info, limits: limits, singleImage: true, inputExtra: d.inputExtra, legacyHighpassPrediction: legacyHighpass, keepOrientation: keepOrientation, warning: warning, diagnostics: diagnostics}
 		selected.setWorkers(workers)
 		selected.setDecodeBand(band)
 		selected.bindInputContext(nil)
 		if err := selected.checkInfoCopy(); err != nil {
 			return nil, err
+		}
+		if opts != nil {
+			selected.emitWarnings()
 		}
 		return selected, nil
 	}
@@ -439,6 +460,7 @@ func (d *Decoder) parseDirectoryDecoderWithOptions(ctx context.Context, director
 	band := d.decodeBand
 	legacyHighpass := d.legacyHighpassPrediction
 	keepOrientation := d.keepOrientation
+	warning := d.warning
 	var parserLimit uint64
 	var parentExtra uint64
 	if opts == nil {
@@ -449,17 +471,28 @@ func (d *Decoder) parseDirectoryDecoderWithOptions(ctx context.Context, director
 		parserLimit = limits.MaxMemoryBytes - input - retained
 		parentExtra = retained + (input - uint64(cap(d.data)))
 	} else {
-		limits = opts.Limits.normalized()
-		workers = opts.Workers
-		band = opts.Band
-		legacyHighpass = opts.LegacyHighpassPrediction
-		keepOrientation = opts.KeepOrientation
+		resolved, optWarning, err := parseJXRDecodeOptions(opts)
+		if err != nil {
+			return nil, err
+		}
+		limits = resolved.Limits
+		workers = resolved.Workers
+		band = resolved.Band
+		legacyHighpass = resolved.LegacyHighpassPrediction
+		keepOrientation = resolved.KeepOrientation
+		warning = optWarning
+		if d.fileInput != nil && d.fileInput.size > limits.MaxInputBytes {
+			return nil, &LimitError{Resource: "JPEG XR random input bytes", Limit: limits.MaxInputBytes, Required: d.fileInput.size}
+		}
+		if d.fileInput == nil && uint64(len(d.data)) > limits.MaxInputBytes {
+			return nil, &LimitError{Resource: "max input bytes", Limit: limits.MaxInputBytes, Required: uint64(len(d.data)), Detail: "input byte budget"}
+		}
 		if uint64(cap(d.data)) >= limits.MaxMemoryBytes {
 			return nil, &LimitError{Resource: "max memory bytes", Limit: limits.MaxMemoryBytes, Required: jxrSaturatedAdd(uint64(cap(d.data)), 1), Detail: "decoder retained input memory"}
 		}
 		parserLimit = limits.MaxMemoryBytes - uint64(cap(d.data))
 	}
-	parser := jxrParser{ctx: ctx, limit: parserLimit, legacyHighpassPrediction: legacyHighpass}
+	parser := jxrParser{ctx: ctx, limit: parserLimit, legacyHighpassPrediction: legacyHighpass, warning: warning}
 	if d.fileInput != nil {
 		d.fileInput.ctx = ctx
 		defer func() { d.fileInput.ctx = nil }()
@@ -492,7 +525,7 @@ func (d *Decoder) parseDirectoryDecoderWithOptions(ctx context.Context, director
 	if d.fileInput != nil {
 		extra += uint64(cap(container.profile)) + uint64(cap(container.xmp)) + uint64(cap(container.iptc))
 	}
-	selected := &Decoder{data: d.data, source: source, info: info, limits: limits, singleImage: independent, fileInput: fileInput, inputExtra: extra, legacyHighpassPrediction: legacyHighpass, keepOrientation: keepOrientation}
+	selected := &Decoder{data: d.data, source: source, info: info, limits: limits, singleImage: independent, fileInput: fileInput, inputExtra: extra, legacyHighpassPrediction: legacyHighpass, keepOrientation: keepOrientation, warning: warning, diagnostics: parser.diagnostics}
 	selected.setWorkers(workers)
 	selected.setDecodeBand(band)
 	selected.bindInputContext(nil)
@@ -500,6 +533,7 @@ func (d *Decoder) parseDirectoryDecoderWithOptions(ctx context.Context, director
 		if err := selected.checkInfoCopy(); err != nil {
 			return nil, err
 		}
+		selected.emitWarnings()
 	}
 	return selected, nil
 }
