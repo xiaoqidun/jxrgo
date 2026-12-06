@@ -22,6 +22,17 @@ import (
 	"math"
 )
 
+// srgbLinearWordLUT 保存以sqrt(v)均匀采样的线性转sRGB十六位标度查表，配合安全边界回退保证与math.Pow逐位一致
+var srgbLinearWordLUT = func() [4097]float64 {
+	var table [4097]float64
+	for i := range table {
+		u := float64(i) / 4096.0
+		v := u * u
+		table[i] = (1.055*math.Pow(v, 1.0/2.4) - 0.055) * 65535.0
+	}
+	return table
+}()
+
 // ColorTransform 将单个像素的原生颜色分量samples及原透明度alpha显式转换为非预乘sRGB三通道
 // samples不含透明度且保持原生数值域与预乘状态，切片仅在本次调用内有效不得保留，无透明度时alpha为一
 // 返回值仅在最终显示输出时裁剪并量化，非nil错误直接中止显示转换
@@ -681,6 +692,13 @@ func renderJXRDisplay(ctx context.Context, r *Raster, info Info, mapping jxrDisp
 			}
 			return output, nil
 		}
+		if interleaved, ok := canDisplayJXRFloat32Direct(r, info, mapping); ok {
+			output := image.NewNRGBA64(bounds)
+			if err := displayJXRFloat32Direct(ctx, r, info, mapping.linear, interleaved, output); err != nil {
+				return nil, err
+			}
+			return output, nil
+		}
 	}
 	count := info.Channels
 	if info.Alpha {
@@ -845,7 +863,11 @@ func displayJXRColor(info Info, values []float64, alpha float64, linear bool) (f
 	var red, green, blue float64
 	switch info.ColorSpace {
 	case ColorGray:
-		red, green, blue = values[0], values[0], values[0]
+		v := values[0]
+		if linear {
+			v = displayLinear(v)
+		}
+		return v, v, v
 	case ColorRGB:
 		red, green, blue = values[0], values[1], values[2]
 	case ColorCMYK, ColorCMYKDirect:
@@ -957,6 +979,176 @@ func displayJXRDirect(ctx context.Context, raster *Raster, info Info, precision 
 			return err
 		}
 		displayJXRDirectRow64(raster, info, precision, interleaved, y, width, output.Pix[y*output.Stride:y*output.Stride+width*8])
+	}
+	return ctx.Err()
+}
+
+// canDisplayJXRFloat32Direct 检查原生图像是否满足无ICC/CICP、无子采样、非预乘的32位浮点直通显示条件
+// 入参: raster 原生图像, info 图像元数据, mapping 已选显示映射
+// 返回: bool 是否为交织存储, bool 是否可走浮点直通快路径
+func canDisplayJXRFloat32Direct(raster *Raster, info Info, mapping jxrDisplayMapping) (bool, bool) {
+	if raster == nil || mapping.cicp.transfer != 0 || mapping.icc.channels != 0 || info.Premultiplied {
+		return false, false
+	}
+	bounds := info.Bounds
+	if bounds.Empty() || bounds.Min != (image.Point{}) {
+		return false, false
+	}
+	switch info.ColorSpace {
+	case ColorGray:
+		if info.Channels != 1 {
+			return false, false
+		}
+	case ColorRGB:
+		if info.Channels != 3 {
+			return false, false
+		}
+	default:
+		return false, false
+	}
+	stride := info.Channels
+	if info.Alpha {
+		stride++
+	}
+	if len(info.Components) != stride {
+		return false, false
+	}
+	for _, component := range info.Components {
+		if component.Format != SampleFloat || component.Precision != 32 || component.Inverted ||
+			component.XStep != 1 || component.YStep != 1 ||
+			jxrEffectiveOffset(component.XOffset, component.XStep, component.XPositionKnown) != 0 ||
+			jxrEffectiveOffset(component.YOffset, component.YStep, component.YPositionKnown) != 0 ||
+			component.Bounds != bounds {
+			return false, false
+		}
+	}
+	pixels := bounds.Dx() * bounds.Dy()
+	if raster.native != nil && len(raster.planes) == 0 {
+		n := raster.native
+		if n.words == nil || n.channels != info.Channels || n.alpha != info.Alpha || n.bounds != bounds || len(n.words) < pixels*stride {
+			return false, false
+		}
+		return true, true
+	}
+	if raster.native == nil && len(raster.planes) == stride {
+		for index := range stride {
+			p := &raster.planes[index]
+			if p.words == nil || p.channels != 1 || p.alpha || p.bounds != bounds || len(p.words) < pixels {
+				return false, false
+			}
+		}
+		return false, true
+	}
+	return false, false
+}
+
+// displayFloat32Word 将32位浮点编码位模式按可选线性转sRGB直接转换为十六位显示值，与通用路径逐位一致
+// 入参: bits IEEE-754单精度浮点位模式, linear 是否执行线性到sRGB转换
+// 返回: uint16 十六位显示值
+func displayFloat32Word(bits uint32, linear bool) uint16 {
+	v := float64(math.Float32frombits(bits))
+	if !(v > 0) {
+		return 0
+	}
+	if v >= 1 {
+		return 65535
+	}
+	if !linear {
+		return uint16(math.Floor(v*65535 + 0.5))
+	}
+	if v <= 0.0031308 {
+		return uint16(math.Floor((v*12.92)*65535 + 0.5))
+	}
+	scaled := math.Sqrt(v) * 4096.0
+	idx := int(scaled)
+	if idx >= 4096 {
+		return 65535
+	}
+	est := srgbLinearWordLUT[idx] + (scaled-float64(idx))*(srgbLinearWordLUT[idx+1]-srgbLinearWordLUT[idx])
+	rem := est - math.Floor(est)
+	if rem < 0.495 || rem > 0.505 {
+		return uint16(math.Floor(est + 0.5))
+	}
+	return uint16(math.Floor(displayLinear(v)*65535 + 0.5))
+}
+
+// displayJXRFloat32Direct 将32位浮点原生图像直接写入非预乘十六位标准图像缓冲区，与通用路径逐位一致
+// 入参: ctx Context, raster 原生图像, info 图像元数据, linear 是否线性转sRGB, interleaved 是否交织存储, output 目标标准图像
+// 返回: error 取消错误
+func displayJXRFloat32Direct(ctx context.Context, raster *Raster, info Info, linear, interleaved bool, output *image.NRGBA64) error {
+	width, height := output.Rect.Dx(), output.Rect.Dy()
+	if width == 0 || height == 0 {
+		return ctx.Err()
+	}
+	for y := range height {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		rowBase := y * width
+		dst := output.Pix[y*output.Stride : y*output.Stride+width*8]
+		if info.ColorSpace == ColorGray {
+			var g0, a0 []uint32
+			step := 1
+			if interleaved {
+				if info.Alpha {
+					step = 2
+				}
+				src := raster.native.words[rowBase*step : (rowBase+width)*step]
+				g0 = src
+				if info.Alpha {
+					a0 = src[1:]
+				}
+			} else {
+				g0 = raster.planes[0].words[rowBase : rowBase+width]
+				if info.Alpha {
+					a0 = raster.planes[1].words[rowBase : rowBase+width]
+				}
+			}
+			for x := range width {
+				si, di := x*step, x*8
+				gw := displayFloat32Word(g0[si], linear)
+				gh, gl := byte(gw>>8), byte(gw)
+				ah, al := byte(0xff), byte(0xff)
+				if a0 != nil {
+					aw := displayFloat32Word(a0[si], false)
+					ah, al = byte(aw>>8), byte(aw)
+				}
+				dst[di], dst[di+1], dst[di+2], dst[di+3], dst[di+4], dst[di+5], dst[di+6], dst[di+7] = gh, gl, gh, gl, gh, gl, ah, al
+			}
+			continue
+		}
+		var r0, g0, b0, a0 []uint32
+		step := 1
+		if interleaved {
+			step = 3
+			if info.Alpha {
+				step = 4
+			}
+			src := raster.native.words[rowBase*step : (rowBase+width)*step]
+			r0, g0, b0 = src, src[1:], src[2:]
+			if info.Alpha {
+				a0 = src[3:]
+			}
+		} else {
+			r0 = raster.planes[0].words[rowBase : rowBase+width]
+			g0 = raster.planes[1].words[rowBase : rowBase+width]
+			b0 = raster.planes[2].words[rowBase : rowBase+width]
+			if info.Alpha {
+				a0 = raster.planes[3].words[rowBase : rowBase+width]
+			}
+		}
+		for x := range width {
+			si, di := x*step, x*8
+			rw := displayFloat32Word(r0[si], linear)
+			gw := displayFloat32Word(g0[si], linear)
+			bw := displayFloat32Word(b0[si], linear)
+			ah, al := byte(0xff), byte(0xff)
+			if a0 != nil {
+				aw := displayFloat32Word(a0[si], false)
+				ah, al = byte(aw>>8), byte(aw)
+			}
+			dst[di], dst[di+1], dst[di+2], dst[di+3], dst[di+4], dst[di+5], dst[di+6], dst[di+7] = byte(rw>>8), byte(rw), byte(gw>>8), byte(gw), byte(bw>>8), byte(bw), ah, al
+		}
 	}
 	return ctx.Err()
 }
