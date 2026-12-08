@@ -2296,7 +2296,7 @@ func forwardJXRNativeWindowStorage(ctx context.Context, raster *Raster, s *jxrSt
 		if capLow < needLow || capHigh < needHigh || capInfo < count {
 			return jxrCoefficientImage{}, &LimitError{Resource: "reused JPEG XR transform capacity", Limit: capHigh, Required: needHigh}
 		}
-		extra := (capLow-needLow)*8 + (capHigh-needHigh)*8 + (capInfo-count)*6
+		extra := (capLow-needLow)*4 + (capHigh-needHigh)*4 + (capInfo-count)*6
 		if extra >= limit-working {
 			return jxrCoefficientImage{}, &LimitError{Resource: "retained JPEG XR transform capacity", Limit: limit, Required: jxrSaturatedAdd(working, extra)}
 		}
@@ -2326,7 +2326,7 @@ func forwardJXRNativeWindowStorage(ctx context.Context, raster *Raster, s *jxrSt
 		}
 		planes[n] = c
 		c.workers = options.workers
-		amount := uint64(cap(c.low)+cap(c.high))*8 + uint64(cap(c.info))*6
+		amount := uint64(cap(c.low)+cap(c.high))*4 + uint64(cap(c.info))*6
 		if amount > available-allocated {
 			return jxrCoefficientImage{}, &LimitError{Resource: "retained JPEG XR transform capacity", Limit: available, Required: jxrSaturatedAdd(allocated, amount)}
 		}

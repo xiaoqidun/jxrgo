@@ -260,39 +260,51 @@ func (c *jxrCoefficients) inverseFirstRange(ctx context.Context, h *jxrHeader, s
 		}
 		low := c.lowMacro(at)
 		for i := range channels {
-			src := (*[16]int64)(low[i*16 : i*16+16])
-			if jxrSafeBlock16(src, longWord) {
+			src := low[i*16 : i*16+16]
+			values := [16]int64{
+				int64(src[0]), int64(src[1]), int64(src[2]), int64(src[3]),
+				int64(src[4]), int64(src[5]), int64(src[6]), int64(src[7]),
+				int64(src[8]), int64(src[9]), int64(src[10]), int64(src[11]),
+				int64(src[12]), int64(src[13]), int64(src[14]), int64(src[15]),
+			}
+			if jxrSafeBlock16(&values, longWord) {
 				if i != 0 && color == 1 {
-					src[0], src[1], src[2], src[3] = jxrT2x2Fast(src[0], src[1], src[2], src[3], 0)
-					src[1], src[2] = src[2], src[1]
+					values[0], values[1], values[2], values[3] = jxrT2x2Fast(values[0], values[1], values[2], values[3], 0)
+					values[1], values[2] = values[2], values[1]
 					if scaled {
-						src[0] *= 2
-						src[1] *= 2
-						src[2] *= 2
-						src[3] *= 2
+						values[0] *= 2
+						values[1] *= 2
+						values[2] *= 2
+						values[3] *= 2
 					}
+					src[0], src[1], src[2], src[3] = int32(values[0]), int32(values[1]), int32(values[2]), int32(values[3])
 				} else if i != 0 && color == 2 {
-					src[0], src[4] = jxrT2Fast(src[0], src[4])
-					src[0], src[1], src[2], src[3] = jxrT2x2Fast(src[0], src[1], src[2], src[3], 0)
-					src[1], src[2] = src[2], src[1]
-					src[4], src[6], src[5], src[7] = jxrT2x2Fast(src[4], src[6], src[5], src[7], 0)
-					src[5], src[6] = src[6], src[5]
+					values[0], values[4] = jxrT2Fast(values[0], values[4])
+					values[0], values[1], values[2], values[3] = jxrT2x2Fast(values[0], values[1], values[2], values[3], 0)
+					values[1], values[2] = values[2], values[1]
+					values[4], values[6], values[5], values[7] = jxrT2x2Fast(values[4], values[6], values[5], values[7], 0)
+					values[5], values[6] = values[6], values[5]
 					if scaled {
 						for j := range 8 {
-							src[j] *= 2
+							values[j] *= 2
 						}
 					}
+					for j := range 8 {
+						src[j] = int32(values[j])
+					}
 				} else {
-					jxrInverse4Fast(src)
+					jxrInverse4Fast(&values)
 					if i != 0 && scaled {
 						for j := range 16 {
-							src[j] *= 2
+							values[j] *= 2
 						}
+					}
+					for j := range 16 {
+						src[j] = int32(values[j])
 					}
 				}
 				continue
 			}
-			values := *src
 			if err := checkJXRWords(values[:], longWord); err != nil {
 				return err
 			}
@@ -323,7 +335,9 @@ func (c *jxrCoefficients) inverseFirstRange(ctx context.Context, h *jxrHeader, s
 			if err := checkJXRWords(values[:count], longWord); err != nil {
 				return err
 			}
-			copy(low[i*16:i*16+count], values[:count])
+			for j := range count {
+				src[j] = int32(values[j])
+			}
 		}
 	}
 	return ctx.Err()
@@ -381,17 +395,21 @@ func (c *jxrCoefficients) inverseSecondRange(ctx context.Context, h *jxrHeader, 
 			highBase := i * 256
 			for block := range blocks {
 				from := highBase + block*16
-				dst := (*[16]int64)(high[from : from+16])
-				dc := low[lowBase+block]
-				saved := dst[0]
-				dst[0] = dc
-				if jxrSafeBlock16(dst, longWord) {
-					jxrInverse4Fast(dst)
+				dst := high[from : from+16]
+				values := [16]int64{
+					int64(low[lowBase+block]), int64(dst[1]), int64(dst[2]), int64(dst[3]),
+					int64(dst[4]), int64(dst[5]), int64(dst[6]), int64(dst[7]),
+					int64(dst[8]), int64(dst[9]), int64(dst[10]), int64(dst[11]),
+					int64(dst[12]), int64(dst[13]), int64(dst[14]), int64(dst[15]),
+				}
+				if jxrSafeBlock16(&values, longWord) {
+					jxrInverse4Fast(&values)
+					dst[0], dst[1], dst[2], dst[3] = int32(values[0]), int32(values[1]), int32(values[2]), int32(values[3])
+					dst[4], dst[5], dst[6], dst[7] = int32(values[4]), int32(values[5]), int32(values[6]), int32(values[7])
+					dst[8], dst[9], dst[10], dst[11] = int32(values[8]), int32(values[9]), int32(values[10]), int32(values[11])
+					dst[12], dst[13], dst[14], dst[15] = int32(values[12]), int32(values[13]), int32(values[14]), int32(values[15])
 					continue
 				}
-				dst[0] = saved
-				values := *dst
-				values[0] = dc
 				if err := checkJXRWords(values[:], longWord); err != nil {
 					return err
 				}
@@ -403,7 +421,9 @@ func (c *jxrCoefficients) inverseSecondRange(ctx context.Context, h *jxrHeader, 
 				if err := checkJXRWords(values[:], longWord); err != nil {
 					return err
 				}
-				*dst = values
+				for j := range 16 {
+					dst[j] = int32(values[j])
+				}
 			}
 		}
 	}

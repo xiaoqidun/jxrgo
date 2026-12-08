@@ -451,7 +451,7 @@ func (c *jxrTileCoder) init(ctx context.Context, codedInfo Info, streamPlan *jxr
 			if err != nil {
 				return err
 			}
-			allocated += uint64(cap(c.planes[index].low)+cap(c.planes[index].high))*8 + uint64(cap(c.planes[index].info))*6
+			allocated += uint64(cap(c.planes[index].low)+cap(c.planes[index].high))*4 + uint64(cap(c.planes[index].info))*6
 		}
 	}
 	c.local = local

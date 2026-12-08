@@ -627,6 +627,7 @@ func (source *jxrRasterSource) decodeContext(ctx context.Context, maxPixels, max
 	if err != nil {
 		return nil, err
 	}
+	defer state.release()
 	views, alphaView, err := state.reconstructContext(ctx)
 	if err != nil {
 		return nil, err
@@ -637,6 +638,7 @@ func (source *jxrRasterSource) decodeContext(ctx context.Context, maxPixels, max
 		if err != nil {
 			return nil, err
 		}
+		defer alphaState.release()
 		alphaPrimary, interleaved, err := alphaState.reconstructContext(ctx)
 		if err != nil {
 			return nil, err
@@ -789,7 +791,7 @@ func (source *jxrRasterSource) decodeUnsignedFast(ctx context.Context, state *jx
 	if len(pixels.values) < w*ht*stride || pixels.alpha != (alphaView != nil) {
 		return false, nil
 	}
-	var aData []int64
+	var aData []int32
 	var aStride, aCols, aOffset, aLeft, aTop int
 	var aOff, aRound, aHigh int64
 	var aScale uint8
@@ -841,41 +843,147 @@ func (source *jxrRasterSource) decodeUnsignedFast(ctx context.Context, state *jx
 			xBase := start + left
 			switch h.color {
 			case 0:
-				for i := range n {
+				i := 0
+				for ; i < n && (xBase+i)&3 != 0; i++ {
 					sx := xBase + i
-					v, ok := jxrFastUnsignedGray1(data[rowBase+(sx>>4)*vStride+(sx&12)<<2+(sx&3)], off, round, high, scale)
-					if !ok {
+					y0 := int64(data[rowBase+(sx>>4)*vStride+(sx&12)<<2+(sx&3)]) + off
+					if (uint64(y0)+jxrInt32Bias)>>32 != 0 {
 						return true, fmt.Errorf("%w: JPEG XR 32-bit coefficient range", ErrInvalid)
 					}
-					out[i*stride] = v
+					out[i*stride] = uint16(min(high, max(0, (y0+round)>>scale)))
+				}
+				for ; i+4 <= n; i += 4 {
+					sx := xBase + i
+					idx := rowBase + (sx>>4)*vStride + (sx&12)<<2
+					s := data[idx : idx+4]
+					y0, y1, y2, y3 := int64(s[0])+off, int64(s[1])+off, int64(s[2])+off, int64(s[3])+off
+					if ((uint64(y0)+jxrInt32Bias)|(uint64(y1)+jxrInt32Bias)|(uint64(y2)+jxrInt32Bias)|(uint64(y3)+jxrInt32Bias))>>32 != 0 {
+						return true, fmt.Errorf("%w: JPEG XR 32-bit coefficient range", ErrInvalid)
+					}
+					o := i * stride
+					out[o] = uint16(min(high, max(0, (y0+round)>>scale)))
+					out[o+stride] = uint16(min(high, max(0, (y1+round)>>scale)))
+					out[o+stride*2] = uint16(min(high, max(0, (y2+round)>>scale)))
+					out[o+stride*3] = uint16(min(high, max(0, (y3+round)>>scale)))
+				}
+				for ; i < n; i++ {
+					sx := xBase + i
+					y0 := int64(data[rowBase+(sx>>4)*vStride+(sx&12)<<2+(sx&3)]) + off
+					if (uint64(y0)+jxrInt32Bias)>>32 != 0 {
+						return true, fmt.Errorf("%w: JPEG XR 32-bit coefficient range", ErrInvalid)
+					}
+					out[i*stride] = uint16(min(high, max(0, (y0+round)>>scale)))
 				}
 			case 7:
-				for i := range n {
+				i := 0
+				for ; i < n && (xBase+i)&3 != 0; i++ {
 					sx := xBase + i
 					idx := rowBase + (sx>>4)*vStride + (sx&12)<<2 + (sx & 3)
-					r, g, b, ok := jxrFastUnsignedRGB3(data[idx], data[idx+256], data[idx+512], off, round, high, scale)
-					if !ok {
+					v0, v1, v2 := int64(data[idx]), int64(data[idx+256]), int64(data[idx+512])
+					t := -v1
+					g := v0 - (t >> 1)
+					r := t + g - ((v2 + 1) >> 1)
+					b := v2 + r
+					r0, g0, b0 := r+off, g+off, b+off
+					ov := (uint64(t) + jxrInt32Bias) | (uint64(g) + jxrInt32Bias) | (uint64(r) + jxrInt32Bias) | (uint64(b) + jxrInt32Bias) | (uint64(r0) + jxrInt32Bias) | (uint64(g0) + jxrInt32Bias) | (uint64(b0) + jxrInt32Bias)
+					if ov>>32 != 0 {
 						return true, fmt.Errorf("%w: JPEG XR 32-bit coefficient range", ErrInvalid)
 					}
 					o := i * stride
-					out[o], out[o+1], out[o+2] = r, g, b
+					out[o] = uint16(min(high, max(0, (r0+round)>>scale)))
+					out[o+1] = uint16(min(high, max(0, (g0+round)>>scale)))
+					out[o+2] = uint16(min(high, max(0, (b0+round)>>scale)))
+				}
+				for ; i+4 <= n; i += 4 {
+					sx := xBase + i
+					idx := rowBase + (sx>>4)*vStride + (sx&12)<<2
+					s0, s1, s2 := data[idx:idx+4], data[idx+256:idx+260], data[idx+512:idx+516]
+					var ov uint64
+					o := i * stride
+					for k := range 4 {
+						v0, v1, v2 := int64(s0[k]), int64(s1[k]), int64(s2[k])
+						t := -v1
+						g := v0 - (t >> 1)
+						r := t + g - ((v2 + 1) >> 1)
+						b := v2 + r
+						r0, g0, b0 := r+off, g+off, b+off
+						ov |= (uint64(t) + jxrInt32Bias) | (uint64(g) + jxrInt32Bias) | (uint64(r) + jxrInt32Bias) | (uint64(b) + jxrInt32Bias) | (uint64(r0) + jxrInt32Bias) | (uint64(g0) + jxrInt32Bias) | (uint64(b0) + jxrInt32Bias)
+						out[o] = uint16(min(high, max(0, (r0+round)>>scale)))
+						out[o+1] = uint16(min(high, max(0, (g0+round)>>scale)))
+						out[o+2] = uint16(min(high, max(0, (b0+round)>>scale)))
+						o += stride
+					}
+					if ov>>32 != 0 {
+						return true, fmt.Errorf("%w: JPEG XR 32-bit coefficient range", ErrInvalid)
+					}
+				}
+				for ; i < n; i++ {
+					sx := xBase + i
+					idx := rowBase + (sx>>4)*vStride + (sx&12)<<2 + (sx & 3)
+					v0, v1, v2 := int64(data[idx]), int64(data[idx+256]), int64(data[idx+512])
+					t := -v1
+					g := v0 - (t >> 1)
+					r := t + g - ((v2 + 1) >> 1)
+					b := v2 + r
+					r0, g0, b0 := r+off, g+off, b+off
+					ov := (uint64(t) + jxrInt32Bias) | (uint64(g) + jxrInt32Bias) | (uint64(r) + jxrInt32Bias) | (uint64(b) + jxrInt32Bias) | (uint64(r0) + jxrInt32Bias) | (uint64(g0) + jxrInt32Bias) | (uint64(b0) + jxrInt32Bias)
+					if ov>>32 != 0 {
+						return true, fmt.Errorf("%w: JPEG XR 32-bit coefficient range", ErrInvalid)
+					}
+					o := i * stride
+					out[o] = uint16(min(high, max(0, (r0+round)>>scale)))
+					out[o+1] = uint16(min(high, max(0, (g0+round)>>scale)))
+					out[o+2] = uint16(min(high, max(0, (b0+round)>>scale)))
 				}
 			case 3:
-				for i := range n {
+				i := 0
+				for ; i < n && (xBase+i)&3 != 0; i++ {
 					sx := xBase + i
 					idx := rowBase + (sx>>4)*vStride + (sx&12)<<2 + (sx & 3)
-					y0, u0, w0, ok := jxrFastUnsignedYCC3(data[idx], data[idx+256], data[idx+512], off, round, high, scale)
-					if !ok {
+					y0, u0, w0 := int64(data[idx])+off, int64(data[idx+256])+off, int64(data[idx+512])+off
+					if ((uint64(y0)+jxrInt32Bias)|(uint64(u0)+jxrInt32Bias)|(uint64(w0)+jxrInt32Bias))>>32 != 0 {
 						return true, fmt.Errorf("%w: JPEG XR 32-bit coefficient range", ErrInvalid)
 					}
 					o := i * stride
-					out[o], out[o+1], out[o+2] = y0, u0, w0
+					out[o] = uint16(min(high, max(0, (y0+round)>>scale)))
+					out[o+1] = uint16(min(high, max(0, (u0+round)>>scale)))
+					out[o+2] = uint16(min(high, max(0, (w0+round)>>scale)))
+				}
+				for ; i+4 <= n; i += 4 {
+					sx := xBase + i
+					idx := rowBase + (sx>>4)*vStride + (sx&12)<<2
+					s0, s1, s2 := data[idx:idx+4], data[idx+256:idx+260], data[idx+512:idx+516]
+					var ov uint64
+					o := i * stride
+					for k := range 4 {
+						y0, u0, w0 := int64(s0[k])+off, int64(s1[k])+off, int64(s2[k])+off
+						ov |= (uint64(y0) + jxrInt32Bias) | (uint64(u0) + jxrInt32Bias) | (uint64(w0) + jxrInt32Bias)
+						out[o] = uint16(min(high, max(0, (y0+round)>>scale)))
+						out[o+1] = uint16(min(high, max(0, (u0+round)>>scale)))
+						out[o+2] = uint16(min(high, max(0, (w0+round)>>scale)))
+						o += stride
+					}
+					if ov>>32 != 0 {
+						return true, fmt.Errorf("%w: JPEG XR 32-bit coefficient range", ErrInvalid)
+					}
+				}
+				for ; i < n; i++ {
+					sx := xBase + i
+					idx := rowBase + (sx>>4)*vStride + (sx&12)<<2 + (sx & 3)
+					y0, u0, w0 := int64(data[idx])+off, int64(data[idx+256])+off, int64(data[idx+512])+off
+					if ((uint64(y0)+jxrInt32Bias)|(uint64(u0)+jxrInt32Bias)|(uint64(w0)+jxrInt32Bias))>>32 != 0 {
+						return true, fmt.Errorf("%w: JPEG XR 32-bit coefficient range", ErrInvalid)
+					}
+					o := i * stride
+					out[o] = uint16(min(high, max(0, (y0+round)>>scale)))
+					out[o+1] = uint16(min(high, max(0, (u0+round)>>scale)))
+					out[o+2] = uint16(min(high, max(0, (w0+round)>>scale)))
 				}
 			case 4:
 				for i := range n {
 					sx := xBase + i
 					idx := rowBase + (sx>>4)*vStride + (sx&12)<<2 + (sx & 3)
-					cv, mv, yv, kv, ok := jxrFastUnsignedCMYK4(data[idx], data[idx+256], data[idx+512], data[idx+768], halfOff, round, high, scale)
+					cv, mv, yv, kv, ok := jxrFastUnsignedCMYK4(int64(data[idx]), int64(data[idx+256]), int64(data[idx+512]), int64(data[idx+768]), halfOff, round, high, scale)
 					if !ok {
 						return true, fmt.Errorf("%w: JPEG XR 32-bit coefficient range", ErrInvalid)
 					}
@@ -886,7 +994,7 @@ func (source *jxrRasterSource) decodeUnsignedFast(ctx context.Context, state *jx
 				for i := range n {
 					sx := xBase + i
 					idx := rowBase + (sx>>4)*vStride + (sx&12)<<2 + (sx & 3)
-					cv, mv, yv, kv, ok := jxrFastUnsignedCMYKDirect4(data[idx], data[idx+256], data[idx+512], data[idx+768], off, round, high, scale)
+					cv, mv, yv, kv, ok := jxrFastUnsignedCMYKDirect4(int64(data[idx]), int64(data[idx+256]), int64(data[idx+512]), int64(data[idx+768]), off, round, high, scale)
 					if !ok {
 						return true, fmt.Errorf("%w: JPEG XR 32-bit coefficient range", ErrInvalid)
 					}
@@ -896,13 +1004,36 @@ func (source *jxrRasterSource) decodeUnsignedFast(ctx context.Context, state *jx
 			}
 			if alphaView != nil {
 				axBase := start + aLeft
-				for i := range n {
+				i := 0
+				for ; i < n && (axBase+i)&3 != 0; i++ {
 					ax := axBase + i
-					av, ok := jxrFastUnsignedGray1(aData[aRowBase+(ax>>4)*aStride+(ax&12)<<2+(ax&3)], aOff, aRound, aHigh, aScale)
-					if !ok {
+					y0 := int64(aData[aRowBase+(ax>>4)*aStride+(ax&12)<<2+(ax&3)]) + aOff
+					if (uint64(y0)+jxrInt32Bias)>>32 != 0 {
 						return true, fmt.Errorf("%w: JPEG XR 32-bit coefficient range", ErrInvalid)
 					}
-					out[i*stride+ch] = av
+					out[i*stride+ch] = uint16(min(aHigh, max(0, (y0+aRound)>>aScale)))
+				}
+				for ; i+4 <= n; i += 4 {
+					ax := axBase + i
+					idx := aRowBase + (ax>>4)*aStride + (ax&12)<<2
+					s := aData[idx : idx+4]
+					y0, y1, y2, y3 := int64(s[0])+aOff, int64(s[1])+aOff, int64(s[2])+aOff, int64(s[3])+aOff
+					if ((uint64(y0)+jxrInt32Bias)|(uint64(y1)+jxrInt32Bias)|(uint64(y2)+jxrInt32Bias)|(uint64(y3)+jxrInt32Bias))>>32 != 0 {
+						return true, fmt.Errorf("%w: JPEG XR 32-bit coefficient range", ErrInvalid)
+					}
+					o := i*stride + ch
+					out[o] = uint16(min(aHigh, max(0, (y0+aRound)>>aScale)))
+					out[o+stride] = uint16(min(aHigh, max(0, (y1+aRound)>>aScale)))
+					out[o+stride*2] = uint16(min(aHigh, max(0, (y2+aRound)>>aScale)))
+					out[o+stride*3] = uint16(min(aHigh, max(0, (y3+aRound)>>aScale)))
+				}
+				for ; i < n; i++ {
+					ax := axBase + i
+					y0 := int64(aData[aRowBase+(ax>>4)*aStride+(ax&12)<<2+(ax&3)]) + aOff
+					if (uint64(y0)+jxrInt32Bias)>>32 != 0 {
+						return true, fmt.Errorf("%w: JPEG XR 32-bit coefficient range", ErrInvalid)
+					}
+					out[i*stride+ch] = uint16(min(aHigh, max(0, (y0+aRound)>>aScale)))
 				}
 			}
 		}

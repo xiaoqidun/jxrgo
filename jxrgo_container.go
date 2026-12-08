@@ -29,7 +29,7 @@ import (
 	"unicode/utf8"
 )
 
-// jxrMissingImageBandTag 与 jxrMissingAlphaBandTag 标记目录中未显式给出主图或透明度频带标签
+// jxrMissingImageBandTag与jxrMissingAlphaBandTag标记目录中未显式给出主图或透明度频带标签
 const (
 	jxrMissingImageBandTag = 1 << iota
 	jxrMissingAlphaBandTag
@@ -38,13 +38,13 @@ const (
 // jxrReaderAtWork 保存随机读取窗及结构体常驻预算字节数
 const jxrReaderAtWork = uint64(4224)
 
-// jxrDefaultProfile 与 jxrDefaultLevel 保存未显式声明档位和级别时的默认值
+// jxrDefaultProfile与jxrDefaultLevel保存未显式声明档位和级别时的默认值
 const (
 	jxrDefaultProfile = uint8(111)
 	jxrDefaultLevel   = uint8(255)
 )
 
-// jxrMaxSubIFDDepth 与 jxrMaxSubIFDNodes 限制EXIF及GPS子目录嵌套深度与总节点数
+// jxrMaxSubIFDDepth与jxrMaxSubIFDNodes限制EXIF及GPS子目录嵌套深度与总节点数
 const (
 	jxrMaxSubIFDDepth = 4
 	jxrMaxSubIFDNodes = 64
@@ -1761,7 +1761,7 @@ func (r *jxrReaderAt) bytes(at uint64, count uint) ([]byte, error) {
 }
 
 // boundedBytes 保留随机读取窗并在声明上界处停止物理预取
-// 入参: at 视图内绝对偏移, count 至多五个字节, limit 可选声明上界，零表示视图末尾
+// 入参: at 视图内绝对偏移, count 至多八个字节, limit 可选声明上界，零表示视图末尾
 // 返回: []byte 窗口视图, error 范围、取消、底层或协议错误
 func (r *jxrReaderAt) boundedBytes(at uint64, count uint, limit uint64) ([]byte, error) {
 	if r.ctx != nil {
@@ -1769,7 +1769,7 @@ func (r *jxrReaderAt) boundedBytes(at uint64, count uint, limit uint64) ([]byte,
 			return nil, err
 		}
 	}
-	if count > 5 || at > r.size || uint64(count) > r.size-at || r.base > math.MaxInt64 || at > math.MaxInt64-r.base {
+	if count > 8 || at > r.size || uint64(count) > r.size-at || r.base > math.MaxInt64 || at > math.MaxInt64-r.base {
 		return nil, fmt.Errorf("%w: JPEG XR random input range", ErrInvalid)
 	}
 	if at >= r.start && at-r.start <= uint64(r.count) && uint64(count) <= uint64(r.count)-(at-r.start) {

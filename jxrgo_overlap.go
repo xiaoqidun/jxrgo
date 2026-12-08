@@ -19,6 +19,28 @@ import (
 	"fmt"
 )
 
+// jxrOverlapRegion 描述重叠滤波的单个组件或硬分块矩形区域
+type jxrOverlapRegion struct {
+	view   *jxrComponentView
+	left   int
+	top    int
+	right  int
+	bottom int
+	chroma bool
+}
+
+// jxrOverlapTask 描述重叠滤波阶段一的单个并发任务
+type jxrOverlapTask struct {
+	view      *jxrComponentView
+	left      int
+	top       int
+	right     int
+	bottom    int
+	bandStart int
+	bandEnd   int
+	chroma    bool
+}
+
 // jxrOverlap4x4 执行四乘四重叠后滤波，输入及输出均采用行优先位置
 // 入参: v 有界的十六个输入值，原地替换为滤波结果, check 局部变量校验状态
 func jxrOverlap4x4(v *[16]int64, check *jxrArithmetic) {
@@ -386,7 +408,7 @@ func (v *jxrComponentView) chromaCornerResidual(left, top, right, bottom int, di
 	for _, y := range [2]int{top, bottom - 1} {
 		for _, pair := range [2][2]int{{left, left + 1}, {right - 1, right - 2}} {
 			at := v.index(pair[0], y)
-			value := data[at] + direction*v.at(pair[1], y)
+			value := int64(data[at]) + direction*v.at(pair[1], y)
 			if v.wordBits != 0 {
 				low, high := jxrWordBounds(v.wordBits == 32)
 				if value < low || value > high {
@@ -396,7 +418,10 @@ func (v *jxrComponentView) chromaCornerResidual(left, top, right, bottom int, di
 			if value < -jxrCoefficientLimit || value > jxrCoefficientLimit {
 				return jxrCoefficientRangeError("JPEG XR chroma corner coefficient range", value)
 			}
-			data[at] = value
+			if value < jxrLongWordMin || value > jxrLongWordMax {
+				return fmt.Errorf("%w: JPEG XR 32-bit coefficient range", ErrInvalid)
+			}
+			data[at] = int32(value)
 		}
 	}
 	return nil
@@ -421,7 +446,7 @@ func (v *jxrComponentView) filterChromaPatch(ctx context.Context, x, y, width, h
 func (v *jxrComponentView) filterChromaPatch2x2(x, y int, pre bool) error {
 	data := v.data
 	i0, i1, i2, i3 := v.index(x, y), v.index(x+1, y), v.index(x, y+1), v.index(x+1, y+1)
-	a, b, c, d := data[i0], data[i1], data[i2], data[i3]
+	a, b, c, d := int64(data[i0]), int64(data[i1]), int64(data[i2]), int64(data[i3])
 	safeLong := v.wordBits == 0 || v.wordBits == 32
 	if jxrSafeValues4(a, b, c, d, safeLong) {
 		if pre {
@@ -429,7 +454,7 @@ func (v *jxrComponentView) filterChromaPatch2x2(x, y int, pre bool) error {
 		} else {
 			a, b, c, d = jxrOverlap2x2Fast(a, b, c, d)
 		}
-		data[i0], data[i1], data[i2], data[i3] = a, b, c, d
+		data[i0], data[i1], data[i2], data[i3] = int32(a), int32(b), int32(c), int32(d)
 		return nil
 	}
 	var arithmetic jxrArithmetic
@@ -454,8 +479,11 @@ func (v *jxrComponentView) filterChromaPatch2x2(x, y int, pre bool) error {
 		if value < -jxrCoefficientLimit || value > jxrCoefficientLimit {
 			return jxrCoefficientRangeError("JPEG XR chroma 2x2 overlap coefficient range", value)
 		}
+		if value < jxrLongWordMin || value > jxrLongWordMax {
+			return fmt.Errorf("%w: JPEG XR 32-bit coefficient range", ErrInvalid)
+		}
 	}
-	data[i0], data[i1], data[i2], data[i3] = a, b, c, d
+	data[i0], data[i1], data[i2], data[i3] = int32(a), int32(b), int32(c), int32(d)
 	return nil
 }
 
@@ -465,7 +493,7 @@ func (v *jxrComponentView) filterChromaPatch2x2(x, y int, pre bool) error {
 func (v *jxrComponentView) filterChromaPatch2(x, y, width, height int, pre bool) error {
 	data := v.data
 	i0, i1 := v.index(x, y), v.index(x+width-1, y+height-1)
-	a, b := data[i0], data[i1]
+	a, b := int64(data[i0]), int64(data[i1])
 	safeLong := v.wordBits == 0 || v.wordBits == 32
 	if jxrSafeValues2(a, b, safeLong) {
 		if pre {
@@ -473,7 +501,7 @@ func (v *jxrComponentView) filterChromaPatch2(x, y, width, height int, pre bool)
 		} else {
 			a, b = jxrOverlap2Fast(a, b)
 		}
-		data[i0], data[i1] = a, b
+		data[i0], data[i1] = int32(a), int32(b)
 		return nil
 	}
 	var arithmetic jxrArithmetic
@@ -496,8 +524,11 @@ func (v *jxrComponentView) filterChromaPatch2(x, y, width, height int, pre bool)
 		if value < -jxrCoefficientLimit || value > jxrCoefficientLimit {
 			return jxrCoefficientRangeError("JPEG XR chroma 2-point overlap coefficient range", value)
 		}
+		if value < jxrLongWordMin || value > jxrLongWordMax {
+			return fmt.Errorf("%w: JPEG XR 32-bit coefficient range", ErrInvalid)
+		}
 	}
-	data[i0], data[i1] = a, b
+	data[i0], data[i1] = int32(a), int32(b)
 	return nil
 }
 
@@ -518,34 +549,25 @@ func (c *jxrCoefficients) filterGrid(ctx context.Context, h *jxrHeader, samples,
 			tileCols, tileRows := len(h.columns)-1, len(h.rows)-1
 			tiles := tileCols * tileRows
 			total := len(views) * tiles
-			workers := resolveJXRWorkers(c.workers, total)
-			if workers > 1 {
-				if err := runJXRWorkers(ctx, workers, total, func(runCtx context.Context, task int) error {
-					comp := task / tiles
-					tile := task % tiles
-					tx, ty := tile%tileCols, tile/tileCols
-					v := &views[comp]
-					chroma := !samples && comp != 0 && (c.plane.color == 1 || c.plane.color == 2)
-					width, height := v.blockWidth*v.micro, v.blockHeight*v.micro
-					return v.filterComponentRegion(runCtx, int(h.columns[tx])*width, int(h.rows[ty])*height, int(h.columns[tx+1])*width, int(h.rows[ty+1])*height, chroma, pre)
-				}); err != nil {
-					return err
+			if total >= c.workers {
+				workers := resolveJXRWorkers(c.workers, total)
+				if workers > 1 {
+					if err := runJXRWorkers(ctx, workers, total, func(runCtx context.Context, task int) error {
+						comp := task / tiles
+						tile := task % tiles
+						tx, ty := tile%tileCols, tile/tileCols
+						v := &views[comp]
+						chroma := !samples && comp != 0 && (c.plane.color == 1 || c.plane.color == 2)
+						width, height := v.blockWidth*v.micro, v.blockHeight*v.micro
+						return v.filterComponentRegion(runCtx, int(h.columns[tx])*width, int(h.rows[ty])*height, int(h.columns[tx+1])*width, int(h.rows[ty+1])*height, chroma, pre)
+					}); err != nil {
+						return err
+					}
+					return ctx.Err()
 				}
-				return ctx.Err()
-			}
-		} else if len(views) > 1 {
-			workers := resolveJXRWorkers(c.workers, len(views))
-			if workers > 1 {
-				if err := runJXRWorkers(ctx, workers, len(views), func(runCtx context.Context, i int) error {
-					v := &views[i]
-					chroma := !samples && i != 0 && (c.plane.color == 1 || c.plane.color == 2)
-					return v.filterComponentRegion(runCtx, 0, 0, v.width, v.height, chroma, pre)
-				}); err != nil {
-					return err
-				}
-				return ctx.Err()
 			}
 		}
+		return c.filterGridBands(ctx, h, views, samples, pre)
 	}
 	for i := range views {
 		if err := ctx.Err(); err != nil {
@@ -571,6 +593,98 @@ func (c *jxrCoefficients) filterGrid(ctx context.Context, h *jxrHeader, samples,
 	return ctx.Err()
 }
 
+// filterGridBands 按四行对齐的水平条带两阶段全核并行执行重叠滤波，阶段间以工作池屏障同步
+// 入参: ctx Context, h 图像头, views 各分量网格视图, samples 是否为完整样本网格, pre 是否执行预滤波
+// 返回: error 数值范围、资源或取消错误
+func (c *jxrCoefficients) filterGridBands(ctx context.Context, h *jxrHeader, views []jxrComponentView, samples, pre bool) error {
+	tileCols, tileRows := len(h.columns)-1, len(h.rows)-1
+	regionCap := len(views)
+	if h.hardTiles {
+		regionCap *= tileCols * tileRows
+	}
+	regions := make([]jxrOverlapRegion, 0, regionCap)
+	totalBands, chromaCount := 0, 0
+	for i := range views {
+		v := &views[i]
+		chroma := !samples && i != 0 && (c.plane.color == 1 || c.plane.color == 2)
+		if !h.hardTiles {
+			regions = append(regions, jxrOverlapRegion{view: v, right: v.width, bottom: v.height, chroma: chroma})
+			if chroma {
+				chromaCount++
+			} else if v.height > 4 {
+				totalBands += (v.height - 1) / 4
+			}
+			continue
+		}
+		width, height := v.blockWidth*v.micro, v.blockHeight*v.micro
+		for ty := range tileRows {
+			top, bottom := int(h.rows[ty])*height, int(h.rows[ty+1])*height
+			for tx := range tileCols {
+				left, right := int(h.columns[tx])*width, int(h.columns[tx+1])*width
+				regions = append(regions, jxrOverlapRegion{view: v, left: left, top: top, right: right, bottom: bottom, chroma: chroma})
+				if chroma {
+					chromaCount++
+				} else if bottom-top > 4 {
+					totalBands += (bottom - top - 1) / 4
+				}
+			}
+		}
+	}
+	chunkBands := 4
+	if target := c.workers * 4; totalBands > target*chunkBands {
+		chunkBands = ((totalBands+target-1)/target + 3) &^ 3
+	}
+	tasks := make([]jxrOverlapTask, 0, chromaCount+(totalBands+chunkBands-1)/chunkBands+len(regions))
+	for _, r := range regions {
+		if r.chroma {
+			tasks = append(tasks, jxrOverlapTask{view: r.view, left: r.left, top: r.top, right: r.right, bottom: r.bottom, chroma: true})
+			continue
+		}
+		if r.bottom-r.top <= 4 {
+			continue
+		}
+		bands := (r.bottom - r.top - 1) / 4
+		for start := 0; start < bands; start += chunkBands {
+			tasks = append(tasks, jxrOverlapTask{view: r.view, left: r.left, top: r.top, right: r.right, bottom: r.bottom, bandStart: start, bandEnd: min(start+chunkBands, bands)})
+		}
+	}
+	runTask := func(runCtx context.Context, index int) error {
+		t := tasks[index]
+		if t.chroma {
+			return t.view.filterChromaRegion(runCtx, t.left, t.top, t.right, t.bottom, pre)
+		}
+		for band := t.bandStart; band < t.bandEnd; band++ {
+			if err := runCtx.Err(); err != nil {
+				return err
+			}
+			if err := t.view.filterRegionBand(t.left, t.right, t.top+2+band*4, pre); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+	if workers := resolveJXRWorkers(c.workers, len(tasks)); workers > 1 {
+		if err := runJXRWorkers(ctx, workers, len(tasks), runTask); err != nil {
+			return err
+		}
+	} else {
+		for index := range tasks {
+			if err := runTask(ctx, index); err != nil {
+				return err
+			}
+		}
+	}
+	for _, r := range regions {
+		if r.chroma {
+			continue
+		}
+		if err := r.view.filterRegionBorders(ctx, r.left, r.top, r.right, r.bottom, pre); err != nil {
+			return err
+		}
+	}
+	return ctx.Err()
+}
+
 // filterComponentRegion 按当前级别的分量网格选择普通或子采样色度滤波
 // 入参: ctx Context, left, top, right, bottom 区域边界, chroma 是否为子采样色度的低通网格, pre 是否执行预滤波
 // 返回: error 错误信息
@@ -589,17 +703,64 @@ func (v *jxrComponentView) filterRegion(ctx context.Context, left, top, right, b
 		if err := ctx.Err(); err != nil {
 			return err
 		}
+		if err := v.filterRegionBand(left, right, y, pre); err != nil {
+			return err
+		}
+	}
+	return v.filterRegionBorders(ctx, left, top, right, bottom, pre)
+}
+
+// filterRegionBand 在单个四行水平条带上执行内部块及左右边缘重叠滤波
+// 入参: left, right 区域水平边界, y 条带起始行, pre 是否执行预滤波
+// 返回: error 数值范围或容量错误
+func (v *jxrComponentView) filterRegionBand(left, right, y int, pre bool) error {
+	if xs := v.xShift; xs > 2 && v.micro == 4 && left >= 0 && y >= 0 && left&3 == 0 && y&3 == 2 {
+		data := v.data
+		xMask, yMask := int(v.masks&15), int(v.masks>>4)
+		stride := v.stride
+		topBase := (y>>v.yShift)*v.columns*stride + v.offset + (y&yMask&^3)<<xs + 8
+		botBase := ((y+2)>>v.yShift)*v.columns*stride + v.offset + ((y+2)&yMask&^3)<<xs
+		for x := left + 2; x < right-2; x += 4 {
+			x0 := (x>>xs)*stride + (x&xMask&^3)<<2 + 2
+			x1 := ((x+2)>>xs)*stride + ((x+2)&xMask&^3)<<2
+			i00, i01, i10, i11 := topBase+x0, topBase+x1, botBase+x0, botBase+x1
+			s00 := data[i00 : i00+6]
+			s01 := data[i01 : i01+6]
+			s10 := data[i10 : i10+6]
+			s11 := data[i11 : i11+6]
+			values := [16]int64{
+				int64(s00[0]), int64(s00[1]), int64(s01[0]), int64(s01[1]),
+				int64(s00[4]), int64(s00[5]), int64(s01[4]), int64(s01[5]),
+				int64(s10[0]), int64(s10[1]), int64(s11[0]), int64(s11[1]),
+				int64(s10[4]), int64(s10[5]), int64(s11[4]), int64(s11[5]),
+			}
+			if err := v.applyPatch4x4(&values, pre); err != nil {
+				return err
+			}
+			s00[0], s00[1], s00[4], s00[5] = int32(values[0]), int32(values[1]), int32(values[4]), int32(values[5])
+			s01[0], s01[1], s01[4], s01[5] = int32(values[2]), int32(values[3]), int32(values[6]), int32(values[7])
+			s10[0], s10[1], s10[4], s10[5] = int32(values[8]), int32(values[9]), int32(values[12]), int32(values[13])
+			s11[0], s11[1], s11[4], s11[5] = int32(values[10]), int32(values[11]), int32(values[14]), int32(values[15])
+		}
+	} else {
 		for x := left + 2; x < right-2; x += 4 {
 			if err := v.filterPatch4x4(x, y, pre); err != nil {
 				return err
 			}
 		}
-		for _, x := range [4]int{left, left + 1, right - 2, right - 1} {
-			if err := v.filterPatch4(x, y, 1, 4, pre); err != nil {
-				return err
-			}
+	}
+	for _, x := range [4]int{left, left + 1, right - 2, right - 1} {
+		if err := v.filterPatch4(x, y, 1, 4, pre); err != nil {
+			return err
 		}
 	}
+	return nil
+}
+
+// filterRegionBorders 执行重叠滤波阶段二的上下水平边缘及四角块滤波
+// 入参: ctx Context, left, top, right, bottom 滤波区域边界, pre 是否执行预滤波
+// 返回: error 数值范围、容量或取消错误
+func (v *jxrComponentView) filterRegionBorders(ctx context.Context, left, top, right, bottom int, pre bool) error {
 	for x := left + 2; x < right-2; x += 4 {
 		if (x-left-2)&255 == 0 {
 			if err := ctx.Err(); err != nil {
@@ -653,18 +814,18 @@ func (v *jxrComponentView) filterPatch4x4(x, y int, pre bool) error {
 		s10 := data[i10 : i10+6]
 		s11 := data[i11 : i11+6]
 		values := [16]int64{
-			s00[0], s00[1], s01[0], s01[1],
-			s00[4], s00[5], s01[4], s01[5],
-			s10[0], s10[1], s11[0], s11[1],
-			s10[4], s10[5], s11[4], s11[5],
+			int64(s00[0]), int64(s00[1]), int64(s01[0]), int64(s01[1]),
+			int64(s00[4]), int64(s00[5]), int64(s01[4]), int64(s01[5]),
+			int64(s10[0]), int64(s10[1]), int64(s11[0]), int64(s11[1]),
+			int64(s10[4]), int64(s10[5]), int64(s11[4]), int64(s11[5]),
 		}
 		if err := v.applyPatch4x4(&values, pre); err != nil {
 			return err
 		}
-		s00[0], s00[1], s00[4], s00[5] = values[0], values[1], values[4], values[5]
-		s01[0], s01[1], s01[4], s01[5] = values[2], values[3], values[6], values[7]
-		s10[0], s10[1], s10[4], s10[5] = values[8], values[9], values[12], values[13]
-		s11[0], s11[1], s11[4], s11[5] = values[10], values[11], values[14], values[15]
+		s00[0], s00[1], s00[4], s00[5] = int32(values[0]), int32(values[1]), int32(values[4]), int32(values[5])
+		s01[0], s01[1], s01[4], s01[5] = int32(values[2]), int32(values[3]), int32(values[6]), int32(values[7])
+		s10[0], s10[1], s10[4], s10[5] = int32(values[8]), int32(values[9]), int32(values[12]), int32(values[13])
+		s11[0], s11[1], s11[4], s11[5] = int32(values[10]), int32(values[11]), int32(values[14]), int32(values[15])
 		return nil
 	}
 	var idx [16]int
@@ -673,14 +834,14 @@ func (v *jxrComponentView) filterPatch4x4(x, y int, pre bool) error {
 		for i := range 4 {
 			at := v.index(x+i, y+j)
 			idx[j*4+i] = at
-			values[j*4+i] = data[at]
+			values[j*4+i] = int64(data[at])
 		}
 	}
 	if err := v.applyPatch4x4(&values, pre); err != nil {
 		return err
 	}
 	for k := range 16 {
-		data[idx[k]] = values[k]
+		data[idx[k]] = int32(values[k])
 	}
 	return nil
 }
@@ -718,6 +879,9 @@ func (v *jxrComponentView) applyPatch4x4(values *[16]int64, pre bool) error {
 	for _, value := range values {
 		if value < -jxrCoefficientLimit || value > jxrCoefficientLimit {
 			return jxrCoefficientRangeError("JPEG XR 4x4 overlap coefficient range", value)
+		}
+		if value < jxrLongWordMin || value > jxrLongWordMax {
+			return fmt.Errorf("%w: JPEG XR 32-bit coefficient range", ErrInvalid)
 		}
 	}
 	return nil
@@ -758,7 +922,7 @@ func (v *jxrComponentView) filterPatch4(x, y, width, height int, pre bool) error
 		}
 	}
 	data := v.data
-	a, b, c, d := data[i0], data[i1], data[i2], data[i3]
+	a, b, c, d := int64(data[i0]), int64(data[i1]), int64(data[i2]), int64(data[i3])
 	safeLong := v.wordBits == 0 || v.wordBits == 32
 	if jxrSafeValues4(a, b, c, d, safeLong) {
 		if pre {
@@ -766,7 +930,7 @@ func (v *jxrComponentView) filterPatch4(x, y, width, height int, pre bool) error
 		} else {
 			a, b, c, d = jxrOverlap4Fast(a, b, c, d)
 		}
-		data[i0], data[i1], data[i2], data[i3] = a, b, c, d
+		data[i0], data[i1], data[i2], data[i3] = int32(a), int32(b), int32(c), int32(d)
 		return nil
 	}
 	var arithmetic jxrArithmetic
@@ -791,8 +955,11 @@ func (v *jxrComponentView) filterPatch4(x, y, width, height int, pre bool) error
 		if value < -jxrCoefficientLimit || value > jxrCoefficientLimit {
 			return jxrCoefficientRangeError("JPEG XR 4-point overlap coefficient range", value)
 		}
+		if value < jxrLongWordMin || value > jxrLongWordMax {
+			return fmt.Errorf("%w: JPEG XR 32-bit coefficient range", ErrInvalid)
+		}
 	}
-	data[i0], data[i1], data[i2], data[i3] = a, b, c, d
+	data[i0], data[i1], data[i2], data[i3] = int32(a), int32(b), int32(c), int32(d)
 	return nil
 }
 

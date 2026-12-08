@@ -364,6 +364,7 @@ func (d *Decoder) decodeRowsFullParallel(ctx context.Context, target *Raster, pl
 	if err != nil {
 		return true, err
 	}
+	defer state.release()
 	views, alphaView, err := state.reconstructContext(ctx)
 	if err != nil {
 		return true, err
@@ -374,6 +375,7 @@ func (d *Decoder) decodeRowsFullParallel(ctx context.Context, target *Raster, pl
 		if err != nil {
 			return true, err
 		}
+		defer alphaState.release()
 		alphaPrimary, interleaved, err := alphaState.reconstructContext(ctx)
 		if err != nil {
 			return true, err
@@ -396,12 +398,118 @@ func (d *Decoder) decodeRowsFullParallel(ctx context.Context, target *Raster, pl
 	upsample := (p.color == 1 || p.color == 2) && (state.header.color == 3 || state.header.color == 7)
 	left, top := int(state.header.left), int(state.header.top)
 	srcWidth, srcHeight := int(c.width), int(c.height)
-	dstWidth := target.Bounds().Dx()
+	dstWidth, dstHeight := target.Bounds().Dx(), target.Bounds().Dy()
 	transform := uint8(c.transform)
 	opacityNumber := c.format.number
 	outChannels := c.format.channels
 	hasAlpha := c.format.alpha
 	workers, chunkRows, tasks := jxrMacroChunkPlan(srcHeight, 16, d.workers)
+	if spec, ok := makeJXRUnsignedFastSpec(&state.header, p, c.format.number, outChannels, false); ok && hasAlpha == (alphaView != nil) {
+		if layout, ok := checkJXRUnsignedViews(views, spec.inChannels, left, top, srcWidth, srcHeight); ok && len(target.planes) >= outChannels {
+			dstPixels := dstWidth * dstHeight
+			planesOK := true
+			for i := range outChannels {
+				if target.planes[i].words != nil || len(target.planes[i].values) < dstPixels {
+					planesOK = false
+					break
+				}
+			}
+			var aSpec jxrUnsignedFastSpec
+			var aLayout jxrUnsignedViewLayout
+			var pAlpha []uint16
+			aLeft, aTop := 0, 0
+			if planesOK && hasAlpha {
+				if alphaPlane == nil || len(target.planes) <= outChannels || target.planes[outChannels].words != nil || len(target.planes[outChannels].values) < dstPixels {
+					planesOK = false
+				} else {
+					aLeft, aTop = int(alphaHeader.left), int(alphaHeader.top)
+					var aSpecOK, aViewOK bool
+					aSpec, aSpecOK = makeJXRUnsignedFastSpec(alphaHeader, &alphaPlane.plane, opacityNumber, 1, true)
+					aLayout, aViewOK = checkJXRUnsignedViews([]jxrComponentView{*alphaView}, 1, aLeft, aTop, srcWidth, srcHeight)
+					planesOK = aSpecOK && aViewOK
+					if planesOK {
+						pAlpha = target.planes[outChannels].values
+					}
+				}
+			}
+			if planesOK && (transform != 0 || dstWidth == srcWidth && dstHeight == srcHeight) {
+				var p0, p1, p2, p3 []uint16
+				p0 = target.planes[0].values
+				if outChannels > 1 {
+					p1 = target.planes[1].values
+				}
+				if outChannels > 2 {
+					p2 = target.planes[2].values
+				}
+				if outChannels > 3 {
+					p3 = target.planes[3].values
+				}
+				err = runJXRWorkers(ctx, workers, tasks, func(runCtx context.Context, task int) error {
+					startY := task * chunkRows
+					endY := min(startY+chunkRows, srcHeight)
+					for y := startY; y < endY; y++ {
+						if err := runCtx.Err(); err != nil {
+							return err
+						}
+						if transform == 0 {
+							rowOff := y * dstWidth
+							for start := 0; start < srcWidth; start += 1024 {
+								if start > 0 {
+									if err := runCtx.Err(); err != nil {
+										return err
+									}
+								}
+								seg := min(1024, srcWidth-start)
+								dOff := rowOff + start
+								var d1, d2, d3 []uint16
+								if p1 != nil {
+									d1 = p1[dOff:]
+								}
+								if p2 != nil {
+									d2 = p2[dOff:]
+								}
+								if p3 != nil {
+									d3 = p3[dOff:]
+								}
+								if err := jxrWriteUnsignedPlanarRow(&spec, layout, y+top, left+start, seg, p0[dOff:], d1, d2, d3); err != nil {
+									return err
+								}
+								if hasAlpha {
+									if err := jxrWriteUnsignedPlanarRow(&aSpec, aLayout, y+aTop, aLeft+start, seg, pAlpha[dOff:], nil, nil, nil); err != nil {
+										return err
+									}
+								}
+							}
+							continue
+						}
+						at0, step := jxrUnsignedSteppedTransform(y, srcWidth, srcHeight, dstWidth, transform)
+						for start := 0; start < srcWidth; start += 1024 {
+							if start > 0 {
+								if err := runCtx.Err(); err != nil {
+									return err
+								}
+							}
+							seg := min(1024, srcWidth-start)
+							at := at0 + start*step
+							if err := jxrWriteUnsignedSteppedRow(&spec, layout, y+top, left+start, seg, at, step, p0, p1, p2, p3); err != nil {
+								return err
+							}
+							if hasAlpha {
+								if err := jxrWriteUnsignedSteppedRow(&aSpec, aLayout, y+aTop, aLeft+start, seg, at, step, pAlpha, nil, nil, nil); err != nil {
+									return err
+								}
+							}
+						}
+					}
+					return runCtx.Err()
+				})
+				if err != nil {
+					return true, err
+				}
+				return true, nil
+			}
+		}
+	}
 	err = runJXRWorkers(ctx, workers, tasks, func(runCtx context.Context, task int) error {
 		startY := task * chunkRows
 		endY := min(startY+chunkRows, srcHeight)
@@ -646,6 +754,7 @@ func (d *Decoder) walkStrips(ctx context.Context, write RasterStripWriter, plan 
 		if err != nil {
 			return err
 		}
+		defer rows.release()
 		output.alpha = &jxrStripAlphaRows{source: source.alpha, rows: rows, row: -1, number: source.container.format.number}
 	}
 	emit := jxrReconstructedRow(output.copy)
@@ -656,6 +765,7 @@ func (d *Decoder) walkStrips(ctx context.Context, write RasterStripWriter, plan 
 		if err != nil {
 			return err
 		}
+		defer samples.release()
 		emit = func(ctx context.Context, h *jxrHeader, views []jxrComponentView, alpha *jxrComponentView, row int) error {
 			return samples.accept(ctx, jxrSampleRowOutput{strip: &output}, h, views, alpha, row)
 		}
@@ -775,6 +885,27 @@ func (a *jxrStripAlphaRows) copy(ctx context.Context, output *jxrRegionRowOutput
 		}
 		views := plane.componentViewsStorage(&a.state.header, true, storage[:])
 		sy := (y+int(a.source.header.top))%16 + int(a.state.header.top)
+		dstPlane := &output.target.planes[len(output.target.planes)-1]
+		if output.transform == 0 && dstPlane.words == nil && output.region.Min.X == 0 && output.region.Dx() == output.width && y >= output.region.Min.Y && y < output.region.Max.Y {
+			if aSpec, ok := makeJXRUnsignedFastSpec(&a.state.header, &plane.plane, a.number, 1, true); ok {
+				if aLayout, ok := checkJXRUnsignedViews(views, 1, int(a.source.header.left), sy, output.width, 1); ok {
+					rowOff := (y - output.region.Min.Y) * output.region.Dx()
+					aLeft := int(a.source.header.left)
+					for start := 0; start < output.width; start += 1024 {
+						if start > 0 {
+							if err := ctx.Err(); err != nil {
+								return err
+							}
+						}
+						seg := min(1024, output.width-start)
+						if err := jxrWriteUnsignedPlanarRow(&aSpec, aLayout, sy, aLeft+start, seg, dstPlane.values[rowOff+start:], nil, nil, nil); err != nil {
+							return err
+						}
+					}
+					continue
+				}
+			}
+		}
 		for x := range output.width {
 			if x&1023 == 0 {
 				if err := ctx.Err(); err != nil {
@@ -788,7 +919,7 @@ func (a *jxrStripAlphaRows) copy(ctx context.Context, output *jxrRegionRowOutput
 			}
 			px, py := jxrRasterPosition(x, y, output.width, output.height, output.transform)
 			at := (py-output.region.Min.Y)*output.region.Dx() + px - output.region.Min.X
-			output.target.planes[len(output.target.planes)-1].storeBits(at, codes[0])
+			dstPlane.storeBits(at, codes[0])
 		}
 	}
 	return ctx.Err()
@@ -1177,6 +1308,7 @@ func walkJXRReconstructedRows(ctx context.Context, s *jxrStream, reader jxrCoeff
 	if err != nil {
 		return err
 	}
+	defer rows.release()
 	var storage [17]jxrComponentView
 	for rows.nextRow < rows.height {
 		row, macroY, err := rows.next(ctx)
@@ -1221,13 +1353,29 @@ func newJXRReconstructedRows(ctx context.Context, s *jxrStream, reader jxrCoeffi
 	} else {
 		h := frame.header
 		h.height, h.top, h.bottom, h.rows = 16, 0, 0, []uint32{0, 1}
-		r.raw = jxrCoefficientImage{header: h, primary: newJXRCoefficients(&s.primary, int(h.columns[1]), h.longWord)}
+		r.raw = jxrCoefficientImage{header: h, primary: newPooledJXRCoefficients(&s.primary, int(h.columns[1]), h.longWord)}
 		if s.alpha != nil {
-			alpha := newJXRCoefficients(s.alpha, int(h.columns[1]), h.longWord)
+			alpha := newPooledJXRCoefficients(s.alpha, int(h.columns[1]), h.longWord)
 			r.raw.alpha = &alpha
 		}
 	}
-	return r, ctx.Err()
+	if err := ctx.Err(); err != nil {
+		r.release()
+		return nil, err
+	}
+	return r, nil
+}
+
+// release 归还行重建游标持有的全部池化系数缓冲
+func (r *jxrReconstructedRows) release() {
+	if r == nil {
+		return
+	}
+	if r.pipeline != nil {
+		r.pipeline.release()
+		return
+	}
+	r.raw.release()
 }
 
 // next 推进到下一最终行，借用结果仅在下次推进前有效，最后两行只执行一次真实末边界刷新
@@ -1306,7 +1454,7 @@ func jxrInverseRowWork(s *jxrStream) uint64 {
 		channels += uint64(s.alpha.channels)
 		planes++
 	}
-	stride := channels*272*8 + planes*6
+	stride := channels*272*4 + planes*6
 	extra := uint64(s.header.columns[1]) * stride * 8
 	if extra > ^uint64(0)-base {
 		return ^uint64(0)
@@ -1332,16 +1480,31 @@ func newJXRInverseRows(ctx context.Context, s *jxrStream, maximum uint64) (*jxrI
 	h.height, h.top, h.bottom, h.rows = 48, 0, 0, []uint32{0, 3}
 	for _, buffer := range []*jxrCoefficientImage{&r.raw, &r.samples, &r.work} {
 		if err := ctx.Err(); err != nil {
+			r.release()
 			return nil, err
 		}
 		buffer.header = h
-		buffer.primary = newJXRCoefficients(&s.primary, r.width*3, h.longWord)
+		buffer.primary = newPooledJXRCoefficients(&s.primary, r.width*3, h.longWord)
 		if s.alpha != nil {
-			alpha := newJXRCoefficients(s.alpha, r.width*3, h.longWord)
+			alpha := newPooledJXRCoefficients(s.alpha, r.width*3, h.longWord)
 			buffer.alpha = &alpha
 		}
 	}
-	return r, ctx.Err()
+	if err := ctx.Err(); err != nil {
+		r.release()
+		return nil, err
+	}
+	return r, nil
+}
+
+// release 归还三组重叠邻行缓冲持有的池化系数切片
+func (r *jxrInverseRows) release() {
+	if r == nil {
+		return
+	}
+	r.raw.release()
+	r.samples.release()
+	r.work.release()
 }
 
 // jxrCoefficientRow 建立已预算系数的连续行视图，变换只触及该行而不改相邻预测缓存
@@ -1349,6 +1512,7 @@ func newJXRInverseRows(ctx context.Context, s *jxrStream, maximum uint64) (*jxrI
 // 返回: jxrCoefficients 共享存储的行视图
 func jxrCoefficientRow(source *jxrCoefficients, first, count int) jxrCoefficients {
 	row := *source
+	row.lowPool, row.highPool = nil, nil
 	low, high := source.plane.channels*16, source.plane.channels*256
 	row.low = source.low[first*low : (first+count)*low]
 	row.high = source.high[first*high : (first+count)*high]
@@ -1494,26 +1658,98 @@ func jxrTileRowsWork(s *jxrStream) uint64 {
 	if columns < 1 || columns > 4096 || rows < 1 || rows > 4096 {
 		return ^uint64(0)
 	}
-	work := uint64(1024)
-	if columns > 5 {
-		work += uint64(columns) * 16
-	}
-	for column := range columns {
-		amount := jxrSpatialRowWork(s, column)
+	if columns == 1 {
+		amount := jxrSpatialRowWork(s, 0)
 		if s.header.frequency {
-			amount = jxrFrequencyRowWork(s, column)
+			amount = jxrFrequencyRowWork(s, 0)
 		} else if s.input != nil {
 			if amount > ^uint64(0)-jxrReaderAtWork {
 				return ^uint64(0)
 			}
 			amount += jxrReaderAtWork
 		}
+		if amount > ^uint64(0)-1024 {
+			return ^uint64(0)
+		}
+		return amount + 1024
+	}
+	if s.primary.channels < 1 || s.primary.channels > rasterMaxComponents || s.primary.bands > 3 || s.decodeBand > BandDC {
+		return ^uint64(0)
+	}
+	channels, planes := uint64(s.primary.channels), uint64(1)
+	quant := s.primary.quantWork()
+	if s.alpha != nil {
+		if s.alpha.channels < 1 || s.alpha.channels > rasterMaxComponents || s.alpha.bands > 3 {
+			return ^uint64(0)
+		}
+		channels += uint64(s.alpha.channels)
+		planes++
+		quant += s.alpha.quantWork()
+	}
+	quant += channels*(33+137) + planes*128
+	totalWidth := uint64(s.header.columns[columns])
+	stride := channels*272*4 + planes*6
+	if totalWidth == 0 || stride == 0 || totalWidth > ^uint64(0)/stride {
+		return ^uint64(0)
+	}
+	work := totalWidth * stride
+	headerExtra := uint64(1024)
+	if columns > 5 {
+		headerExtra += uint64(columns) * 16
+	}
+	for _, amount := range []uint64{headerExtra, uint64(len(s.packets)) * 8, uint64(len(s.header.columns)+len(s.header.rows)+len(s.profiles)) * 4, 32768} {
 		if amount > ^uint64(0)-work {
 			return ^uint64(0)
 		}
 		work += amount
 	}
-	return work
+	freqBands := 1
+	if s.header.frequency {
+		freqBands = min(4-int(s.primary.bands), 4-int(s.decodeBand))
+	}
+	maxCol := uint64(0)
+	for column := range columns {
+		colSingle := jxrSpatialRowWork(s, column)
+		if s.header.frequency {
+			colSingle = jxrFrequencyRowWork(s, column)
+		}
+		if colSingle == ^uint64(0) {
+			return ^uint64(0)
+		}
+		if colSingle > maxCol {
+			maxCol = colSingle
+		}
+		width := uint64(s.header.columns[column+1] - s.header.columns[column])
+		colWork := quant + 4096
+		for _, p := range [2]*jxrPlane{&s.primary, s.alpha} {
+			if p == nil {
+				continue
+			}
+			pred := jxrPredictionRowWork(width, p.channels)
+			copies := 1
+			if s.header.frequency {
+				copies = min(3, min(freqBands, 4-int(p.bands)))
+			}
+			for range copies {
+				if pred > ^uint64(0)-colWork {
+					return ^uint64(0)
+				}
+				colWork += pred
+			}
+		}
+		if s.input != nil {
+			windows := uint64(freqBands) * jxrReaderAtWork
+			if windows > ^uint64(0)-colWork {
+				return ^uint64(0)
+			}
+			colWork += windows
+		}
+		if colWork > ^uint64(0)-work {
+			return ^uint64(0)
+		}
+		work += colWork
+	}
+	return max(work, maxCol)
 }
 
 // jxrRowReconstructionStream 建立用于行容量与连续存储布局的全宽行几何视图，不改写包字节或原始分块边界
@@ -1643,7 +1879,7 @@ func jxrUpsampleRowWork(s *jxrStream) uint64 {
 		}
 		channels++
 	}
-	stride := channels * 256 * 8 * 3
+	stride := channels * 256 * 4 * 3
 	width := uint64(s.header.columns[1])
 	if width == 0 || width > (^uint64(0)-1024)/stride {
 		return ^uint64(0)
@@ -1711,11 +1947,25 @@ func newJXRUpsampleRows(ctx context.Context, s *jxrStream, maximum uint64) (*jxr
 	r.image.header = s.header
 	r.image.header.height, r.image.header.top, r.image.header.bottom = 48, 0, 0
 	r.image.header.rows = r.rows[:]
-	r.image.primary = jxrCoefficients{plane: s.primary, high: make([]int64, r.width*s.primary.channels*256*3), longWord: s.header.longWord}
+	high, highPool := getJXRInt32Buf(r.width * s.primary.channels * 256 * 3)
+	r.image.primary = jxrCoefficients{plane: s.primary, high: high, highPool: highPool, longWord: s.header.longWord}
 	if s.alpha != nil {
-		r.image.alpha = &jxrCoefficients{plane: *s.alpha, high: make([]int64, r.width*256*3), longWord: s.header.longWord}
+		alphaHigh, alphaPool := getJXRInt32Buf(r.width * 256 * 3)
+		r.image.alpha = &jxrCoefficients{plane: *s.alpha, high: alphaHigh, highPool: alphaPool, longWord: s.header.longWord}
 	}
-	return r, ctx.Err()
+	if err := ctx.Err(); err != nil {
+		r.release()
+		return nil, err
+	}
+	return r, nil
+}
+
+// release 归还上采样三行样本缓存持有的池化存储
+func (r *jxrUpsampleRows) release() {
+	if r == nil {
+		return
+	}
+	r.image.release()
 }
 
 // accept 保存连续最终样本行并在下一行已完成时输出前一行，始终保留真实上下插值邻域
@@ -1856,7 +2106,7 @@ func (d *Decoder) decodeUncompressedStripsLocked(ctx context.Context, write Rast
 
 // stripJXRFlexbits 从空间模式反量化前的高通系数中精确剥离精细位，结果等价于全零精细位包
 // 入参: p 平面信息, bits 当前宏块亮度及色度精细位数, values 宏块高通系数切片
-func stripJXRFlexbits(p *jxrPlane, bits [2]uint8, values []int64) {
+func stripJXRFlexbits(p *jxrPlane, bits [2]uint8, values []int32) {
 	for ch := range p.channels {
 		group := 0
 		if ch != 0 {
@@ -1874,11 +2124,11 @@ func stripJXRFlexbits(p *jxrPlane, bits [2]uint8, values []int64) {
 		}
 		base := ch * 256
 		for i := range blocks * 16 {
-			v := values[base+i]
+			v := int64(values[base+i])
 			if v > 0 {
-				values[base+i] = (v >> width) << width
+				values[base+i] = int32((v >> width) << width)
 			} else if v < 0 {
-				values[base+i] = -((-v >> width) << width)
+				values[base+i] = int32(-((-v >> width) << width))
 			}
 		}
 	}

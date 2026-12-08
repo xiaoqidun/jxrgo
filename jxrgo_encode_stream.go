@@ -420,8 +420,8 @@ func (img *jxrCoefficientImage) outputWork(s *jxrStream) uint64 {
 			var macro jxrEncodedMacro
 			for _, term := range [][2]uint64{
 				{macro.payloadWork(p.plane.channels), 1}, {2048, 1},
-				{uint64(cap(p.low) - len(p.low)), 8},
-				{uint64(cap(p.high) - len(p.high)), 8},
+				{uint64(cap(p.low) - len(p.low)), 4},
+				{uint64(cap(p.high) - len(p.high)), 4},
 				{uint64(cap(p.info) - len(p.info)), 6},
 			} {
 				if term[0] > (^uint64(0)-work)/term[1] {

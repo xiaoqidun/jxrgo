@@ -498,6 +498,7 @@ func (source *jxrRasterSource) copyCoefficientRegionRows(ctx context.Context, ta
 		if err != nil {
 			return err
 		}
+		defer output.samples.release()
 	}
 	if err := walkJXRReconstructedRows(ctx, s, reader, maximum, output.accept); err != nil {
 		return err
@@ -531,6 +532,9 @@ func (output *jxrRegionRowOutput) finish(ctx context.Context) error {
 func (output *jxrRegionRowOutput) copy(ctx context.Context, h *jxrHeader, views []jxrComponentView, alpha *jxrComponentView, macroY int) error {
 	if color := output.source.container.format.color; color == 1 || color == 2 {
 		return output.copyNative(ctx, h, views, alpha, macroY)
+	}
+	if done, err := output.copyUnsignedFast(ctx, h, views, alpha, macroY); err != nil || done {
+		return err
 	}
 	source := output.source
 	s := &source.primary
@@ -589,6 +593,183 @@ func (output *jxrRegionRowOutput) copy(ctx context.Context, h *jxrHeader, views 
 		}
 	}
 	return ctx.Err()
+}
+
+// copyUnsignedFast 在无旋转无子采样的无符号整数主流路径上将重建行直接写入目标区域平面切片
+// 入参: ctx Context, h 当前样本窗口及行偏移, views 主平面样本, alpha 透明度视图, macroY 原块宏块行号
+// 返回: bool 是否已由快路径完成, error 数值范围或取消错误
+func (output *jxrRegionRowOutput) copyUnsignedFast(ctx context.Context, h *jxrHeader, views []jxrComponentView, alpha *jxrComponentView, macroY int) (bool, error) {
+	if output.transform != 0 {
+		return false, nil
+	}
+	source := output.source
+	s := &source.primary
+	y0 := max(0, int(s.header.top)-macroY*16)
+	y1 := min(16, int(s.header.top)+int(s.header.height)-macroY*16)
+	if y0 >= y1 {
+		return true, ctx.Err()
+	}
+	rowW := int(s.header.width)
+	format := &source.container.format
+	spec, ok := makeJXRUnsignedFastSpec(h, &s.primary, format.number, format.channels, false)
+	if !ok {
+		return false, nil
+	}
+	if format.alpha != (alpha != nil) || output.alphaOnly && !format.alpha && (spec.color != 0 || spec.outChannels != 1) {
+		return false, nil
+	}
+	hLeft, hTop := int(h.left), int(h.top)
+	layout, ok := checkJXRUnsignedViews(views, spec.inChannels, hLeft, hTop+y0, rowW, y1-y0)
+	if !ok {
+		return false, nil
+	}
+	var aSpec jxrUnsignedFastSpec
+	var aLayout jxrUnsignedViewLayout
+	if alpha != nil {
+		if s.alpha == nil {
+			return false, nil
+		}
+		var aSpecOK, aViewOK bool
+		aSpec, aSpecOK = makeJXRUnsignedFastSpec(h, s.alpha, format.number, 1, true)
+		aLayout, aViewOK = checkJXRUnsignedViews([]jxrComponentView{*alpha}, 1, hLeft, hTop+y0, rowW, y1-y0)
+		if !aSpecOK || !aViewOK {
+			return false, nil
+		}
+	}
+	target, origin, region := output.target, output.origin, output.region
+	regionW, regionPixels := region.Dx(), region.Dx()*region.Dy()
+	var p0, p1, p2, p3, pAlpha []uint16
+	if !output.alphaOnly {
+		if len(target.planes) < spec.outChannels {
+			return false, nil
+		}
+		for i := range spec.outChannels {
+			if target.planes[i].words != nil || len(target.planes[i].values) < regionPixels {
+				return false, nil
+			}
+		}
+		p0 = target.planes[0].values
+		if spec.outChannels > 1 {
+			p1 = target.planes[1].values
+		}
+		if spec.outChannels > 2 {
+			p2 = target.planes[2].values
+		}
+		if spec.outChannels > 3 {
+			p3 = target.planes[3].values
+		}
+	}
+	if format.alpha || output.alphaOnly {
+		if len(target.planes) == 0 {
+			return false, nil
+		}
+		last := &target.planes[len(target.planes)-1]
+		if last.words != nil || len(last.values) < regionPixels {
+			return false, nil
+		}
+		pAlpha = last.values
+	}
+	writeStart := max(0, region.Min.X-origin.X)
+	writeEnd := min(rowW, region.Max.X-origin.X)
+	writeLen := writeEnd - writeStart
+	for y := y0; y < y1; y++ {
+		if err := ctx.Err(); err != nil {
+			return true, err
+		}
+		sy := y + hTop
+		py := macroY*16 + y - int(s.header.top) + origin.Y
+		if py < region.Min.Y || py >= region.Max.Y || writeLen <= 0 {
+			for start := 0; start < rowW; start += 1024 {
+				if start > 0 {
+					if err := ctx.Err(); err != nil {
+						return true, err
+					}
+				}
+				seg := min(1024, rowW-start)
+				if err := jxrCheckUnsignedRow(&spec, layout, sy, hLeft+start, seg); err != nil {
+					return true, err
+				}
+				if alpha != nil {
+					if err := jxrCheckUnsignedRow(&aSpec, aLayout, sy, hLeft+start, seg); err != nil {
+						return true, err
+					}
+				}
+			}
+			continue
+		}
+		for start := 0; start < writeStart; start += 1024 {
+			if start > 0 {
+				if err := ctx.Err(); err != nil {
+					return true, err
+				}
+			}
+			seg := min(1024, writeStart-start)
+			if err := jxrCheckUnsignedRow(&spec, layout, sy, hLeft+start, seg); err != nil {
+				return true, err
+			}
+			if alpha != nil {
+				if err := jxrCheckUnsignedRow(&aSpec, aLayout, sy, hLeft+start, seg); err != nil {
+					return true, err
+				}
+			}
+		}
+		dstBase := (py-region.Min.Y)*regionW + writeStart + origin.X - region.Min.X
+		for offX := 0; offX < writeLen; offX += 1024 {
+			if offX > 0 || writeStart > 0 {
+				if err := ctx.Err(); err != nil {
+					return true, err
+				}
+			}
+			seg := min(1024, writeLen-offX)
+			xLeft, dOff := hLeft+writeStart+offX, dstBase+offX
+			if !output.alphaOnly {
+				var d1, d2, d3 []uint16
+				if p1 != nil {
+					d1 = p1[dOff:]
+				}
+				if p2 != nil {
+					d2 = p2[dOff:]
+				}
+				if p3 != nil {
+					d3 = p3[dOff:]
+				}
+				if err := jxrWriteUnsignedPlanarRow(&spec, layout, sy, xLeft, seg, p0[dOff:], d1, d2, d3); err != nil {
+					return true, err
+				}
+				if alpha != nil {
+					if err := jxrWriteUnsignedPlanarRow(&aSpec, aLayout, sy, xLeft, seg, pAlpha[dOff:], nil, nil, nil); err != nil {
+						return true, err
+					}
+				}
+			} else if alpha == nil {
+				if err := jxrWriteUnsignedPlanarRow(&spec, layout, sy, xLeft, seg, pAlpha[dOff:], nil, nil, nil); err != nil {
+					return true, err
+				}
+			} else {
+				if err := jxrCheckUnsignedRow(&spec, layout, sy, xLeft, seg); err != nil {
+					return true, err
+				}
+				if err := jxrWriteUnsignedPlanarRow(&aSpec, aLayout, sy, xLeft, seg, pAlpha[dOff:], nil, nil, nil); err != nil {
+					return true, err
+				}
+			}
+		}
+		for start := writeEnd; start < rowW; start += 1024 {
+			if err := ctx.Err(); err != nil {
+				return true, err
+			}
+			seg := min(1024, rowW-start)
+			if err := jxrCheckUnsignedRow(&spec, layout, sy, hLeft+start, seg); err != nil {
+				return true, err
+			}
+			if alpha != nil {
+				if err := jxrCheckUnsignedRow(&aSpec, aLayout, sy, hLeft+start, seg); err != nil {
+					return true, err
+				}
+			}
+		}
+	}
+	return true, ctx.Err()
 }
 
 // copyNative 按各原生分量采样网格转换已重建行，不进行色度插值、RGB转换或相位推断

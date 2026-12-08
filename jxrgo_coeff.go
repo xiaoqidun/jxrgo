@@ -17,7 +17,20 @@ package jxrgo
 import (
 	"context"
 	"fmt"
+	"math/bits"
+	"sync"
 )
+
+// jxrPoolMinShift、jxrPoolMaxShift、jxrPoolBuckets与jxrPoolMaxInt32定义系数平面分桶池的容量范围与桶数
+const (
+	jxrPoolMinShift = 10
+	jxrPoolMaxShift = 24
+	jxrPoolBuckets  = (jxrPoolMaxShift-jxrPoolMinShift)*2 + 1
+	jxrPoolMaxInt32 = 1 << jxrPoolMaxShift
+)
+
+// jxrInt32Pools 按二的幂次分桶复用解码侧三十二位变换系数缓冲
+var jxrInt32Pools [jxrPoolBuckets]sync.Pool
 
 // jxrScanOrder 保存低通及水平、垂直高通的初始逆扫描顺序
 var jxrScanOrder = [2][16]uint8{{0, 4, 1, 5, 8, 2, 9, 6, 12, 3, 10, 13, 7, 14, 11, 15}, {0, 1, 2, 5, 4, 3, 6, 9, 8, 7, 12, 15, 13, 10, 11, 14}}
@@ -34,14 +47,21 @@ type jxrMacroInfo struct {
 	bits     [2]uint8
 }
 
+// jxrInt32Buf 包装池化三十二位系数切片以避免接口装箱分配
+type jxrInt32Buf struct {
+	data []int32
+}
+
 // jxrCoefficients 保存单平面逐宏块的低通、高通系数及跨包状态
 type jxrCoefficients struct {
 	plane    jxrPlane
 	longWord bool
 	workers  int
-	low      []int64
-	high     []int64
+	low      []int32
+	high     []int32
 	info     []jxrMacroInfo
+	lowPool  *jxrInt32Buf
+	highPool *jxrInt32Buf
 }
 
 // jxrCoefficientImage 保存有界双平面系数，不将系数解析视为像素重建
@@ -77,7 +97,7 @@ type jxrScan struct {
 
 // jxrComponentView 保存按宏块及分量存储的二维系数或样本视图，masks高低四位分别保存垂直和水平块内掩码
 type jxrComponentView struct {
-	data        []int64
+	data        []int32
 	width       int
 	height      int
 	columns     int
@@ -155,7 +175,7 @@ func (s *jxrStream) coefficientWork() uint64 {
 		}
 		row += other
 	}
-	stride := uint64(channels)*272*8 + planes*6
+	stride := uint64(channels)*272*4 + planes*6
 	if stride == 0 || count > ^uint64(0)/stride {
 		return ^uint64(0)
 	}
@@ -223,10 +243,10 @@ func (s *jxrStream) coefficientsContext(ctx context.Context, data []byte, maxWor
 		return nil, &LimitError{Resource: "JPEG XR coefficient working budget", Limit: limit, Required: baseWork}
 	}
 	count := uint64(s.header.columns[len(s.header.columns)-1]) * uint64(s.header.rows[len(s.header.rows)-1])
-	img := &jxrCoefficientImage{header: s.header, primary: newJXRCoefficients(&s.primary, int(count), s.header.longWord)}
+	img := &jxrCoefficientImage{header: s.header, primary: newPooledJXRCoefficients(&s.primary, int(count), s.header.longWord)}
 	img.primary.workers = s.workers
 	if s.alpha != nil {
-		alpha := newJXRCoefficients(s.alpha, int(count), s.header.longWord)
+		alpha := newPooledJXRCoefficients(s.alpha, int(count), s.header.longWord)
 		alpha.workers = s.workers
 		img.alpha = &alpha
 	}
@@ -266,19 +286,115 @@ func (s *jxrStream) coefficientsContext(ctx context.Context, data []byte, maxWor
 		}
 		return img.readSpatial(runCtx, data, stream, tile)
 	}); err != nil {
+		img.release()
 		return nil, err
 	}
 	if err := ctx.Err(); err != nil {
+		img.release()
 		return nil, err
 	}
 	return img, nil
+}
+
+// jxrInt32Bucket 计算目标长度对应的半档分桶下标，超出上下限时返回负一表示不入池
+// 入参: n 所需三十二位元素数量
+// 返回: int 分桶下标，负一表示不池化
+func jxrInt32Bucket(n int) int {
+	if n <= 0 || n > jxrPoolMaxInt32 {
+		return -1
+	}
+	if n <= 1<<jxrPoolMinShift {
+		return 0
+	}
+	shift := bits.Len(uint(n - 1))
+	base := (shift - 1 - jxrPoolMinShift) * 2
+	if n <= 3<<(shift-2) {
+		return base + 1
+	}
+	return base + 2
+}
+
+// jxrInt32BucketCap 返回指定分桶对应的标准切片容量
+// 入参: bucket 合法分桶下标
+// 返回: int 分桶切片容量
+func jxrInt32BucketCap(bucket int) int {
+	shift := jxrPoolMinShift + bucket/2
+	if bucket&1 == 0 {
+		return 1 << shift
+	}
+	return 3 << (shift - 1)
+}
+
+// getJXRInt32Buf 从分桶池取出已清零的三十二位系数缓冲，超限时直接分配
+// 入参: n 所需三十二位元素数量
+// 返回: []int32 清零后的系数切片, *jxrInt32Buf 归还句柄，非池化时为nil
+func getJXRInt32Buf(n int) ([]int32, *jxrInt32Buf) {
+	bucket := jxrInt32Bucket(n)
+	if bucket < 0 {
+		return make([]int32, n), nil
+	}
+	if cached := jxrInt32Pools[bucket].Get(); cached != nil {
+		buf := cached.(*jxrInt32Buf)
+		return buf.data[:n], buf
+	}
+	buf := &jxrInt32Buf{data: make([]int32, jxrInt32BucketCap(bucket))}
+	return buf.data[:n], buf
+}
+
+// putJXRInt32Buf 将合法容量的三十二位系数缓冲归还至对应分桶池
+// 入参: buf 池化缓冲句柄
+func putJXRInt32Buf(buf *jxrInt32Buf) {
+	if buf == nil {
+		return
+	}
+	bucket := jxrInt32Bucket(len(buf.data))
+	if bucket >= 0 && len(buf.data) == jxrInt32BucketCap(bucket) {
+		jxrInt32Pools[bucket].Put(buf)
+	}
+}
+
+// newPooledJXRCoefficients 从分桶池分配解码侧单平面系数缓冲，需在解码完成后归还
+// 入参: plane 图像平面, count 宏块数量, longWord 是否使用三十二位数值范围
+// 返回: jxrCoefficients 已清零的系数缓冲
+func newPooledJXRCoefficients(plane *jxrPlane, count int, longWord bool) jxrCoefficients {
+	low, lowPool := getJXRInt32Buf(count * plane.channels * 16)
+	high, highPool := getJXRInt32Buf(count * plane.channels * 256)
+	return jxrCoefficients{plane: *plane, longWord: longWord, low: low, high: high, info: make([]jxrMacroInfo, count), lowPool: lowPool, highPool: highPool}
+}
+
+// release 清零并归还单平面持有的池化系数缓冲，清除本地引用防止重复归还或并发共享
+func (c *jxrCoefficients) release() {
+	if c == nil {
+		return
+	}
+	if c.lowPool != nil {
+		clear(c.low)
+		putJXRInt32Buf(c.lowPool)
+	}
+	if c.highPool != nil {
+		clear(c.high)
+		putJXRInt32Buf(c.highPool)
+	}
+	c.lowPool, c.highPool = nil, nil
+	c.low, c.high = nil, nil
+}
+
+// release 归还双平面系数图像持有的池化系数缓冲
+func (img *jxrCoefficientImage) release() {
+	if img == nil {
+		return
+	}
+	img.primary.release()
+	if img.alpha != nil {
+		img.alpha.release()
+	}
 }
 
 // newJXRCoefficients 分配已通过总容量检查的单平面系数缓冲
 // 入参: plane 图像平面, count 宏块数量, longWord 是否使用三十二位数值范围
 // 返回: jxrCoefficients 空系数缓冲
 func newJXRCoefficients(plane *jxrPlane, count int, longWord bool) jxrCoefficients {
-	return jxrCoefficients{plane: *plane, longWord: longWord, low: make([]int64, count*plane.channels*16), high: make([]int64, count*plane.channels*256), info: make([]jxrMacroInfo, count)}
+	return jxrCoefficients{plane: *plane, longWord: longWord, low: make([]int32, count*plane.channels*16), high: make([]int32, count*plane.channels*256), info: make([]jxrMacroInfo, count)}
 }
 
 // jxrEmptyFlexPacket 判断频率模式精细位包是否因逃逸值或尾余不足四字节而为空包
@@ -300,21 +416,25 @@ func jxrEmptyFlexPacket(s *jxrStream, data []byte, index int) bool {
 // 入参: data 独立码流, s 已校验的码流头, index 包编号
 // 返回: jxrBits 包起点读取器
 func jxrPacketReader(data []byte, s *jxrStream, index int) jxrBits {
-	return jxrBits{data: data, bit: (s.dataStart + s.packets[index]) * 8, input: s.input}
+	var safeEnd uint64
+	if s.input == nil && uint64(len(data)) >= 8 && uint64(len(data)) <= ^uint64(0)/8 {
+		safeEnd = uint64(len(data))
+	}
+	return jxrBits{data: data, bit: (s.dataStart + s.packets[index]) * 8, safeEnd: safeEnd, input: s.input}
 }
 
 // lowMacro 取得当前宏块的逐分量低通视图
 // 入参: at 宏块编号
-// 返回: []int64 分量步长为16的系数视图
-func (c *jxrCoefficients) lowMacro(at int) []int64 {
+// 返回: []int32 分量步长为16的系数视图
+func (c *jxrCoefficients) lowMacro(at int) []int32 {
 	stride := c.plane.channels * 16
 	return c.low[at*stride : (at+1)*stride]
 }
 
 // highMacro 取得当前宏块的逐分量高通视图
 // 入参: at 宏块编号
-// 返回: []int64 分量步长为256的系数视图
-func (c *jxrCoefficients) highMacro(at int) []int64 {
+// 返回: []int32 分量步长为256的系数视图
+func (c *jxrCoefficients) highMacro(at int) []int32 {
 	stride := c.plane.channels * 256
 	return c.high[at*stride : (at+1)*stride]
 }
@@ -333,7 +453,7 @@ func (c *jxrCoefficients) storeDCComponents(at int, q *jxrTileQuant, dc []int64)
 		if err != nil {
 			return err
 		}
-		low[ch*16] = value
+		low[ch*16] = int32(value)
 	}
 	return nil
 }
@@ -347,7 +467,11 @@ func (c *jxrCoefficients) storeLowComponents(at int, values [][16]int64) error {
 	}
 	low := c.lowMacro(at)
 	for i := range c.plane.channels {
-		copy(low[i*16:(i+1)*16], values[i][:])
+		dst := low[i*16 : (i+1)*16]
+		src := &values[i]
+		for k := range 16 {
+			dst[k] = int32(src[k])
+		}
 	}
 	return nil
 }
@@ -360,14 +484,18 @@ func (c *jxrCoefficients) finishHighComponents(at int, q *jxrTileQuant, low [][1
 		return fmt.Errorf("%w: JPEG XR highpass direction storage", ErrInvalid)
 	}
 	values := c.highMacro(at)
-	if err := dequantJXRHighChecked(&c.plane, values, q, int(c.info[at].hpIndex), c.longWord); err != nil {
+	if err := dequantJXRHigh32Checked(&c.plane, values, q, int(c.info[at].hpIndex), c.longWord); err != nil {
 		return err
 	}
 	mode := c.info[at].scanMode
 	if c.plane.legacyHighpassPrediction {
 		view := c.lowMacro(at)
 		for i := range c.plane.channels {
-			copy(low[i][:], view[i*16:(i+1)*16])
+			src := view[i*16 : (i+1)*16]
+			dst := &low[i]
+			for k := range 16 {
+				dst[k] = int64(src[k])
+			}
 		}
 		var err error
 		mode, err = jxrHighpassModeChecked(&c.plane, low[:c.plane.channels])
@@ -375,11 +503,11 @@ func (c *jxrCoefficients) finishHighComponents(at int, q *jxrTileQuant, low [][1
 			return err
 		}
 	}
-	if err := applyJXRHighPredictionChecked(&c.plane, values, mode, false); err != nil {
+	if err := applyJXRHighPrediction32Checked(&c.plane, values, mode, false); err != nil {
 		return err
 	}
 	if !c.longWord && mode != 2 {
-		return checkJXRWords(values, false)
+		return checkJXRWords32(values, false)
 	}
 	return nil
 }
@@ -534,13 +662,13 @@ func (v *jxrComponentView) index(x, y int) int {
 // 入参: x, y 视图内坐标
 // 返回: int64 当前值
 func (v *jxrComponentView) at(x, y int) int64 {
-	return v.data[v.index(x, y)]
+	return int64(v.data[v.index(x, y)])
 }
 
 // set 修改已校验坐标的系数或样本值
 // 入参: x, y 视图内坐标, value 新值
 func (v *jxrComponentView) set(x, y int, value int64) {
-	v.data[v.index(x, y)] = value
+	v.data[v.index(x, y)] = int32(value)
 }
 
 // readFrequency 按独立频带包解析系数，预测缓存及编码状态分别属于当前分块
@@ -706,7 +834,7 @@ func (c *jxrCoefficients) readDC(b *jxrBits, decoder *jxrDC, q *jxrTileQuant, m 
 	} else {
 		low := c.lowMacro(m.at)
 		for i := range c.plane.channels {
-			low[i*16] = dc[i]
+			low[i*16] = int32(dc[i])
 		}
 	}
 	return nil
@@ -734,7 +862,7 @@ func (c *jxrCoefficients) readLP(b *jxrBits, decoder *jxrLP, q *jxrTileQuant, m 
 	dc := scratch.dc
 	low := c.lowMacro(m.at)
 	for i := range c.plane.channels {
-		dc[i] = low[i*16]
+		dc[i] = int64(low[i*16])
 	}
 	storeJXRLowChecked(&c.plane, dc[:c.plane.channels], values[:c.plane.channels], info.lpIndex, cache)
 	mode, err := jxrHighpassModeChecked(&c.plane, values[:c.plane.channels])

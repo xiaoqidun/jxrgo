@@ -18,10 +18,11 @@ import (
 	"context"
 	"encoding/binary"
 	"fmt"
+	"math"
 	"sync/atomic"
 )
 
-// jxrSafeShortLimit 与 jxrSafeLongLimit 限制十六位和三十二位零溢出快路径的安全输入上界
+// jxrSafeShortLimit与jxrSafeLongLimit限制十六位和三十二位零溢出快路径的安全输入上界
 const (
 	jxrSafeShortLimit = uint64(1 << 10)
 	jxrSafeLongLimit  = uint64(1 << 26)
@@ -70,13 +71,17 @@ var jxrModelChromaWeight = [2][3]int{{120, 37, 2}, {120, 18, 1}}
 
 // jxrBits 保存高位优先的JPEG XR读取位置及首次错误，后续读取不越过输入
 type jxrBits struct {
-	data   []byte
-	bit    uint64
-	end    uint64
-	base   uint64
-	err    error
-	parser *jxrParser
-	input  *jxrReaderAt
+	err      error
+	bit      uint64
+	cache    uint64
+	cacheEnd uint64
+	avail    uint64
+	safeEnd  uint64
+	end      uint64
+	base     uint64
+	data     []byte
+	parser   *jxrParser
+	input    *jxrReaderAt
 }
 
 // jxrSharedWriteBudget 在并发分块编码期间以原子操作共享并约束全部输出缓冲的瞬时总容量
@@ -132,29 +137,132 @@ type jxrArithmetic struct {
 	longWord         bool
 }
 
+// seek 调整位读取位置并失效缓冲寄存器
+// 入参: bit 目标位偏移
+func (b *jxrBits) seek(bit uint64) {
+	b.bit = bit
+	b.cache = 0
+	b.avail = 0
+	b.cacheEnd = 0
+}
+
+// refill 仅在余量不足三十二位或位置变更时于安全上界内批量加载六十四位至缓冲寄存器
+// 返回: bool 是否具备至少三十二位有效数据
+func (b *jxrBits) refill() bool {
+	if b.err != nil {
+		b.avail = 0
+		return false
+	}
+	if b.avail >= 32 && b.bit+b.avail == b.cacheEnd {
+		return true
+	}
+	at := b.bit
+	start := at >> 3
+	if r := b.input; r != nil {
+		if r.ctx != nil {
+			if err := r.ctx.Err(); err != nil {
+				b.err = err
+				b.avail = 0
+				return false
+			}
+		}
+		limit := b.safeEnd
+		if limit == 0 {
+			limit = r.size
+			if b.end != 0 && b.end < limit {
+				limit = b.end
+			}
+			if limit > ^uint64(0)/8 || limit < 8 || r.base > math.MaxInt64 {
+				b.avail = 0
+				return false
+			}
+			b.safeEnd = limit
+		}
+		if start > limit-8 {
+			b.avail = 0
+			return false
+		}
+		var buf []byte
+		if start >= r.start && start-r.start <= uint64(r.count) && uint64(r.count)-(start-r.start) >= 8 {
+			off := start - r.start
+			buf = r.buffer[off : off+8]
+		} else {
+			var err error
+			buf, err = r.boundedBytes(start, 8, b.end)
+			if err != nil {
+				b.err = err
+				b.avail = 0
+				return false
+			}
+		}
+		shift := uint(at & 7)
+		b.cache = binary.BigEndian.Uint64(buf) << shift
+		b.avail = uint64(64 - shift)
+		b.cacheEnd = at + b.avail
+		return true
+	}
+	limit := b.safeEnd
+	if limit == 0 {
+		limit = uint64(len(b.data))
+		if b.end != 0 {
+			limit = b.end
+		}
+		if limit > uint64(len(b.data)) || limit > ^uint64(0)/8 || limit < 8 {
+			b.avail = 0
+			return false
+		}
+		b.safeEnd = limit
+	}
+	if start <= limit-8 {
+		shift := uint(at & 7)
+		b.cache = binary.BigEndian.Uint64(b.data[start:start+8]) << shift
+		b.avail = uint64(64 - shift)
+		b.cacheEnd = at + b.avail
+		return true
+	}
+	b.avail = 0
+	return false
+}
+
+// ensure 保证位缓冲寄存器至少保存指定数量的连续位
+// 入参: count 所需位数，不超过三十二
+// 返回: bool 缓冲寄存器是否满足要求
+func (b *jxrBits) ensure(count uint64) bool {
+	return b.avail >= count && b.err == nil && b.bit+b.avail == b.cacheEnd || b.refill()
+}
+
 // read 读取不超过三十二位的无符号值，截断时记录错误并停止推进
 // 入参: count 位数
 // 返回: uint32 读取值，发生错误时为零
 func (b *jxrBits) read(count uint) uint32 {
-	if b.err == nil && b.input == nil && count <= 32 {
-		limit := uint64(len(b.data))
-		if b.end != 0 {
-			limit = b.end
+	if n := uint64(count); count-1 < 32 && b.avail >= n && b.err == nil && b.bit+b.avail == b.cacheEnd {
+		v := uint32(b.cache >> (64 - count))
+		b.cache <<= count
+		b.avail -= n
+		b.bit += n
+		return v
+	}
+	return b.readRefill(count)
+}
+
+// readRefill 在位缓冲不足时尝试批量加载并回退至精确读取
+// 入参: count 位数
+// 返回: uint32 读取值，发生错误时为零
+func (b *jxrBits) readRefill(count uint) uint32 {
+	if b.err == nil && count <= 32 {
+		if count == 0 {
+			if b.avail != 0 && b.bit+b.avail == b.cacheEnd {
+				return 0
+			}
+			return b.readSlow(0)
 		}
-		if limit <= uint64(len(b.data)) && limit <= ^uint64(0)/8 {
-			if count == 0 {
-				if b.bit <= limit<<3 {
-					return 0
-				}
-				return b.readSlow(0)
-			}
-			at := b.bit
-			start := at >> 3
-			if start+8 <= limit {
-				window := binary.BigEndian.Uint64(b.data[start : start+8])
-				b.bit = at + uint64(count)
-				return uint32((window << (at & 7)) >> (64 - count))
-			}
+		if b.refill() {
+			n := uint64(count)
+			v := uint32(b.cache >> (64 - count))
+			b.cache <<= count
+			b.avail -= n
+			b.bit += n
+			return v
 		}
 	}
 	return b.readSlow(count)
@@ -164,6 +272,7 @@ func (b *jxrBits) read(count uint) uint32 {
 // 入参: count 位数
 // 返回: uint32 读取值，发生错误时为零
 func (b *jxrBits) readSlow(count uint) uint32 {
+	b.avail = 0
 	if b.err != nil {
 		return 0
 	}
@@ -216,13 +325,25 @@ func (b *jxrBits) length() uint64 {
 // flag 读取单个标志位，读取错误仍保留在当前读取器中
 // 返回: bool 标志值
 func (b *jxrBits) flag() bool {
-	if b.err == nil && b.input == nil {
-		at := b.bit
-		bytePos := at >> 3
-		if bytePos < uint64(len(b.data)) && (b.end == 0 || b.end <= ^uint64(0)/8 && bytePos < b.end) {
-			b.bit = at + 1
-			return (b.data[bytePos]>>(7-(at&7)))&1 != 0
-		}
+	if b.avail != 0 && b.err == nil && b.bit+b.avail == b.cacheEnd {
+		v := int64(b.cache) < 0
+		b.cache <<= 1
+		b.avail--
+		b.bit++
+		return v
+	}
+	return b.flagSlow()
+}
+
+// flagSlow 在位缓冲不足时尝试批量加载并回退至单比特精确读取
+// 返回: bool 标志值
+func (b *jxrBits) flagSlow() bool {
+	if b.refill() {
+		v := int64(b.cache) < 0
+		b.cache <<= 1
+		b.avail--
+		b.bit++
+		return v
 	}
 	return b.readSlow(1) != 0
 }
@@ -640,24 +761,34 @@ func jxrMakeVLC(codes []string) [256]jxrCode {
 // 入参: b 码流读取器, table 标准前缀查找表
 // 返回: uint8 符号，错误保存在读取器中
 func readJXRVLC(b *jxrBits, table *[256]jxrCode) uint8 {
-	if b.err == nil && b.input == nil {
-		limit := uint64(len(b.data))
-		if b.end != 0 {
-			limit = b.end
+	if b.avail >= 8 && b.err == nil && b.bit+b.avail == b.cacheEnd {
+		if c := table[b.cache>>56]; c.bits != 0 {
+			n := uint64(c.bits)
+			b.cache <<= n
+			b.avail -= n
+			b.bit += n
+			return c.value
 		}
-		if limit <= uint64(len(b.data)) && limit <= ^uint64(0)/8 {
-			pos := b.bit
-			at := pos >> 3
-			if at+2 <= limit {
-				code := table[uint8(binary.BigEndian.Uint16(b.data[at:at+2])>>(8-(pos&7)))]
-				if code.bits != 0 {
-					b.bit = pos + uint64(code.bits)
-					return code.value
-				}
-				b.err = fmt.Errorf("%w: JPEG XR variable-length code", ErrInvalid)
-				return 0
-			}
+	}
+	return readJXRVLCRefill(b, table)
+}
+
+// readJXRVLCRefill 在位缓冲不足八位时尝试批量加载并回退至精确前缀解码
+// 入参: b 码流读取器, table 标准前缀查找表
+// 返回: uint8 符号，错误保存在读取器中
+func readJXRVLCRefill(b *jxrBits, table *[256]jxrCode) uint8 {
+	if b.refill() {
+		code := table[b.cache>>56]
+		if code.bits != 0 {
+			n := uint64(code.bits)
+			b.cache <<= n
+			b.avail -= n
+			b.bit += n
+			return code.value
 		}
+		b.err = fmt.Errorf("%w: JPEG XR variable-length code", ErrInvalid)
+		b.avail = 0
+		return 0
 	}
 	return readJXRVLCSlow(b, table)
 }
@@ -666,6 +797,7 @@ func readJXRVLC(b *jxrBits, table *[256]jxrCode) uint8 {
 // 入参: b 码流读取器, table 标准前缀查找表
 // 返回: uint8 符号，错误保存在读取器中
 func readJXRVLCSlow(b *jxrBits, table *[256]jxrCode) uint8 {
+	b.avail = 0
 	if b.err != nil {
 		return 0
 	}
@@ -918,6 +1050,21 @@ func checkJXRWords(values []int64, longWord bool) error {
 	for _, value := range values {
 		if value < low || value > high {
 			return fmt.Errorf("%w: JPEG XR %d-bit coefficient range", ErrInvalid, bits)
+		}
+	}
+	return nil
+}
+
+// checkJXRWords32 检查三十二位系数切片是否满足LONG_WORD_FLAG规定的数值范围
+// 入参: values 待校验的三十二位数组值, longWord 是否使用三十二位数值范围
+// 返回: error 数值范围错误
+func checkJXRWords32(values []int32, longWord bool) error {
+	if longWord {
+		return nil
+	}
+	for _, value := range values {
+		if value < -32768 || value > 32767 {
+			return fmt.Errorf("%w: JPEG XR 16-bit coefficient range", ErrInvalid)
 		}
 	}
 	return nil

@@ -61,7 +61,7 @@ type jxrLowFrequencyRows struct {
 
 // jxrLowGrid 将低频阶段映射为带原编码坐标中心的粗网格，代表值采用正方向平局舍入
 type jxrLowGrid struct {
-	data       []int64
+	data       []int32
 	columns    int
 	width      int
 	height     int
@@ -240,6 +240,11 @@ func (d *Decoder) decodeReducedLocked(ctx context.Context, divisor int) (*Raster
 	d.bindInputContext(ctx)
 	defer d.bindInputContext(nil)
 	var readers [2]*jxrReducedRows
+	defer func() {
+		for _, rd := range readers {
+			rd.release()
+		}
+	}()
 	for i, stream := range [2]*jxrStream{&source.primary, source.alpha} {
 		if stream == nil {
 			continue
@@ -685,7 +690,7 @@ func newJXRLowFrequencyRows(ctx context.Context, data []byte, plan *jxrLowFreque
 		if plane == nil {
 			continue
 		}
-		current := jxrCoefficients{plane: *plane, longWord: s.header.longWord, low: make([]int64, r.width*plane.channels*16), info: make([]jxrMacroInfo, r.width)}
+		current := jxrCoefficients{plane: *plane, longWord: s.header.longWord, low: make([]int32, r.width*plane.channels*16), info: make([]jxrMacroInfo, r.width)}
 		if index == 0 {
 			r.image.primary = current
 		} else {
@@ -783,11 +788,11 @@ func (r *jxrLowFrequencyRows) readRow(ctx context.Context) error {
 						shift = 1
 					}
 					at := (x*plane.plane.channels + channel) * 16
-					value, err := scaleJXRWord(plane.low[at], jxrQuantScale(r.quant[index].dc[channel], plane.plane.scaled, shift), plane.longWord)
+					value, err := scaleJXRWord(int64(plane.low[at]), jxrQuantScale(r.quant[index].dc[channel], plane.plane.scaled, shift), plane.longWord)
 					if err != nil {
 						return err
 					}
-					plane.low[at] = value
+					plane.low[at] = int32(value)
 				}
 			}
 		}
@@ -879,7 +884,7 @@ func (v *jxrLowGrid) value(x, y int) (int64, error) {
 	at := ((y/v.blockRows)*v.columns+x/perWidth)*v.stride + v.offset
 	sum := int64(0)
 	if v.dc {
-		sum = v.data[at]
+		sum = int64(v.data[at])
 		if err := checkJXRWords([]int64{sum}, v.longWord); err != nil {
 			return 0, err
 		}
@@ -888,7 +893,7 @@ func (v *jxrLowGrid) value(x, y int) (int64, error) {
 		at += (y%v.blockRows*v.group)*v.blockWidth + x%perWidth*v.group
 		for dy := range v.group {
 			for dx := range v.group {
-				value := v.data[at+dy*v.blockWidth+dx]
+				value := int64(v.data[at+dy*v.blockWidth+dx])
 				if err := checkJXRWords([]int64{value}, v.longWord); err != nil {
 					return 0, err
 				}
@@ -1008,6 +1013,12 @@ func newJXRHalfReducedRows(ctx context.Context, data []byte, source *jxrStream, 
 	if err != nil {
 		return nil, err
 	}
+	ok := false
+	defer func() {
+		if !ok {
+			rows.release()
+		}
+	}()
 	totalChannels := source.primary.channels
 	if source.alpha != nil {
 		totalChannels += source.alpha.channels
@@ -1054,7 +1065,18 @@ func newJXRHalfReducedRows(ctx context.Context, data []byte, source *jxrStream, 
 	for i := range r.cache {
 		r.cache[i] = make([]int64, samples)
 	}
-	return r, ctx.Err()
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	ok = true
+	return r, nil
+}
+
+// release 归还半尺寸缩减行游标持有的池化系数缓冲
+func (r *jxrReducedRows) release() {
+	if r != nil && r.half != nil {
+		r.half.release()
+	}
 }
 
 // readHalf 将一条完成所有实际逆变换和重叠的原生行直接合并到粗缓存，之后不保留原行视图
@@ -1158,7 +1180,7 @@ func newJXRLowInverseRows(ctx context.Context, data []byte, source *jxrStream, b
 			if plane == nil {
 				continue
 			}
-			current := jxrCoefficients{plane: *plane, longWord: h.longWord, low: make([]int64, r.width*3*plane.channels*16), info: make([]jxrMacroInfo, r.width*3)}
+			current := jxrCoefficients{plane: *plane, longWord: h.longWord, low: make([]int32, r.width*3*plane.channels*16), info: make([]jxrMacroInfo, r.width*3)}
 			if index == 0 {
 				buffer.primary = current
 			} else {
@@ -1249,12 +1271,12 @@ func jxrLowSpatialRowWork(s *jxrStream, tile int) uint64 {
 	}
 	x := tile % (len(s.header.columns) - 1)
 	width := uint64(s.header.columns[x+1] - s.header.columns[x])
-	removed := width * uint64(channels) * 256 * 8
+	removed := width * uint64(channels) * 256 * 4
 	if removed > work {
 		return ^uint64(0)
 	}
 	work -= removed
-	extra := uint64(channels)*272*8 + planes*6 + 1024
+	extra := uint64(channels)*272*4 + planes*6 + 1024
 	if extra > ^uint64(0)-work {
 		return ^uint64(0)
 	}
@@ -1288,7 +1310,7 @@ func newJXRLowSpatialRows(ctx context.Context, data []byte, s *jxrStream, tile, 
 		if plane == nil {
 			continue
 		}
-		current := jxrCoefficients{plane: *plane, longWord: s.header.longWord, low: make([]int64, r.width*plane.channels*16), info: make([]jxrMacroInfo, r.width)}
+		current := jxrCoefficients{plane: *plane, longWord: s.header.longWord, low: make([]int32, r.width*plane.channels*16), info: make([]jxrMacroInfo, r.width)}
 		macro := newJXRCoefficients(plane, 1, s.header.longWord)
 		if index == 0 {
 			r.image.primary, r.macro.primary = current, macro
@@ -1469,7 +1491,7 @@ func newJXRLowTileRows(ctx context.Context, data []byte, source *jxrStream, band
 		if plane == nil {
 			continue
 		}
-		current := jxrCoefficients{plane: *plane, longWord: source.header.longWord, low: make([]int64, width*plane.channels*16), info: make([]jxrMacroInfo, width)}
+		current := jxrCoefficients{plane: *plane, longWord: source.header.longWord, low: make([]int32, width*plane.channels*16), info: make([]jxrMacroInfo, width)}
 		if index == 0 {
 			r.image.primary = current
 		} else {

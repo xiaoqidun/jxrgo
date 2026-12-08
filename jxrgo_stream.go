@@ -637,7 +637,8 @@ func (parser *jxrParser) imageHeaders(b *jxrBits, maxPixels uint64) (jxrStream, 
 	if err != nil {
 		return s, err
 	}
-	b.bit, b.parser = uint64(s.header.planeStart)*8, parser
+	b.seek(uint64(s.header.planeStart) * 8)
+	b.parser = parser
 	s.primary, err = readJXRPlane(b, &s.header, false)
 	if err != nil {
 		return s, err

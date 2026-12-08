@@ -19,7 +19,7 @@ import (
 	"math/bits"
 )
 
-// jxrLongWordMin 与 jxrLongWordMax 保存三十二位有符号系数的允许上下界
+// jxrLongWordMin与jxrLongWordMax保存三十二位有符号系数的允许上下界
 const (
 	jxrLongWordMin = -int64(1) << 31
 	jxrLongWordMax = int64(1)<<31 - 1
@@ -250,6 +250,37 @@ func (c *jxrDC) readResidualChecked(b *jxrBits, p *jxrPlane, values []int64) [2]
 // 入参: b 码流读取器
 // 返回: uint8 三分量标志，错误保存在读取器中
 func readJXRDCFlags(b *jxrBits) uint8 {
+	if b.ensure(5) {
+		cache := b.cache
+		lz := uint(bits.LeadingZeros64(cache))
+		var value uint8
+		var used uint
+		switch lz {
+		case 0:
+			value = uint8((cache>>62)&1) * 4
+			used = 2
+		case 1:
+			value = 5 + uint8((cache>>61)&1)*2
+			used = 3
+		case 2:
+			value = 1
+			used = 3
+		case 3:
+			value = 3
+			used = 4
+		default:
+			if (cache>>59)&1 != 0 {
+				value = 2
+			} else {
+				value = 6
+			}
+			used = 5
+		}
+		b.cache <<= used
+		b.avail -= uint64(used)
+		b.bit += uint64(used)
+		return value
+	}
 	switch b.read(2) {
 	case 2:
 		return 0
@@ -292,46 +323,99 @@ func readJXRDCValue(b *jxrBits, level *jxrPairVLC, bits uint8, present bool) int
 // 入参: b 码流读取器
 // 返回: int64 系数绝对值，错误保存在读取器中
 func (v *jxrPairVLC) absolute(b *jxrBits) int64 {
-	index := uint8(0)
-	if v.table == 0 {
-		if b.flag() {
-			index = 1 + uint8(b.read(1))
-		} else if b.flag() {
-			index = 0
-		} else if b.flag() {
-			index = 3
-		} else if b.flag() {
-			index = 4
+	var index uint8
+	if b.ensure(8) {
+		cache := b.cache
+		lz := uint(bits.LeadingZeros64(cache))
+		var used uint
+		if v.table == 0 {
+			switch lz {
+			case 0:
+				index = 1 + uint8((cache>>62)&1)
+				used = 2
+			case 1:
+				used = 2
+			case 2:
+				index = 3
+				used = 3
+			case 3:
+				index = 4
+				used = 4
+			default:
+				index = 5 + uint8((cache>>59)&1)
+				used = 5
+			}
+		} else if lz < 5 {
+			index = uint8(lz)
+			used = lz + 1
 		} else {
-			index = 5 + uint8(b.read(1))
+			index = 5 + uint8((cache>>58)&1)
+			used = 6
 		}
+		if index == 0 {
+			v.discriminant++
+		} else if index > 1 {
+			v.discriminant--
+		}
+		if index < 6 {
+			extra := uint(jxrLevelBits[index])
+			val := jxrLevelBase[index]
+			if extra != 0 {
+				val += int64((cache << used) >> (64 - extra))
+				used += extra
+			}
+			b.cache = cache << used
+			b.avail -= uint64(used)
+			b.bit += uint64(used)
+			return val
+		}
+		b.cache = cache << used
+		b.avail -= uint64(used)
+		b.bit += uint64(used)
 	} else {
-		for index < 5 && !b.flag() {
-			index++
+		if v.table == 0 {
+			if b.flag() {
+				index = 1 + uint8(b.read(1))
+			} else if b.flag() {
+				index = 0
+			} else if b.flag() {
+				index = 3
+			} else if b.flag() {
+				index = 4
+			} else {
+				index = 5 + uint8(b.read(1))
+			}
+		} else {
+			for index < 5 && !b.flag() {
+				index++
+			}
+			if index == 5 {
+				index += uint8(b.read(1))
+			}
 		}
-		if index == 5 {
-			index += uint8(b.read(1))
+		if b.err != nil {
+			return 0
+		}
+		if index == 0 {
+			v.discriminant++
+		} else if index > 1 {
+			v.discriminant--
+		}
+		if index < 6 {
+			if extra := uint(jxrLevelBits[index]); extra != 0 {
+				return jxrLevelBase[index] + int64(b.read(extra))
+			}
+			return jxrLevelBase[index]
 		}
 	}
-	if b.err != nil {
-		return 0
-	}
-	if index == 0 {
-		v.discriminant++
-	} else if index > 1 {
-		v.discriminant--
-	}
-	if index < 6 {
-		return jxrLevelBase[index] + int64(b.read(uint(jxrLevelBits[index])))
-	}
-	bits := b.read(4) + 4
-	if bits == 19 {
-		bits += b.read(2)
-		if bits == 22 {
-			bits += b.read(3)
+	width := b.read(4) + 4
+	if width == 19 {
+		width += b.read(2)
+		if width == 22 {
+			width += b.read(3)
 		}
 	}
-	return 2 + (int64(1) << bits) + int64(b.read(uint(bits)))
+	return 2 + (int64(1) << width) + int64(b.read(uint(width)))
 }
 
 // adapt 根据判别值切换双编码表，未切换时限制累积判别值
@@ -884,10 +968,140 @@ func newJXRHP() jxrHP {
 	return jxrHP{block: newJXRBlock(), model: newJXRModel(2), scan: [2]jxrScan{newJXRScan(false), newJXRScan(true)}, cbp: newJXRCBP()}
 }
 
+// readJXRFlexBlock 读取单个四乘四高通块的十五个精细位并原地组合三十二位系数
+// 入参: b 码流读取器, blockValues 长度为十六的块系数切片, width 模型细化位数, trim 截断位数, remaining 实际读取位数
+func readJXRFlexBlock(b *jxrBits, blockValues []int32, width, trim uint8, remaining uint) {
+	_ = blockValues[15]
+	need := uint64(remaining + 1)
+	if b.ensure(need) {
+		cache, avail, cacheEnd := b.cache, b.avail, b.cacheEnd
+		rem64 := uint64(remaining)
+		shift := 64 - remaining
+		var ov uint64
+		for n := 1; n < 16; n++ {
+			if avail < need {
+				b.cache, b.avail, b.bit = cache, avail, cacheEnd-avail
+				if ov>>32 != 0 {
+					b.err = fmt.Errorf("%w: JPEG XR 32-bit coefficient range", ErrInvalid)
+					return
+				}
+				if !b.refill() {
+					for ; n < 16; n++ {
+						at := jxrLPTranspose[0][n]
+						value := int64(blockValues[at])
+						ref := int64(b.read(remaining))
+						if value < 0 || value == 0 && ref != 0 && b.flag() {
+							ref = -ref
+						}
+						combined := value<<width + ref<<trim
+						if combined < jxrLongWordMin || combined > jxrLongWordMax {
+							if b.err == nil {
+								b.err = fmt.Errorf("%w: JPEG XR 32-bit coefficient range", ErrInvalid)
+							}
+							return
+						}
+						blockValues[at] = int32(combined)
+					}
+					return
+				}
+				cache, avail, cacheEnd = b.cache, b.avail, b.cacheEnd
+			}
+			at := jxrLPTranspose[0][n]
+			value := int64(blockValues[at])
+			ref := int64(cache >> shift)
+			cache <<= remaining
+			avail -= rem64
+			if value != 0 {
+				sign := value >> 63
+				ref = (ref ^ sign) - sign
+			} else if ref != 0 {
+				sign := int64(cache) >> 63
+				ref = (ref ^ sign) - sign
+				cache <<= 1
+				avail--
+			}
+			combined := value<<width + ref<<trim
+			ov |= uint64(combined) + jxrInt32Bias
+			blockValues[at] = int32(combined)
+		}
+		b.cache, b.avail, b.bit = cache, avail, cacheEnd-avail
+		if ov>>32 != 0 {
+			b.err = fmt.Errorf("%w: JPEG XR 32-bit coefficient range", ErrInvalid)
+		}
+		return
+	}
+	for n := 1; n < 16; n++ {
+		at := jxrLPTranspose[0][n]
+		value := int64(blockValues[at])
+		ref := int64(b.read(remaining))
+		if value < 0 || value == 0 && ref != 0 && b.flag() {
+			ref = -ref
+		}
+		combined := value<<width + ref<<trim
+		if combined < jxrLongWordMin || combined > jxrLongWordMax {
+			if b.err == nil {
+				b.err = fmt.Errorf("%w: JPEG XR 32-bit coefficient range", ErrInvalid)
+			}
+			return
+		}
+		blockValues[at] = int32(combined)
+	}
+}
+
+// readJXRFlexZeroBlock 读取无变长非零系数的四乘四高通块精细位并写入带符号三十二位系数
+// 入参: b 码流读取器, blockValues 长度为十六且已清零的块系数切片, trim 截断位数, remaining 实际读取位数
+func readJXRFlexZeroBlock(b *jxrBits, blockValues []int32, trim uint8, remaining uint) {
+	_ = blockValues[15]
+	need := uint64(remaining + 1)
+	if b.ensure(need) {
+		cache, avail, cacheEnd := b.cache, b.avail, b.cacheEnd
+		rem64 := uint64(remaining)
+		shift := 64 - remaining
+		for n := 1; n < 16; n++ {
+			if avail < need {
+				b.cache, b.avail, b.bit = cache, avail, cacheEnd-avail
+				if !b.refill() {
+					for ; n < 16; n++ {
+						at := jxrLPTranspose[0][n]
+						ref := int64(b.read(remaining))
+						if ref != 0 && b.flag() {
+							ref = -ref
+						}
+						blockValues[at] = int32(ref << trim)
+					}
+					return
+				}
+				cache, avail, cacheEnd = b.cache, b.avail, b.cacheEnd
+			}
+			ref := int64(cache >> shift)
+			cache <<= remaining
+			avail -= rem64
+			if ref != 0 {
+				sign := int64(cache) >> 63
+				ref = (ref ^ sign) - sign
+				cache <<= 1
+				avail--
+				blockValues[jxrLPTranspose[0][n]] = int32(ref << trim)
+			}
+		}
+		b.cache, b.avail, b.bit = cache, avail, cacheEnd-avail
+		return
+	}
+	for n := 1; n < 16; n++ {
+		ref := int64(b.read(remaining))
+		if ref != 0 {
+			if b.flag() {
+				ref = -ref
+			}
+			blockValues[jxrLPTranspose[0][n]] = int32(ref << trim)
+		}
+	}
+}
+
 // readChecked 在平面、块标志与系数缓冲布局已校验前提下读取宏块高通系数并更新模型
 // 入参: b 码流读取器, p 已校验图像平面, pattern 已校验逐分量块标志, control 宏块读取控制, values 系数缓冲
 // 返回: [2]uint8 亮度及其他分量的细化位数，错误保存在读取器中
-func (c *jxrHP) readChecked(b *jxrBits, p *jxrPlane, pattern []uint16, control jxrHPControl, values []int64) [2]uint8 {
+func (c *jxrHP) readChecked(b *jxrBits, p *jxrPlane, pattern []uint16, control jxrHPControl, values []int32) [2]uint8 {
 	bits := c.model.bits
 	if b.err != nil {
 		return bits
@@ -945,20 +1159,22 @@ func (c *jxrHP) readChecked(b *jxrBits, p *jxrPlane, pattern []uint16, control j
 				for _, run := range runs[:count] {
 					position += int(run.run)
 					at := scan.place(position)
-					blockValues[at] = run.value << shift
+					shifted := run.value << shift
+					if shifted < jxrLongWordMin || shifted > jxrLongWordMax {
+						b.err = fmt.Errorf("%w: JPEG XR 32-bit coefficient range", ErrInvalid)
+						return bits
+					}
+					blockValues[at] = int32(shifted)
 					position++
 				}
-			}
-			if readFlex {
-				for n := 1; n < 16; n++ {
-					at := jxrLPTranspose[0][n]
-					value := blockValues[at]
-					ref := int64(b.read(remaining))
-					if value < 0 || value == 0 && ref != 0 && b.flag() {
-						ref = -ref
+				if readFlex {
+					readJXRFlexBlock(b, blockValues, width, trim, remaining)
+					if b.err != nil {
+						return bits
 					}
-					blockValues[at] = value<<width + ref<<trim
 				}
+			} else if readFlex {
+				readJXRFlexZeroBlock(b, blockValues, trim, remaining)
 				if b.err != nil {
 					return bits
 				}
@@ -976,7 +1192,7 @@ func (c *jxrHP) readChecked(b *jxrBits, p *jxrPlane, pattern []uint16, control j
 // refineJXRHigh 读取一个宏块的精细位并原地组合高通系数，缺失精细位时仅保留变长部分
 // 入参: b 精细位读取器, p 图像平面, bits 当前宏块的双组细化位数, trim 包截断量，缺失精细位时为15, values 分量步长为256的高通系数
 // 返回: error 数据或缓冲错误
-func refineJXRHigh(b *jxrBits, p *jxrPlane, bits [2]uint8, trim uint8, values []int64) error {
+func refineJXRHigh(b *jxrBits, p *jxrPlane, bits [2]uint8, trim uint8, values []int32) error {
 	if len(values) < p.channels*256 {
 		return fmt.Errorf("%w: JPEG XR flex coefficient buffer", ErrInvalid)
 	}
@@ -1003,7 +1219,11 @@ func refineJXRHigh(b *jxrBits, p *jxrPlane, bits [2]uint8, trim uint8, values []
 				}
 				blockValues := values[chBase+mapped*16 : chBase+mapped*16+16]
 				for n := 1; n < 16; n++ {
-					blockValues[n] <<= width
+					shifted := int64(blockValues[n]) << width
+					if shifted < jxrLongWordMin || shifted > jxrLongWordMax {
+						return fmt.Errorf("%w: JPEG XR 32-bit coefficient range", ErrInvalid)
+					}
+					blockValues[n] = int32(shifted)
 				}
 			}
 			continue
@@ -1015,15 +1235,7 @@ func refineJXRHigh(b *jxrBits, p *jxrPlane, bits [2]uint8, trim uint8, values []
 				mapped = int(jxrHPBlockOrder[block])
 			}
 			blockValues := values[chBase+mapped*16 : chBase+mapped*16+16]
-			for n := 1; n < 16; n++ {
-				at := jxrLPTranspose[0][n]
-				value := blockValues[at]
-				ref := int64(b.read(remaining))
-				if value < 0 || value == 0 && ref != 0 && b.flag() {
-					ref = -ref
-				}
-				blockValues[at] = value<<width + ref<<trim
-			}
+			readJXRFlexBlock(b, blockValues, width, trim, remaining)
 			if b.err != nil {
 				return b.err
 			}
@@ -1390,6 +1602,19 @@ func refineJXRCBP(b *jxrBits, count uint8) uint8 {
 // 入参: b 码流读取器
 // 返回: uint8 零至二的符号，错误保存在读取器中
 func readJXRThird(b *jxrBits) uint8 {
+	if b.ensure(2) {
+		if b.cache>>63 != 0 {
+			b.cache <<= 1
+			b.avail--
+			b.bit++
+			return 0
+		}
+		v := 2 - uint8((b.cache>>62)&1)
+		b.cache <<= 2
+		b.avail -= 2
+		b.bit += 2
+		return v
+	}
 	if b.flag() {
 		return 0
 	}
@@ -1637,7 +1862,30 @@ func (c *jxrBlock) read(b *jxrBits, chroma bool, start int) ([15]jxrRunValue, in
 		if location < 15 {
 			index = indexTables[context].index(b)
 		} else if location == 15 {
-			if b.flag() {
+			if b.ensure(3) {
+				ones := uint(bits.LeadingZeros64(^b.cache))
+				switch ones {
+				case 0:
+					b.cache <<= 1
+					b.avail--
+					b.bit++
+				case 1:
+					index = 2
+					b.cache <<= 2
+					b.avail -= 2
+					b.bit += 2
+				case 2:
+					index = 1
+					b.cache <<= 3
+					b.avail -= 3
+					b.bit += 3
+				default:
+					index = 3
+					b.cache <<= 3
+					b.avail -= 3
+					b.bit += 3
+				}
+			} else if b.flag() {
 				index = 2
 				if b.flag() {
 					index = 1
@@ -1691,8 +1939,46 @@ func readJXRRun(b *jxrBits, maximum int) uint8 {
 		}
 		return 0
 	}
+	if maximum == 1 {
+		return 1
+	}
 	run := uint8(1)
-	if maximum < 5 {
+	if b.ensure(7) {
+		cache := b.cache
+		lz := uint(bits.LeadingZeros64(cache))
+		if maximum < 5 {
+			limit := uint(maximum - 1)
+			if lz < limit {
+				used := lz + 1
+				b.cache = cache << used
+				b.avail -= uint64(used)
+				b.bit += uint64(used)
+				return uint8(used)
+			}
+			b.cache = cache << limit
+			b.avail -= uint64(limit)
+			b.bit += uint64(limit)
+			return uint8(maximum)
+		}
+		var index int
+		var used uint
+		if lz < 3 {
+			index = int(lz)
+			used = lz + 1
+		} else {
+			index = 3 + int((cache>>60)&1)
+			used = 4
+		}
+		index += 5 * int(jxrRunBin[maximum])
+		run = jxrRunBase[index]
+		if extra := uint(jxrRunBits[index]); extra != 0 {
+			run += uint8((cache << used) >> (64 - extra))
+			used += extra
+		}
+		b.cache = cache << used
+		b.avail -= uint64(used)
+		b.bit += uint64(used)
+	} else if maximum < 5 {
 		for int(run) < maximum && !b.flag() {
 			run++
 		}
@@ -1706,8 +1992,8 @@ func readJXRRun(b *jxrBits, maximum int) uint8 {
 		}
 		index += 5 * int(jxrRunBin[maximum])
 		run = jxrRunBase[index]
-		if bits := jxrRunBits[index]; bits != 0 {
-			run += uint8(b.read(uint(bits)))
+		if extra := jxrRunBits[index]; extra != 0 {
+			run += uint8(b.read(uint(extra)))
 		}
 	}
 	if int(run) > maximum && b.err == nil {

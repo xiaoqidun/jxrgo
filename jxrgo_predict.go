@@ -219,13 +219,14 @@ func jxrHighpassModeChecked(p *jxrPlane, values [][16]int64) (uint8, error) {
 	return 2, nil
 }
 
-// dequantJXRHighChecked 在平面与分块量化存储已由分块入口静态校验前提下按高通量化集合缩放有效块的非DC系数，保留动态索引与字长保护
-// 入参: p 已校验图像平面, values 分量步长为256的高通系数缓冲, q 已校验分块量化参数, index 当前量化集合索引, longWord 是否使用三十二位范围
+// dequantJXRHigh32Checked 对三十二位高通系数缓冲执行反量化缩放，保留六十四位中间算术与字长保护
+// 入参: p 已校验图像平面, values 分量步长为256的三十二位高通系数缓冲, q 已校验分块量化参数, index 当前量化集合索引, longWord 是否使用三十二位范围
 // 返回: error 动态索引或数值范围错误
-func dequantJXRHighChecked(p *jxrPlane, values []int64, q *jxrTileQuant, index int, longWord bool) error {
+func dequantJXRHigh32Checked(p *jxrPlane, values []int32, q *jxrTileQuant, index int, longWord bool) error {
 	if index < 0 || index >= q.hpCount {
 		return fmt.Errorf("%w: JPEG XR highpass quantization index", ErrInvalid)
 	}
+	low, high := jxrWordBounds(longWord)
 	for i := range p.channels {
 		blocks := 16
 		if i != 0 && p.color == 1 {
@@ -234,14 +235,84 @@ func dequantJXRHighChecked(p *jxrPlane, values []int64, q *jxrTileQuant, index i
 			blocks = 8
 		}
 		factor := jxrQuantScale(q.hp[index][i], p.scaled, 1)
-		for block := range blocks {
-			for j := 1; j < 16; j++ {
-				at := i*256 + block*16 + j
-				value, err := scaleJXRWord(values[at], factor, longWord)
-				if err != nil {
-					return err
+		if factor < 1 {
+			return fmt.Errorf("%w: JPEG XR dequantized coefficient range", ErrInvalid)
+		}
+		base := i * 256
+		if factor == 1 {
+			if longWord {
+				continue
+			}
+			for block := range blocks {
+				s := values[base+block*16 : base+block*16+16]
+				var ov uint32
+				for j := 1; j < 16; j++ {
+					ov |= uint32(s[j]) + 32768
 				}
-				values[at] = value
+				if ov>>16 != 0 {
+					return fmt.Errorf("%w: JPEG XR dequantized coefficient range", ErrInvalid)
+				}
+			}
+			continue
+		}
+		minV, maxV := low/factor, high/factor
+		for block := range blocks {
+			s := values[base+block*16 : base+block*16+16]
+			for j := 1; j < 16; j++ {
+				v := int64(s[j])
+				if v == 0 {
+					continue
+				}
+				if v < minV || v > maxV {
+					return fmt.Errorf("%w: JPEG XR dequantized coefficient range", ErrInvalid)
+				}
+				s[j] = int32(v * factor)
+			}
+		}
+	}
+	return nil
+}
+
+// applyJXRHighPrediction32Checked 在平面与系数范围已校验前提下对三十二位高通缓冲执行预测，保留六十四位中间算术防溢出
+// 入参: p 已校验平面格式, values 三十二位系数缓冲, mode 预测方向, residual 是否移除预测
+// 返回: error 数值范围错误
+func applyJXRHighPrediction32Checked(p *jxrPlane, values []int32, mode uint8, residual bool) error {
+	if mode == 2 {
+		return nil
+	}
+	for i := range p.channels {
+		width, height := 4, 4
+		if i != 0 && (p.color == 1 || p.color == 2) {
+			width = 2
+			if p.color == 1 {
+				height = 2
+			}
+		}
+		for order := range width * height {
+			block := order
+			if residual {
+				block = width*height - 1 - order
+			}
+			neighbor, step := block-1, 4
+			if mode == 0 && block%width == 0 {
+				continue
+			}
+			if mode == 1 {
+				if block < width {
+					continue
+				}
+				neighbor, step = block-width, 1
+			}
+			for j := 1; j <= 3; j++ {
+				at, from := i*256+block*16+j*step, i*256+neighbor*16+j*step
+				value := int64(values[at]) + int64(values[from])
+				if residual {
+					value = int64(values[at]) - int64(values[from])
+				}
+				if value < jxrLongWordMin || value > jxrLongWordMax {
+					return fmt.Errorf("%w: JPEG XR 32-bit coefficient range", ErrInvalid)
+				}
+				values[at] = int32(value)
 			}
 		}
 	}
@@ -411,8 +482,12 @@ func (c *jxrCoefficients) prepareMacroChecked(ctx context.Context, q *jxrTileQua
 	}
 	low, high := c.lowMacro(m.at), c.highMacro(m.at)
 	values := output.workLow
-	copy(values, low)
-	copy(output.high, high)
+	for i, v := range low {
+		values[i] = int64(v)
+	}
+	for i, v := range high {
+		output.high[i] = int64(v)
+	}
 	for index := range p.channels {
 		count, blocks := 16, 16
 		if index != 0 && p.color == 1 {

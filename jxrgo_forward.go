@@ -83,9 +83,9 @@ func newJXRTransformPlane(ctx context.Context, h *jxrHeader, p *jxrPlane, maxWor
 		}
 	}
 	count := width / 16 * (height / 16)
-	stride := uint64(p.channels)*272*8 + 6
+	stride := uint64(p.channels)*272*4 + 6
 	metadata := uint64(512) + uint64(p.channels)*512
-	if metadata > maxWork || count > (maxWork-metadata)/stride || count > uint64(^uint(0)>>1)/(uint64(p.channels)*256*8) {
+	if metadata > maxWork || count > (maxWork-metadata)/stride || count > uint64(^uint(0)>>1)/(uint64(p.channels)*256*4) {
 		return nil, &LimitError{Resource: "JPEG XR transform working storage", Limit: maxWork, Required: jxrSaturatedAdd(metadata, jxrSaturatedMul(count, stride))}
 	}
 	plane := newJXRCoefficients(p, int(count), h.longWord)
@@ -167,7 +167,10 @@ func (c *jxrCoefficients) forwardFirstRange(ctx context.Context, h *jxrHeader, r
 			for block := range blocks {
 				var values [16]int64
 				offset := index*256 + block*16
-				copy(values[:], high[offset:offset+16])
+				src := high[offset : offset+16]
+				for j := range 16 {
+					values[j] = int64(src[j])
+				}
 				if err := checkJXRWords(values[:], h.longWord); err != nil {
 					return err
 				}
@@ -176,8 +179,11 @@ func (c *jxrCoefficients) forwardFirstRange(ctx context.Context, h *jxrHeader, r
 				if err := check.error(); err != nil {
 					return err
 				}
-				low[index*16+block], values[0] = values[0], 0
-				copy(high[offset:offset+16], values[:])
+				low[index*16+block] = int32(values[0])
+				src[0] = 0
+				for j := 1; j < 16; j++ {
+					src[j] = int32(values[j])
+				}
 			}
 		}
 	}
@@ -225,12 +231,15 @@ func (c *jxrCoefficients) forwardSecondRange(ctx context.Context, h *jxrHeader, 
 				return err
 			}
 			var values [16]int64
-			copy(values[:], low[index*16:(index+1)*16])
+			src := low[index*16 : (index+1)*16]
 			count := 16
 			if index != 0 && c.plane.color == 1 {
 				count = 4
 			} else if index != 0 && c.plane.color == 2 {
 				count = 8
+			}
+			for j := range count {
+				values[j] = int64(src[j])
 			}
 			if err := checkJXRWords(values[:count], h.longWord); err != nil {
 				return err
@@ -256,7 +265,9 @@ func (c *jxrCoefficients) forwardSecondRange(ctx context.Context, h *jxrHeader, 
 			if err := check.error(); err != nil {
 				return err
 			}
-			copy(low[index*16:index*16+count], values[:count])
+			for j := range count {
+				src[j] = int32(values[j])
+			}
 		}
 	}
 	return ctx.Err()
