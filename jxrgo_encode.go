@@ -2183,6 +2183,7 @@ func encodeJXRNative(ctx context.Context, raster *Raster, layout jxrStream, opti
 	if err != nil {
 		return nil, err
 	}
+	defer coeff.release()
 	settingsWork, err := options.stream.tileWork(ctx, available)
 	if err != nil {
 		return nil, err
@@ -2303,6 +2304,15 @@ func forwardJXRNativeWindowStorage(ctx context.Context, raster *Raster, s *jxrSt
 		working += extra
 	}
 	allocated := uint64(0)
+	var owned [2]bool
+	releaseOwned := func() {
+		for index := range owned {
+			if owned[index] && planes[index] != nil {
+				planes[index].release()
+				planes[index] = nil
+			}
+		}
+	}
 	for n, p := range [2]*jxrPlane{&s.primary, s.alpha} {
 		if p == nil {
 			continue
@@ -2312,10 +2322,13 @@ func forwardJXRNativeWindowStorage(ctx context.Context, raster *Raster, s *jxrSt
 			var err error
 			c, err = newJXRTransformPlane(ctx, &s.header, p, available-allocated)
 			if err != nil {
+				releaseOwned()
 				return jxrCoefficientImage{}, err
 			}
+			owned[n] = true
 		} else {
 			if err := ctx.Err(); err != nil {
+				releaseOwned()
 				return jxrCoefficientImage{}, err
 			}
 			c.low, c.high, c.info = c.low[:int(count)*p.channels*16], c.high[:int(count)*p.channels*256], c.info[:int(count)]
@@ -2328,6 +2341,7 @@ func forwardJXRNativeWindowStorage(ctx context.Context, raster *Raster, s *jxrSt
 		c.workers = options.workers
 		amount := uint64(cap(c.low)+cap(c.high))*4 + uint64(cap(c.info))*6
 		if amount > available-allocated {
+			releaseOwned()
 			return jxrCoefficientImage{}, &LimitError{Resource: "retained JPEG XR transform capacity", Limit: available, Required: jxrSaturatedAdd(allocated, amount)}
 		}
 		allocated += amount
@@ -2336,6 +2350,7 @@ func forwardJXRNativeWindowStorage(ctx context.Context, raster *Raster, s *jxrSt
 			sample = window.sample
 		}
 		if err := c.loadSamplesWindow(ctx, raster, &s.header, n != 0, options.exact, sample); err != nil {
+			releaseOwned()
 			return jxrCoefficientImage{}, err
 		}
 		var err error
@@ -2345,6 +2360,7 @@ func forwardJXRNativeWindowStorage(ctx context.Context, raster *Raster, s *jxrSt
 			err = c.forwardWindow(ctx, &s.header, *window)
 		}
 		if err != nil {
+			releaseOwned()
 			return jxrCoefficientImage{}, err
 		}
 	}

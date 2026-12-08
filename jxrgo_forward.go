@@ -88,8 +88,9 @@ func newJXRTransformPlane(ctx context.Context, h *jxrHeader, p *jxrPlane, maxWor
 	if metadata > maxWork || count > (maxWork-metadata)/stride || count > uint64(^uint(0)>>1)/(uint64(p.channels)*256*4) {
 		return nil, &LimitError{Resource: "JPEG XR transform working storage", Limit: maxWork, Required: jxrSaturatedAdd(metadata, jxrSaturatedMul(count, stride))}
 	}
-	plane := newJXRCoefficients(p, int(count), h.longWord)
+	plane := newPooledJXRCoefficients(p, int(count), h.longWord)
 	if err := ctx.Err(); err != nil {
+		plane.release()
 		return nil, err
 	}
 	return &plane, nil
@@ -148,38 +149,54 @@ func (c *jxrCoefficients) forwardFirstRegion(ctx context.Context, h *jxrHeader, 
 func (c *jxrCoefficients) forwardFirstRange(ctx context.Context, h *jxrHeader, region image.Rectangle, start, end int) error {
 	columns := int(h.columns[len(h.columns)-1])
 	width := region.Dx()
+	longWord := h.longWord
+	channels := c.plane.channels
+	color := c.plane.color
+	noCancel := ctx == context.Background() || ctx == context.TODO()
 	for position := start; position < end; position++ {
-		at := (region.Min.Y+position/width)*columns + region.Min.X + position%width
-		if err := ctx.Err(); err != nil {
-			return err
-		}
-		low, high := c.lowMacro(at), c.highMacro(at)
-		for index := range c.plane.channels {
+		if !noCancel {
 			if err := ctx.Err(); err != nil {
 				return err
 			}
+		}
+		at := (region.Min.Y+position/width)*columns + region.Min.X + position%width
+		low, high := c.lowMacro(at), c.highMacro(at)
+		for index := range channels {
 			blocks := 16
-			if index != 0 && c.plane.color == 1 {
+			if index != 0 && color == 1 {
 				blocks = 4
-			} else if index != 0 && c.plane.color == 2 {
+			} else if index != 0 && color == 2 {
 				blocks = 8
 			}
+			lowBase := index * 16
+			highBase := index * 256
 			for block := range blocks {
-				var values [16]int64
-				offset := index*256 + block*16
+				offset := highBase + block*16
 				src := high[offset : offset+16]
-				for j := range 16 {
-					values[j] = int64(src[j])
+				values := [16]int64{
+					int64(src[0]), int64(src[1]), int64(src[2]), int64(src[3]),
+					int64(src[4]), int64(src[5]), int64(src[6]), int64(src[7]),
+					int64(src[8]), int64(src[9]), int64(src[10]), int64(src[11]),
+					int64(src[12]), int64(src[13]), int64(src[14]), int64(src[15]),
 				}
-				if err := checkJXRWords(values[:], h.longWord); err != nil {
+				if jxrSafeBlock16(&values, longWord) {
+					jxrForward4Fast(&values)
+					low[lowBase+block] = int32(values[0])
+					src[0], src[1], src[2], src[3] = 0, int32(values[1]), int32(values[2]), int32(values[3])
+					src[4], src[5], src[6], src[7] = int32(values[4]), int32(values[5]), int32(values[6]), int32(values[7])
+					src[8], src[9], src[10], src[11] = int32(values[8]), int32(values[9]), int32(values[10]), int32(values[11])
+					src[12], src[13], src[14], src[15] = int32(values[12]), int32(values[13]), int32(values[14]), int32(values[15])
+					continue
+				}
+				if err := checkJXRWords(values[:], longWord); err != nil {
 					return err
 				}
-				check := newJXRArithmetic(h.longWord)
+				check := newJXRArithmetic(longWord)
 				jxrForward4(&values, &check)
 				if err := check.error(); err != nil {
 					return err
 				}
-				low[index*16+block] = int32(values[0])
+				low[lowBase+block] = int32(values[0])
 				src[0] = 0
 				for j := 1; j < 16; j++ {
 					src[j] = int32(values[j])
@@ -187,7 +204,7 @@ func (c *jxrCoefficients) forwardFirstRange(ctx context.Context, h *jxrHeader, r
 			}
 		}
 	}
-	return nil
+	return ctx.Err()
 }
 
 // forwardSecond 对宏块低通网格执行正变换，按标准色度编码布局组织系数
@@ -220,36 +237,78 @@ func (c *jxrCoefficients) forwardSecondRegion(ctx context.Context, h *jxrHeader,
 func (c *jxrCoefficients) forwardSecondRange(ctx context.Context, h *jxrHeader, region image.Rectangle, start, end int) error {
 	columns := int(h.columns[len(h.columns)-1])
 	width := region.Dx()
+	longWord := h.longWord
+	channels := c.plane.channels
+	color := c.plane.color
+	scaled := c.plane.scaled
+	noCancel := ctx == context.Background() || ctx == context.TODO()
 	for position := start; position < end; position++ {
-		at := (region.Min.Y+position/width)*columns + region.Min.X + position%width
-		if err := ctx.Err(); err != nil {
-			return err
-		}
-		low := c.lowMacro(at)
-		for index := range c.plane.channels {
+		if !noCancel {
 			if err := ctx.Err(); err != nil {
 				return err
 			}
-			var values [16]int64
-			src := low[index*16 : (index+1)*16]
+		}
+		at := (region.Min.Y+position/width)*columns + region.Min.X + position%width
+		low := c.lowMacro(at)
+		for index := range channels {
+			src := low[index*16 : index*16+16]
 			count := 16
-			if index != 0 && c.plane.color == 1 {
+			if index != 0 && color == 1 {
 				count = 4
-			} else if index != 0 && c.plane.color == 2 {
+			} else if index != 0 && color == 2 {
 				count = 8
 			}
+			if count == 4 {
+				v0, v1, v2, v3 := int64(src[0]), int64(src[1]), int64(src[2]), int64(src[3])
+				if jxrSafeValues4(v0, v1, v2, v3, longWord) {
+					if index != 0 && scaled {
+						v0, v1, v2, v3 = v0>>1, v1>>1, v2>>1, v3>>1
+					}
+					v0, v1, v2, v3 = jxrT2x2Fast(v0, v2, v1, v3, 0)
+					src[0], src[1], src[2], src[3] = int32(v0), int32(v1), int32(v2), int32(v3)
+					continue
+				}
+			} else {
+				var values [16]int64
+				for j := range count {
+					values[j] = int64(src[j])
+				}
+				if jxrSafeBlock16(&values, longWord) {
+					if index != 0 && scaled {
+						for j := range count {
+							values[j] >>= 1
+						}
+					}
+					if count == 8 {
+						values[4], values[6], values[5], values[7] = jxrT2x2Fast(values[4], values[5], values[6], values[7], 0)
+						values[0], values[1], values[2], values[3] = jxrT2x2Fast(values[0], values[2], values[1], values[3], 0)
+						values[0], values[4] = jxrForward2Fast(values[0], values[4])
+						for j := range 8 {
+							src[j] = int32(values[j])
+						}
+					} else {
+						jxrForward4Fast(&values)
+						src[0], src[1], src[2], src[3] = int32(values[0]), int32(values[1]), int32(values[2]), int32(values[3])
+						src[4], src[5], src[6], src[7] = int32(values[4]), int32(values[5]), int32(values[6]), int32(values[7])
+						src[8], src[9], src[10], src[11] = int32(values[8]), int32(values[9]), int32(values[10]), int32(values[11])
+						src[12], src[13], src[14], src[15] = int32(values[12]), int32(values[13]), int32(values[14]), int32(values[15])
+					}
+					continue
+				}
+			}
+			var values [16]int64
 			for j := range count {
 				values[j] = int64(src[j])
 			}
-			if err := checkJXRWords(values[:count], h.longWord); err != nil {
+			if err := checkJXRWords(values[:count], longWord); err != nil {
 				return err
 			}
-			if index != 0 && c.plane.scaled {
-				for at := range count {
-					values[at] >>= 1
+			if index != 0 && scaled {
+				for j := range count {
+					values[j] >>= 1
 				}
 			}
-			check := newJXRArithmetic(h.longWord)
+			check := newJXRArithmetic(longWord)
 			if count == 4 {
 				values[1], values[2] = values[2], values[1]
 				values[0], values[1], values[2], values[3] = jxrT2x2(values[0], values[1], values[2], values[3], 0, &check)
@@ -451,8 +510,34 @@ func (c *jxrCoefficients) loadDownsampledSamples(ctx context.Context, h *jxrHead
 	if sy == 2 {
 		wy = jxrChromaWeights(c.plane.chromaY)
 	}
+	mbRows := views[0].height / 16
+	if c.workers > 1 && mbRows >= 8 && views[0].height%16 == 0 && views[0].width*views[0].height >= 16384 {
+		workers, chunkRows, tasks := jxrMacroChunkPlan(mbRows, 4, c.workers)
+		if workers > 1 {
+			sharedComponents := make([]Component, len(components))
+			copy(sharedComponents, components)
+			sharedViews := make([]jxrComponentView, len(views))
+			copy(sharedViews, views)
+			rowsPerMB := 16 / sy
+			return runJXRWorkers(ctx, workers, tasks, func(runCtx context.Context, task int) error {
+				startCY := task * chunkRows * rowsPerMB
+				endCY := min((task+1)*chunkRows*rowsPerMB, sharedViews[1].height)
+				return c.loadDownsampledSamplesRange(runCtx, h, sharedComponents, sharedViews, color, bias, precision, shift, scale, sy, wx, wy, cw, ch, offX, offY, startCY, endCY)
+			})
+		}
+	}
+	return c.loadDownsampledSamplesRange(ctx, h, components, views, color, bias, precision, shift, scale, sy, wx, wy, cw, ch, offX, offY, 0, views[1].height)
+}
+
+// loadDownsampledSamplesRange 对指定色度行范围执行正向色彩变换与相位加权下采样，优先走无符号快路径
+// 入参: ctx Context, h 图像头, components 源分量视图, views 目标视图, color 有效颜色模式, bias 偏置, precision 位深, shift 移位, scale 预缩放, sy 纵向步长, wx,wy 加权系数, cw,ch 源尺寸, offX,offY 偏移, startCY,endCY 色度行范围
+// 返回: error 采样、数值或取消错误
+func (c *jxrCoefficients) loadDownsampledSamplesRange(ctx context.Context, h *jxrHeader, components []Component, views []jxrComponentView, color uint8, bias int64, precision, shift, scale uint8, sy int, wx, wy [2]int64, cw, ch, offX, offY, startCY, endCY int) error {
+	if done, err := c.loadDownsampledUnsignedFast(ctx, h, components, views, bias, scale, sy, wx, wy, cw, ch, offX, offY, startCY, endCY); err != nil || done {
+		return err
+	}
 	var rowValues [3]int64
-	for cy := range views[1].height {
+	for cy := startCY; cy < endCY; cy++ {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
@@ -507,6 +592,224 @@ func (c *jxrCoefficients) loadDownsampledSamples(ctx context.Context, h *jxrHead
 	return ctx.Err()
 }
 
+// loadDownsampledUnsignedFast 对无旋转八位或无移位十六位无符号RGB或YCC444源执行四像素连续块正向色度下采样
+// 入参: ctx Context, h 图像头, components 源分量视图, views 目标视图, bias 偏置, scale 预缩放, sy 纵向步长, wx,wy 加权系数, cw,ch 源尺寸, offX,offY 偏移, startCY,endCY 色度行范围
+// 返回: bool 是否已由快路径完成, error 数值或取消错误
+func (c *jxrCoefficients) loadDownsampledUnsignedFast(ctx context.Context, h *jxrHeader, components []Component, views []jxrComponentView, bias int64, scale uint8, sy int, wx, wy [2]int64, cw, ch, offX, offY, startCY, endCY int) (bool, error) {
+	if h.transform != 0 || (h.depth != 1 && (h.depth != 2 || c.plane.shift != 0)) || (h.color != 7 && h.color != 3) || len(components) != 3 || len(views) != 3 {
+		return false, nil
+	}
+	v0, v1, v2 := &views[0], &views[1], &views[2]
+	if len(v0.data) == 0 || len(v1.data) != len(v0.data) || len(v2.data) != len(v0.data) || &v1.data[0] != &v0.data[0] || &v2.data[0] != &v0.data[0] {
+		return false, nil
+	}
+	if v0.xShift != 4 || v0.yShift != 4 || v0.micro != 4 || v1.xShift != 3 || v1.micro != 4 || v2.xShift != 3 || v2.micro != 4 || v1.yShift != v2.yShift || v0.offset != 0 || v1.offset != 256 || v2.offset != 512 || v1.stride != v0.stride || v2.stride != v0.stride || v1.columns != v0.columns || v2.columns != v0.columns || v0.width != v1.width*2 || v0.height != v1.height*sy {
+		return false, nil
+	}
+	var srcVals [3][]uint16
+	var srcStrides, srcOffsets [3]int
+	planar := true
+	for i := range 3 {
+		comp := components[i]
+		if comp.source == nil || comp.source.words != nil || comp.source.bounds != image.Rect(0, 0, cw, ch) {
+			return false, nil
+		}
+		st := comp.source.channels
+		if comp.source.alpha {
+			st++
+		}
+		if st < 1 || comp.index < 0 || comp.index >= st || len(comp.source.values) < cw*ch*st {
+			return false, nil
+		}
+		srcVals[i], srcStrides[i], srcOffsets[i] = comp.source.values, st, comp.index
+		if st != 1 || comp.index != 0 {
+			planar = false
+		}
+	}
+	data := v0.data
+	vStride, vCols := v0.stride, v0.columns
+	cYShift, cYMask := v1.yShift, int(v1.masks>>4)
+	cWidth := v1.width
+	mask8 := uint16(0)
+	if h.depth == 1 {
+		mask8 = ^uint16(255)
+	}
+	biasScaled := bias << scale
+	isRGB := h.color == 7
+	s0All, s1All, s2All := srcVals[0], srcVals[1], srcVals[2]
+	st0, st1, st2 := srcStrides[0], srcStrides[1], srcStrides[2]
+	o0, o1, o2 := srcOffsets[0], srcOffsets[1], srcOffsets[2]
+	wx0, wx1 := wx[0], wx[1]
+	wy0, wy1 := wy[0], wy[1]
+	w00, w01, w10, w11 := wy0*wx0, wy0*wx1, wy1*wx0, wy1*wx1
+	for cy := startCY; cy < endCY; cy++ {
+		if err := ctx.Err(); err != nil {
+			return true, err
+		}
+		yBase := cy * sy
+		py0 := min(max(yBase-offY, 0), ch-1)
+		yRow0 := (yBase>>4)*vCols*vStride + (yBase&12)<<4 + (yBase&3)<<2
+		cRow := (cy>>cYShift)*vCols*vStride + (cy&cYMask&^3)<<3 + (cy&3)<<2
+		r0a := s0All[py0*cw*st0+o0:]
+		r1a := s1All[py0*cw*st1+o1:]
+		r2a := s2All[py0*cw*st2+o2:]
+		var yRow1 int
+		var r0b, r1b, r2b []uint16
+		if sy == 2 {
+			py1 := min(max(yBase+1-offY, 0), ch-1)
+			yRow1 = ((yBase+1)>>4)*vCols*vStride + ((yBase+1)&12)<<4 + ((yBase+1)&3)<<2
+			r0b = s0All[py1*cw*st0+o0:]
+			r1b = s1All[py1*cw*st1+o1:]
+			r2b = s2All[py1*cw*st2+o2:]
+		}
+		for cx := 0; cx < cWidth; {
+			if cx&511 == 0 {
+				if err := ctx.Err(); err != nil {
+					return true, err
+				}
+			}
+			xBase := cx * 2
+			if cx&1 == 0 && cx+2 <= cWidth && xBase >= offX && xBase+4 <= offX+cw {
+				px := xBase - offX
+				yIdx0 := yRow0 + (xBase>>4)*vStride + (xBase&12)<<2
+				cIdx := cRow + (cx>>3)*vStride + (cx&4)<<2 + (cx & 3)
+				dy0 := data[yIdx0 : yIdx0+4]
+				var a0, a1, a2, a3, b0, b1, b2, b3, c0, c1, c2, c3 uint16
+				if planar {
+					pa, pb, pc := r0a[px:px+4], r1a[px:px+4], r2a[px:px+4]
+					a0, a1, a2, a3 = pa[0], pa[1], pa[2], pa[3]
+					b0, b1, b2, b3 = pb[0], pb[1], pb[2], pb[3]
+					c0, c1, c2, c3 = pc[0], pc[1], pc[2], pc[3]
+				} else {
+					p0, p1, p2 := px*st0, px*st1, px*st2
+					a0, a1, a2, a3 = r0a[p0], r0a[p0+st0], r0a[p0+st0*2], r0a[p0+st0*3]
+					b0, b1, b2, b3 = r1a[p1], r1a[p1+st1], r1a[p1+st1*2], r1a[p1+st1*3]
+					c0, c1, c2, c3 = r2a[p2], r2a[p2+st2], r2a[p2+st2*2], r2a[p2+st2*3]
+				}
+				if (a0|a1|a2|a3|b0|b1|b2|b3|c0|c1|c2|c3)&mask8 != 0 {
+					return true, fmt.Errorf("%w: JPEG XR integer input bit width", ErrInvalid)
+				}
+				var u0, v0s, u1, v1s, u2, v2s, u3, v3s int64
+				if isRGB {
+					v0s = (int64(c0) - int64(a0)) << scale
+					t0 := ((int64(a0) - int64(b0)) << scale) + ((v0s + 1) >> 1)
+					dy0[0] = int32((int64(b0) << scale) - biasScaled + (t0 >> 1))
+					u0 = -t0
+					v1s = (int64(c1) - int64(a1)) << scale
+					t1 := ((int64(a1) - int64(b1)) << scale) + ((v1s + 1) >> 1)
+					dy0[1] = int32((int64(b1) << scale) - biasScaled + (t1 >> 1))
+					u1 = -t1
+					v2s = (int64(c2) - int64(a2)) << scale
+					t2 := ((int64(a2) - int64(b2)) << scale) + ((v2s + 1) >> 1)
+					dy0[2] = int32((int64(b2) << scale) - biasScaled + (t2 >> 1))
+					u2 = -t2
+					v3s = (int64(c3) - int64(a3)) << scale
+					t3 := ((int64(a3) - int64(b3)) << scale) + ((v3s + 1) >> 1)
+					dy0[3] = int32((int64(b3) << scale) - biasScaled + (t3 >> 1))
+					u3 = -t3
+				} else {
+					dy0[0], u0, v0s = int32((int64(a0)<<scale)-biasScaled), (int64(b0)<<scale)-biasScaled, (int64(c0)<<scale)-biasScaled
+					dy0[1], u1, v1s = int32((int64(a1)<<scale)-biasScaled), (int64(b1)<<scale)-biasScaled, (int64(c1)<<scale)-biasScaled
+					dy0[2], u2, v2s = int32((int64(a2)<<scale)-biasScaled), (int64(b2)<<scale)-biasScaled, (int64(c2)<<scale)-biasScaled
+					dy0[3], u3, v3s = int32((int64(a3)<<scale)-biasScaled), (int64(b3)<<scale)-biasScaled, (int64(c3)<<scale)-biasScaled
+				}
+				sumU0, sumV0 := w00*u0+w01*u1, w00*v0s+w01*v1s
+				sumU1, sumV1 := w00*u2+w01*u3, w00*v2s+w01*v3s
+				if sy == 2 {
+					yIdx1 := yRow1 + (xBase>>4)*vStride + (xBase&12)<<2
+					dy1 := data[yIdx1 : yIdx1+4]
+					if planar {
+						pa, pb, pc := r0b[px:px+4], r1b[px:px+4], r2b[px:px+4]
+						a0, a1, a2, a3 = pa[0], pa[1], pa[2], pa[3]
+						b0, b1, b2, b3 = pb[0], pb[1], pb[2], pb[3]
+						c0, c1, c2, c3 = pc[0], pc[1], pc[2], pc[3]
+					} else {
+						p0, p1, p2 := px*st0, px*st1, px*st2
+						a0, a1, a2, a3 = r0b[p0], r0b[p0+st0], r0b[p0+st0*2], r0b[p0+st0*3]
+						b0, b1, b2, b3 = r1b[p1], r1b[p1+st1], r1b[p1+st1*2], r1b[p1+st1*3]
+						c0, c1, c2, c3 = r2b[p2], r2b[p2+st2], r2b[p2+st2*2], r2b[p2+st2*3]
+					}
+					if (a0|a1|a2|a3|b0|b1|b2|b3|c0|c1|c2|c3)&mask8 != 0 {
+						return true, fmt.Errorf("%w: JPEG XR integer input bit width", ErrInvalid)
+					}
+					if isRGB {
+						v0s = (int64(c0) - int64(a0)) << scale
+						t0 := ((int64(a0) - int64(b0)) << scale) + ((v0s + 1) >> 1)
+						dy1[0] = int32((int64(b0) << scale) - biasScaled + (t0 >> 1))
+						u0 = -t0
+						v1s = (int64(c1) - int64(a1)) << scale
+						t1 := ((int64(a1) - int64(b1)) << scale) + ((v1s + 1) >> 1)
+						dy1[1] = int32((int64(b1) << scale) - biasScaled + (t1 >> 1))
+						u1 = -t1
+						v2s = (int64(c2) - int64(a2)) << scale
+						t2 := ((int64(a2) - int64(b2)) << scale) + ((v2s + 1) >> 1)
+						dy1[2] = int32((int64(b2) << scale) - biasScaled + (t2 >> 1))
+						u2 = -t2
+						v3s = (int64(c3) - int64(a3)) << scale
+						t3 := ((int64(a3) - int64(b3)) << scale) + ((v3s + 1) >> 1)
+						dy1[3] = int32((int64(b3) << scale) - biasScaled + (t3 >> 1))
+						u3 = -t3
+					} else {
+						dy1[0], u0, v0s = int32((int64(a0)<<scale)-biasScaled), (int64(b0)<<scale)-biasScaled, (int64(c0)<<scale)-biasScaled
+						dy1[1], u1, v1s = int32((int64(a1)<<scale)-biasScaled), (int64(b1)<<scale)-biasScaled, (int64(c1)<<scale)-biasScaled
+						dy1[2], u2, v2s = int32((int64(a2)<<scale)-biasScaled), (int64(b2)<<scale)-biasScaled, (int64(c2)<<scale)-biasScaled
+						dy1[3], u3, v3s = int32((int64(a3)<<scale)-biasScaled), (int64(b3)<<scale)-biasScaled, (int64(c3)<<scale)-biasScaled
+					}
+					sumU0 += w10*u0 + w11*u1
+					sumV0 += w10*v0s + w11*v1s
+					sumU1 += w10*u2 + w11*u3
+					sumV1 += w10*v2s + w11*v3s
+					data[cIdx+256], data[cIdx+257] = int32((sumU0+8)>>4), int32((sumU1+8)>>4)
+					data[cIdx+512], data[cIdx+513] = int32((sumV0+8)>>4), int32((sumV1+8)>>4)
+				} else {
+					data[cIdx+256], data[cIdx+257] = int32((sumU0+2)>>2), int32((sumU1+2)>>2)
+					data[cIdx+512], data[cIdx+513] = int32((sumV0+2)>>2), int32((sumV1+2)>>2)
+				}
+				cx += 2
+				continue
+			}
+			var sumU, sumV int64
+			for dy := range sy {
+				yRow, r0, r1, r2 := yRow0, r0a, r1a, r2a
+				if dy == 1 {
+					yRow, r0, r1, r2 = yRow1, r0b, r1b, r2b
+				}
+				for dx := range 2 {
+					x := xBase + dx
+					px := min(max(x-offX, 0), cw-1)
+					ra, rb, rc := r0[px*st0], r1[px*st1], r2[px*st2]
+					if (ra|rb|rc)&mask8 != 0 {
+						return true, fmt.Errorf("%w: JPEG XR integer input bit width", ErrInvalid)
+					}
+					var yv, uv, vv int64
+					if isRGB {
+						vv = (int64(rc) - int64(ra)) << scale
+						t := ((int64(ra) - int64(rb)) << scale) + ((vv + 1) >> 1)
+						yv = (int64(rb) << scale) - biasScaled + (t >> 1)
+						uv = -t
+					} else {
+						yv, uv, vv = (int64(ra)<<scale)-biasScaled, (int64(rb)<<scale)-biasScaled, (int64(rc)<<scale)-biasScaled
+					}
+					data[yRow+(x>>4)*vStride+(x&12)<<2+(x&3)] = int32(yv)
+					w := wy[dy] * wx[dx]
+					sumU += w * uv
+					sumV += w * vv
+				}
+			}
+			cIdx := cRow + (cx>>3)*vStride + (cx&4)<<2 + (cx & 3)
+			if sy == 2 {
+				data[cIdx+256] = int32((sumU + 8) >> 4)
+				data[cIdx+512] = int32((sumV + 8) >> 4)
+			} else {
+				data[cIdx+256] = int32((sumU + 2) >> 2)
+				data[cIdx+512] = int32((sumV + 2) >> 2)
+			}
+			cx++
+		}
+	}
+	return true, ctx.Err()
+}
+
 // loadFullSamplesParallel 将大尺寸全采样图像按宏块行分片并行装载到编码视图
 // 入参: ctx Context, h 图像头, components 源分量视图, views 目标编码视图, alpha 是否加载透明度, exact 是否精确恢复, cw 源编码宽, ch 源编码高, offX 水平偏移, offY 垂直偏移, workers 并发槽位数, chunkRows 单片宏块行数, tasks 分片数
 // 返回: error 格式、采样、数值或取消错误
@@ -531,6 +834,9 @@ func (c *jxrCoefficients) loadFullSamplesParallel(ctx context.Context, h *jxrHea
 // 入参: ctx Context, h 图像头, components 源分量视图, views 目标编码视图, alpha 是否加载透明度, exact 是否精确恢复, cw 源编码宽, ch 源编码高, offX 水平偏移, offY 垂直偏移, startY 起始行, endY 结束行, rowBits 临时位模式缓冲, rowValues 临时样本缓冲
 // 返回: error 格式、采样、数值或取消错误
 func (c *jxrCoefficients) loadFullSamplesRange(ctx context.Context, h *jxrHeader, components []Component, views []jxrComponentView, alpha, exact bool, cw, ch, offX, offY, startY, endY int, rowBits []uint32, rowValues []int64) error {
+	if done, err := c.loadFullUnsignedFast(ctx, h, components, views, alpha, cw, ch, offX, offY, startY, endY); err != nil || done {
+		return err
+	}
 	integerMode := h.depth != 4 && h.depth != 7 && (h.color != 8 || alpha)
 	var color, precision, shift, scale uint8
 	var count int
@@ -588,6 +894,494 @@ func (c *jxrCoefficients) loadFullSamplesRange(ctx context.Context, h *jxrHeader
 		}
 	}
 	return ctx.Err()
+}
+
+// loadFullUnsignedFast 对无旋转八位或无移位十六位无符号灰度、RGB、YCC444与CMYK执行四像素连续块正向装载与颜色变换
+// 入参: ctx Context, h 图像头, components 源分量视图, views 目标编码视图, alpha 是否为透明度平面, cw,ch 源尺寸, offX,offY 偏移, startY,endY 目标行范围
+// 返回: bool 是否已由快路径完成, error 数值或取消错误
+func (c *jxrCoefficients) loadFullUnsignedFast(ctx context.Context, h *jxrHeader, components []Component, views []jxrComponentView, alpha bool, cw, ch, offX, offY, startY, endY int) (bool, error) {
+	if h.transform != 0 || (h.depth != 1 && (h.depth != 2 || c.plane.shift != 0)) {
+		return false, nil
+	}
+	effColor := h.color
+	if alpha {
+		effColor = 0
+	}
+	count := 0
+	switch effColor {
+	case 0:
+		if c.plane.color != 0 || len(views) != 1 || len(components) != 1 {
+			return false, nil
+		}
+		count = 1
+	case 3, 7:
+		if c.plane.color != 3 || len(views) != 3 || len(components) != 3 {
+			return false, nil
+		}
+		count = 3
+	case 4, 5:
+		if c.plane.color != 4 || len(views) != 4 || len(components) != 4 {
+			return false, nil
+		}
+		count = 4
+	default:
+		return false, nil
+	}
+	viewW, viewH := views[0].width, views[0].height
+	layout, ok := checkJXRUnsignedViews(views, count, 0, 0, viewW, viewH)
+	if !ok {
+		return false, nil
+	}
+	var srcVals [4][]uint16
+	var srcStrides, srcOffsets [4]int
+	planar := true
+	for i := range count {
+		comp := components[i]
+		if comp.source == nil || comp.source.words != nil || comp.source.bounds != image.Rect(0, 0, cw, ch) {
+			return false, nil
+		}
+		st := comp.source.channels
+		if comp.source.alpha {
+			st++
+		}
+		if st < 1 || comp.index < 0 || comp.index >= st || len(comp.source.values) < cw*ch*st {
+			return false, nil
+		}
+		srcVals[i], srcStrides[i], srcOffsets[i] = comp.source.values, st, comp.index
+		if st != 1 || comp.index != 0 {
+			planar = false
+		}
+	}
+	scale := uint8(0)
+	if c.plane.scaled {
+		scale = 3
+	}
+	bias := int64(128)
+	mask8 := uint16(0)
+	if h.depth == 1 {
+		mask8 = ^uint16(255)
+	} else {
+		bias = 32768
+	}
+	biasScaled := bias << scale
+	halfBiasScaled := (bias >> 1) << scale
+	data, vStride, vCols := layout.data, layout.stride, layout.cols
+	midStart := min(max(0, offX), viewW)
+	midEnd := min(max(0, offX+cw), viewW)
+	s0All, s1All, s2All, s3All := srcVals[0], srcVals[1], srcVals[2], srcVals[3]
+	st0, st1, st2, st3 := srcStrides[0], srcStrides[1], srcStrides[2], srcStrides[3]
+	o0, o1, o2, o3 := srcOffsets[0], srcOffsets[1], srcOffsets[2], srcOffsets[3]
+	for y := startY; y < endY; y++ {
+		if err := ctx.Err(); err != nil {
+			return true, err
+		}
+		py := min(max(y-offY, 0), ch-1)
+		rowBase := (y>>4)*vCols*vStride + (y&12)<<4 + (y&3)<<2
+		switch effColor {
+		case 0:
+			r0 := s0All[py*cw*st0+o0:]
+			if midStart > 0 {
+				v := r0[0]
+				if v&mask8 != 0 {
+					return true, fmt.Errorf("%w: JPEG XR integer input bit width", ErrInvalid)
+				}
+				fill := int32((int64(v) << scale) - biasScaled)
+				for x := 0; x < midStart; x++ {
+					data[rowBase+(x>>4)*vStride+(x&12)<<2+(x&3)] = fill
+				}
+			}
+			x := midStart
+			for ; x < midEnd && x&3 != 0; x++ {
+				v := r0[(x-offX)*st0]
+				if v&mask8 != 0 {
+					return true, fmt.Errorf("%w: JPEG XR integer input bit width", ErrInvalid)
+				}
+				data[rowBase+(x>>4)*vStride+(x&12)<<2+(x&3)] = int32((int64(v) << scale) - biasScaled)
+			}
+			for ; x+4 <= midEnd; x += 4 {
+				if x&1023 == 0 {
+					if err := ctx.Err(); err != nil {
+						return true, err
+					}
+				}
+				px := x - offX
+				var a0, a1, a2, a3 uint16
+				if planar {
+					p := r0[px : px+4]
+					a0, a1, a2, a3 = p[0], p[1], p[2], p[3]
+				} else {
+					p := px * st0
+					a0, a1, a2, a3 = r0[p], r0[p+st0], r0[p+st0*2], r0[p+st0*3]
+				}
+				if (a0|a1|a2|a3)&mask8 != 0 {
+					return true, fmt.Errorf("%w: JPEG XR integer input bit width", ErrInvalid)
+				}
+				idx := rowBase + (x>>4)*vStride + (x&12)<<2
+				d0 := data[idx : idx+4]
+				d0[0] = int32((int64(a0) << scale) - biasScaled)
+				d0[1] = int32((int64(a1) << scale) - biasScaled)
+				d0[2] = int32((int64(a2) << scale) - biasScaled)
+				d0[3] = int32((int64(a3) << scale) - biasScaled)
+			}
+			for ; x < midEnd; x++ {
+				v := r0[(x-offX)*st0]
+				if v&mask8 != 0 {
+					return true, fmt.Errorf("%w: JPEG XR integer input bit width", ErrInvalid)
+				}
+				data[rowBase+(x>>4)*vStride+(x&12)<<2+(x&3)] = int32((int64(v) << scale) - biasScaled)
+			}
+			if midEnd < viewW {
+				v := r0[(cw-1)*st0]
+				if v&mask8 != 0 {
+					return true, fmt.Errorf("%w: JPEG XR integer input bit width", ErrInvalid)
+				}
+				fill := int32((int64(v) << scale) - biasScaled)
+				for x := midEnd; x < viewW; x++ {
+					data[rowBase+(x>>4)*vStride+(x&12)<<2+(x&3)] = fill
+				}
+			}
+		case 7:
+			r0, r1, r2 := s0All[py*cw*st0+o0:], s1All[py*cw*st1+o1:], s2All[py*cw*st2+o2:]
+			if midStart > 0 {
+				ra, rb, rc := r0[0], r1[0], r2[0]
+				if (ra|rb|rc)&mask8 != 0 {
+					return true, fmt.Errorf("%w: JPEG XR integer input bit width", ErrInvalid)
+				}
+				v := (int64(rc) - int64(ra)) << scale
+				t := ((int64(ra) - int64(rb)) << scale) + ((v + 1) >> 1)
+				f0, f1, f2 := int32((int64(rb)<<scale)-biasScaled+(t>>1)), int32(-t), int32(v)
+				for x := 0; x < midStart; x++ {
+					idx := rowBase + (x>>4)*vStride + (x&12)<<2 + (x & 3)
+					data[idx], data[idx+256], data[idx+512] = f0, f1, f2
+				}
+			}
+			x := midStart
+			for ; x < midEnd && x&3 != 0; x++ {
+				px := x - offX
+				ra, rb, rc := r0[px*st0], r1[px*st1], r2[px*st2]
+				if (ra|rb|rc)&mask8 != 0 {
+					return true, fmt.Errorf("%w: JPEG XR integer input bit width", ErrInvalid)
+				}
+				v := (int64(rc) - int64(ra)) << scale
+				t := ((int64(ra) - int64(rb)) << scale) + ((v + 1) >> 1)
+				idx := rowBase + (x>>4)*vStride + (x&12)<<2 + (x & 3)
+				data[idx], data[idx+256], data[idx+512] = int32((int64(rb)<<scale)-biasScaled+(t>>1)), int32(-t), int32(v)
+			}
+			for ; x+4 <= midEnd; x += 4 {
+				if x&1023 == 0 {
+					if err := ctx.Err(); err != nil {
+						return true, err
+					}
+				}
+				px := x - offX
+				var a0, a1, a2, a3, b0, b1, b2, b3, c0, c1, c2, c3 uint16
+				if planar {
+					pa, pb, pc := r0[px:px+4], r1[px:px+4], r2[px:px+4]
+					a0, a1, a2, a3 = pa[0], pa[1], pa[2], pa[3]
+					b0, b1, b2, b3 = pb[0], pb[1], pb[2], pb[3]
+					c0, c1, c2, c3 = pc[0], pc[1], pc[2], pc[3]
+				} else {
+					p0, p1, p2 := px*st0, px*st1, px*st2
+					a0, a1, a2, a3 = r0[p0], r0[p0+st0], r0[p0+st0*2], r0[p0+st0*3]
+					b0, b1, b2, b3 = r1[p1], r1[p1+st1], r1[p1+st1*2], r1[p1+st1*3]
+					c0, c1, c2, c3 = r2[p2], r2[p2+st2], r2[p2+st2*2], r2[p2+st2*3]
+				}
+				if (a0|a1|a2|a3|b0|b1|b2|b3|c0|c1|c2|c3)&mask8 != 0 {
+					return true, fmt.Errorf("%w: JPEG XR integer input bit width", ErrInvalid)
+				}
+				idx := rowBase + (x>>4)*vStride + (x&12)<<2
+				d0, d1, d2 := data[idx:idx+4], data[idx+256:idx+260], data[idx+512:idx+516]
+				v0 := (int64(c0) - int64(a0)) << scale
+				t0 := ((int64(a0) - int64(b0)) << scale) + ((v0 + 1) >> 1)
+				d0[0], d1[0], d2[0] = int32((int64(b0)<<scale)-biasScaled+(t0>>1)), int32(-t0), int32(v0)
+				v1 := (int64(c1) - int64(a1)) << scale
+				t1 := ((int64(a1) - int64(b1)) << scale) + ((v1 + 1) >> 1)
+				d0[1], d1[1], d2[1] = int32((int64(b1)<<scale)-biasScaled+(t1>>1)), int32(-t1), int32(v1)
+				v2 := (int64(c2) - int64(a2)) << scale
+				t2 := ((int64(a2) - int64(b2)) << scale) + ((v2 + 1) >> 1)
+				d0[2], d1[2], d2[2] = int32((int64(b2)<<scale)-biasScaled+(t2>>1)), int32(-t2), int32(v2)
+				v3 := (int64(c3) - int64(a3)) << scale
+				t3 := ((int64(a3) - int64(b3)) << scale) + ((v3 + 1) >> 1)
+				d0[3], d1[3], d2[3] = int32((int64(b3)<<scale)-biasScaled+(t3>>1)), int32(-t3), int32(v3)
+			}
+			for ; x < midEnd; x++ {
+				px := x - offX
+				ra, rb, rc := r0[px*st0], r1[px*st1], r2[px*st2]
+				if (ra|rb|rc)&mask8 != 0 {
+					return true, fmt.Errorf("%w: JPEG XR integer input bit width", ErrInvalid)
+				}
+				v := (int64(rc) - int64(ra)) << scale
+				t := ((int64(ra) - int64(rb)) << scale) + ((v + 1) >> 1)
+				idx := rowBase + (x>>4)*vStride + (x&12)<<2 + (x & 3)
+				data[idx], data[idx+256], data[idx+512] = int32((int64(rb)<<scale)-biasScaled+(t>>1)), int32(-t), int32(v)
+			}
+			if midEnd < viewW {
+				ra, rb, rc := r0[(cw-1)*st0], r1[(cw-1)*st1], r2[(cw-1)*st2]
+				if (ra|rb|rc)&mask8 != 0 {
+					return true, fmt.Errorf("%w: JPEG XR integer input bit width", ErrInvalid)
+				}
+				v := (int64(rc) - int64(ra)) << scale
+				t := ((int64(ra) - int64(rb)) << scale) + ((v + 1) >> 1)
+				f0, f1, f2 := int32((int64(rb)<<scale)-biasScaled+(t>>1)), int32(-t), int32(v)
+				for x := midEnd; x < viewW; x++ {
+					idx := rowBase + (x>>4)*vStride + (x&12)<<2 + (x & 3)
+					data[idx], data[idx+256], data[idx+512] = f0, f1, f2
+				}
+			}
+		case 3:
+			r0, r1, r2 := s0All[py*cw*st0+o0:], s1All[py*cw*st1+o1:], s2All[py*cw*st2+o2:]
+			if midStart > 0 {
+				ra, rb, rc := r0[0], r1[0], r2[0]
+				if (ra|rb|rc)&mask8 != 0 {
+					return true, fmt.Errorf("%w: JPEG XR integer input bit width", ErrInvalid)
+				}
+				f0, f1, f2 := int32((int64(ra)<<scale)-biasScaled), int32((int64(rb)<<scale)-biasScaled), int32((int64(rc)<<scale)-biasScaled)
+				for x := 0; x < midStart; x++ {
+					idx := rowBase + (x>>4)*vStride + (x&12)<<2 + (x & 3)
+					data[idx], data[idx+256], data[idx+512] = f0, f1, f2
+				}
+			}
+			x := midStart
+			for ; x < midEnd && x&3 != 0; x++ {
+				px := x - offX
+				ra, rb, rc := r0[px*st0], r1[px*st1], r2[px*st2]
+				if (ra|rb|rc)&mask8 != 0 {
+					return true, fmt.Errorf("%w: JPEG XR integer input bit width", ErrInvalid)
+				}
+				idx := rowBase + (x>>4)*vStride + (x&12)<<2 + (x & 3)
+				data[idx], data[idx+256], data[idx+512] = int32((int64(ra)<<scale)-biasScaled), int32((int64(rb)<<scale)-biasScaled), int32((int64(rc)<<scale)-biasScaled)
+			}
+			for ; x+4 <= midEnd; x += 4 {
+				if x&1023 == 0 {
+					if err := ctx.Err(); err != nil {
+						return true, err
+					}
+				}
+				px := x - offX
+				var a0, a1, a2, a3, b0, b1, b2, b3, c0, c1, c2, c3 uint16
+				if planar {
+					pa, pb, pc := r0[px:px+4], r1[px:px+4], r2[px:px+4]
+					a0, a1, a2, a3 = pa[0], pa[1], pa[2], pa[3]
+					b0, b1, b2, b3 = pb[0], pb[1], pb[2], pb[3]
+					c0, c1, c2, c3 = pc[0], pc[1], pc[2], pc[3]
+				} else {
+					p0, p1, p2 := px*st0, px*st1, px*st2
+					a0, a1, a2, a3 = r0[p0], r0[p0+st0], r0[p0+st0*2], r0[p0+st0*3]
+					b0, b1, b2, b3 = r1[p1], r1[p1+st1], r1[p1+st1*2], r1[p1+st1*3]
+					c0, c1, c2, c3 = r2[p2], r2[p2+st2], r2[p2+st2*2], r2[p2+st2*3]
+				}
+				if (a0|a1|a2|a3|b0|b1|b2|b3|c0|c1|c2|c3)&mask8 != 0 {
+					return true, fmt.Errorf("%w: JPEG XR integer input bit width", ErrInvalid)
+				}
+				idx := rowBase + (x>>4)*vStride + (x&12)<<2
+				d0, d1, d2 := data[idx:idx+4], data[idx+256:idx+260], data[idx+512:idx+516]
+				d0[0], d0[1], d0[2], d0[3] = int32((int64(a0)<<scale)-biasScaled), int32((int64(a1)<<scale)-biasScaled), int32((int64(a2)<<scale)-biasScaled), int32((int64(a3)<<scale)-biasScaled)
+				d1[0], d1[1], d1[2], d1[3] = int32((int64(b0)<<scale)-biasScaled), int32((int64(b1)<<scale)-biasScaled), int32((int64(b2)<<scale)-biasScaled), int32((int64(b3)<<scale)-biasScaled)
+				d2[0], d2[1], d2[2], d2[3] = int32((int64(c0)<<scale)-biasScaled), int32((int64(c1)<<scale)-biasScaled), int32((int64(c2)<<scale)-biasScaled), int32((int64(c3)<<scale)-biasScaled)
+			}
+			for ; x < midEnd; x++ {
+				px := x - offX
+				ra, rb, rc := r0[px*st0], r1[px*st1], r2[px*st2]
+				if (ra|rb|rc)&mask8 != 0 {
+					return true, fmt.Errorf("%w: JPEG XR integer input bit width", ErrInvalid)
+				}
+				idx := rowBase + (x>>4)*vStride + (x&12)<<2 + (x & 3)
+				data[idx], data[idx+256], data[idx+512] = int32((int64(ra)<<scale)-biasScaled), int32((int64(rb)<<scale)-biasScaled), int32((int64(rc)<<scale)-biasScaled)
+			}
+			if midEnd < viewW {
+				ra, rb, rc := r0[(cw-1)*st0], r1[(cw-1)*st1], r2[(cw-1)*st2]
+				if (ra|rb|rc)&mask8 != 0 {
+					return true, fmt.Errorf("%w: JPEG XR integer input bit width", ErrInvalid)
+				}
+				f0, f1, f2 := int32((int64(ra)<<scale)-biasScaled), int32((int64(rb)<<scale)-biasScaled), int32((int64(rc)<<scale)-biasScaled)
+				for x := midEnd; x < viewW; x++ {
+					idx := rowBase + (x>>4)*vStride + (x&12)<<2 + (x & 3)
+					data[idx], data[idx+256], data[idx+512] = f0, f1, f2
+				}
+			}
+		case 4:
+			r0, r1, r2, r3 := s0All[py*cw*st0+o0:], s1All[py*cw*st1+o1:], s2All[py*cw*st2+o2:], s3All[py*cw*st3+o3:]
+			if midStart > 0 {
+				ra, rb, rc, rd := r0[0], r1[0], r2[0], r3[0]
+				if (ra|rb|rc|rd)&mask8 != 0 {
+					return true, fmt.Errorf("%w: JPEG XR integer input bit width", ErrInvalid)
+				}
+				cv, mv, yv, kv := (int64(ra)<<scale)-halfBiasScaled, (int64(rb)<<scale)-halfBiasScaled, (int64(rc)<<scale)-halfBiasScaled, (int64(rd)<<scale)+halfBiasScaled
+				v := cv - yv
+				u := cv - mv - (v >> 1)
+				yy := kv - mv - (u >> 1)
+				f0, f1, f2, f3 := int32(yy), int32(u), int32(v), int32(kv-(yy>>1))
+				for x := 0; x < midStart; x++ {
+					idx := rowBase + (x>>4)*vStride + (x&12)<<2 + (x & 3)
+					data[idx], data[idx+256], data[idx+512], data[idx+768] = f0, f1, f2, f3
+				}
+			}
+			x := midStart
+			for ; x < midEnd && x&3 != 0; x++ {
+				px := x - offX
+				ra, rb, rc, rd := r0[px*st0], r1[px*st1], r2[px*st2], r3[px*st3]
+				if (ra|rb|rc|rd)&mask8 != 0 {
+					return true, fmt.Errorf("%w: JPEG XR integer input bit width", ErrInvalid)
+				}
+				cv, mv, yv, kv := (int64(ra)<<scale)-halfBiasScaled, (int64(rb)<<scale)-halfBiasScaled, (int64(rc)<<scale)-halfBiasScaled, (int64(rd)<<scale)+halfBiasScaled
+				v := cv - yv
+				u := cv - mv - (v >> 1)
+				yy := kv - mv - (u >> 1)
+				idx := rowBase + (x>>4)*vStride + (x&12)<<2 + (x & 3)
+				data[idx], data[idx+256], data[idx+512], data[idx+768] = int32(yy), int32(u), int32(v), int32(kv-(yy>>1))
+			}
+			for ; x+4 <= midEnd; x += 4 {
+				if x&1023 == 0 {
+					if err := ctx.Err(); err != nil {
+						return true, err
+					}
+				}
+				px := x - offX
+				var a0, a1, a2, a3, b0, b1, b2, b3, c0, c1, c2, c3, e0, e1, e2, e3 uint16
+				if planar {
+					pa, pb, pc, pd := r0[px:px+4], r1[px:px+4], r2[px:px+4], r3[px:px+4]
+					a0, a1, a2, a3 = pa[0], pa[1], pa[2], pa[3]
+					b0, b1, b2, b3 = pb[0], pb[1], pb[2], pb[3]
+					c0, c1, c2, c3 = pc[0], pc[1], pc[2], pc[3]
+					e0, e1, e2, e3 = pd[0], pd[1], pd[2], pd[3]
+				} else {
+					p0, p1, p2, p3 := px*st0, px*st1, px*st2, px*st3
+					a0, a1, a2, a3 = r0[p0], r0[p0+st0], r0[p0+st0*2], r0[p0+st0*3]
+					b0, b1, b2, b3 = r1[p1], r1[p1+st1], r1[p1+st1*2], r1[p1+st1*3]
+					c0, c1, c2, c3 = r2[p2], r2[p2+st2], r2[p2+st2*2], r2[p2+st2*3]
+					e0, e1, e2, e3 = r3[p3], r3[p3+st3], r3[p3+st3*2], r3[p3+st3*3]
+				}
+				if (a0|a1|a2|a3|b0|b1|b2|b3|c0|c1|c2|c3|e0|e1|e2|e3)&mask8 != 0 {
+					return true, fmt.Errorf("%w: JPEG XR integer input bit width", ErrInvalid)
+				}
+				idx := rowBase + (x>>4)*vStride + (x&12)<<2
+				d0, d1, d2, d3 := data[idx:idx+4], data[idx+256:idx+260], data[idx+512:idx+516], data[idx+768:idx+772]
+				cc0, mm0, yy0, kk0 := (int64(a0)<<scale)-halfBiasScaled, (int64(b0)<<scale)-halfBiasScaled, (int64(c0)<<scale)-halfBiasScaled, (int64(e0)<<scale)+halfBiasScaled
+				v0 := cc0 - yy0
+				u0 := cc0 - mm0 - (v0 >> 1)
+				l0 := kk0 - mm0 - (u0 >> 1)
+				d0[0], d1[0], d2[0], d3[0] = int32(l0), int32(u0), int32(v0), int32(kk0-(l0>>1))
+				cc1, mm1, yy1, kk1 := (int64(a1)<<scale)-halfBiasScaled, (int64(b1)<<scale)-halfBiasScaled, (int64(c1)<<scale)-halfBiasScaled, (int64(e1)<<scale)+halfBiasScaled
+				v1 := cc1 - yy1
+				u1 := cc1 - mm1 - (v1 >> 1)
+				l1 := kk1 - mm1 - (u1 >> 1)
+				d0[1], d1[1], d2[1], d3[1] = int32(l1), int32(u1), int32(v1), int32(kk1-(l1>>1))
+				cc2, mm2, yy2, kk2 := (int64(a2)<<scale)-halfBiasScaled, (int64(b2)<<scale)-halfBiasScaled, (int64(c2)<<scale)-halfBiasScaled, (int64(e2)<<scale)+halfBiasScaled
+				v2 := cc2 - yy2
+				u2 := cc2 - mm2 - (v2 >> 1)
+				l2 := kk2 - mm2 - (u2 >> 1)
+				d0[2], d1[2], d2[2], d3[2] = int32(l2), int32(u2), int32(v2), int32(kk2-(l2>>1))
+				cc3, mm3, yy3, kk3 := (int64(a3)<<scale)-halfBiasScaled, (int64(b3)<<scale)-halfBiasScaled, (int64(c3)<<scale)-halfBiasScaled, (int64(e3)<<scale)+halfBiasScaled
+				v3 := cc3 - yy3
+				u3 := cc3 - mm3 - (v3 >> 1)
+				l3 := kk3 - mm3 - (u3 >> 1)
+				d0[3], d1[3], d2[3], d3[3] = int32(l3), int32(u3), int32(v3), int32(kk3-(l3>>1))
+			}
+			for ; x < midEnd; x++ {
+				px := x - offX
+				ra, rb, rc, rd := r0[px*st0], r1[px*st1], r2[px*st2], r3[px*st3]
+				if (ra|rb|rc|rd)&mask8 != 0 {
+					return true, fmt.Errorf("%w: JPEG XR integer input bit width", ErrInvalid)
+				}
+				cv, mv, yv, kv := (int64(ra)<<scale)-halfBiasScaled, (int64(rb)<<scale)-halfBiasScaled, (int64(rc)<<scale)-halfBiasScaled, (int64(rd)<<scale)+halfBiasScaled
+				v := cv - yv
+				u := cv - mv - (v >> 1)
+				yy := kv - mv - (u >> 1)
+				idx := rowBase + (x>>4)*vStride + (x&12)<<2 + (x & 3)
+				data[idx], data[idx+256], data[idx+512], data[idx+768] = int32(yy), int32(u), int32(v), int32(kv-(yy>>1))
+			}
+			if midEnd < viewW {
+				ra, rb, rc, rd := r0[(cw-1)*st0], r1[(cw-1)*st1], r2[(cw-1)*st2], r3[(cw-1)*st3]
+				if (ra|rb|rc|rd)&mask8 != 0 {
+					return true, fmt.Errorf("%w: JPEG XR integer input bit width", ErrInvalid)
+				}
+				cv, mv, yv, kv := (int64(ra)<<scale)-halfBiasScaled, (int64(rb)<<scale)-halfBiasScaled, (int64(rc)<<scale)-halfBiasScaled, (int64(rd)<<scale)+halfBiasScaled
+				v := cv - yv
+				u := cv - mv - (v >> 1)
+				yy := kv - mv - (u >> 1)
+				f0, f1, f2, f3 := int32(yy), int32(u), int32(v), int32(kv-(yy>>1))
+				for x := midEnd; x < viewW; x++ {
+					idx := rowBase + (x>>4)*vStride + (x&12)<<2 + (x & 3)
+					data[idx], data[idx+256], data[idx+512], data[idx+768] = f0, f1, f2, f3
+				}
+			}
+		case 5:
+			r0, r1, r2, r3 := s0All[py*cw*st0+o0:], s1All[py*cw*st1+o1:], s2All[py*cw*st2+o2:], s3All[py*cw*st3+o3:]
+			if midStart > 0 {
+				ra, rb, rc, rd := r0[0], r1[0], r2[0], r3[0]
+				if (ra|rb|rc|rd)&mask8 != 0 {
+					return true, fmt.Errorf("%w: JPEG XR integer input bit width", ErrInvalid)
+				}
+				f0, f1, f2, f3 := int32((int64(rd)<<scale)-biasScaled), int32((int64(ra)<<scale)-biasScaled), int32((int64(rb)<<scale)-biasScaled), int32((int64(rc)<<scale)-biasScaled)
+				for x := 0; x < midStart; x++ {
+					idx := rowBase + (x>>4)*vStride + (x&12)<<2 + (x & 3)
+					data[idx], data[idx+256], data[idx+512], data[idx+768] = f0, f1, f2, f3
+				}
+			}
+			x := midStart
+			for ; x < midEnd && x&3 != 0; x++ {
+				px := x - offX
+				ra, rb, rc, rd := r0[px*st0], r1[px*st1], r2[px*st2], r3[px*st3]
+				if (ra|rb|rc|rd)&mask8 != 0 {
+					return true, fmt.Errorf("%w: JPEG XR integer input bit width", ErrInvalid)
+				}
+				idx := rowBase + (x>>4)*vStride + (x&12)<<2 + (x & 3)
+				data[idx], data[idx+256], data[idx+512], data[idx+768] = int32((int64(rd)<<scale)-biasScaled), int32((int64(ra)<<scale)-biasScaled), int32((int64(rb)<<scale)-biasScaled), int32((int64(rc)<<scale)-biasScaled)
+			}
+			for ; x+4 <= midEnd; x += 4 {
+				if x&1023 == 0 {
+					if err := ctx.Err(); err != nil {
+						return true, err
+					}
+				}
+				px := x - offX
+				var a0, a1, a2, a3, b0, b1, b2, b3, c0, c1, c2, c3, e0, e1, e2, e3 uint16
+				if planar {
+					pa, pb, pc, pd := r0[px:px+4], r1[px:px+4], r2[px:px+4], r3[px:px+4]
+					a0, a1, a2, a3 = pa[0], pa[1], pa[2], pa[3]
+					b0, b1, b2, b3 = pb[0], pb[1], pb[2], pb[3]
+					c0, c1, c2, c3 = pc[0], pc[1], pc[2], pc[3]
+					e0, e1, e2, e3 = pd[0], pd[1], pd[2], pd[3]
+				} else {
+					p0, p1, p2, p3 := px*st0, px*st1, px*st2, px*st3
+					a0, a1, a2, a3 = r0[p0], r0[p0+st0], r0[p0+st0*2], r0[p0+st0*3]
+					b0, b1, b2, b3 = r1[p1], r1[p1+st1], r1[p1+st1*2], r1[p1+st1*3]
+					c0, c1, c2, c3 = r2[p2], r2[p2+st2], r2[p2+st2*2], r2[p2+st2*3]
+					e0, e1, e2, e3 = r3[p3], r3[p3+st3], r3[p3+st3*2], r3[p3+st3*3]
+				}
+				if (a0|a1|a2|a3|b0|b1|b2|b3|c0|c1|c2|c3|e0|e1|e2|e3)&mask8 != 0 {
+					return true, fmt.Errorf("%w: JPEG XR integer input bit width", ErrInvalid)
+				}
+				idx := rowBase + (x>>4)*vStride + (x&12)<<2
+				d0, d1, d2, d3 := data[idx:idx+4], data[idx+256:idx+260], data[idx+512:idx+516], data[idx+768:idx+772]
+				d0[0], d0[1], d0[2], d0[3] = int32((int64(e0)<<scale)-biasScaled), int32((int64(e1)<<scale)-biasScaled), int32((int64(e2)<<scale)-biasScaled), int32((int64(e3)<<scale)-biasScaled)
+				d1[0], d1[1], d1[2], d1[3] = int32((int64(a0)<<scale)-biasScaled), int32((int64(a1)<<scale)-biasScaled), int32((int64(a2)<<scale)-biasScaled), int32((int64(a3)<<scale)-biasScaled)
+				d2[0], d2[1], d2[2], d2[3] = int32((int64(b0)<<scale)-biasScaled), int32((int64(b1)<<scale)-biasScaled), int32((int64(b2)<<scale)-biasScaled), int32((int64(b3)<<scale)-biasScaled)
+				d3[0], d3[1], d3[2], d3[3] = int32((int64(c0)<<scale)-biasScaled), int32((int64(c1)<<scale)-biasScaled), int32((int64(c2)<<scale)-biasScaled), int32((int64(c3)<<scale)-biasScaled)
+			}
+			for ; x < midEnd; x++ {
+				px := x - offX
+				ra, rb, rc, rd := r0[px*st0], r1[px*st1], r2[px*st2], r3[px*st3]
+				if (ra|rb|rc|rd)&mask8 != 0 {
+					return true, fmt.Errorf("%w: JPEG XR integer input bit width", ErrInvalid)
+				}
+				idx := rowBase + (x>>4)*vStride + (x&12)<<2 + (x & 3)
+				data[idx], data[idx+256], data[idx+512], data[idx+768] = int32((int64(rd)<<scale)-biasScaled), int32((int64(ra)<<scale)-biasScaled), int32((int64(rb)<<scale)-biasScaled), int32((int64(rc)<<scale)-biasScaled)
+			}
+			if midEnd < viewW {
+				ra, rb, rc, rd := r0[(cw-1)*st0], r1[(cw-1)*st1], r2[(cw-1)*st2], r3[(cw-1)*st3]
+				if (ra|rb|rc|rd)&mask8 != 0 {
+					return true, fmt.Errorf("%w: JPEG XR integer input bit width", ErrInvalid)
+				}
+				f0, f1, f2, f3 := int32((int64(rd)<<scale)-biasScaled), int32((int64(ra)<<scale)-biasScaled), int32((int64(rb)<<scale)-biasScaled), int32((int64(rc)<<scale)-biasScaled)
+				for x := midEnd; x < viewW; x++ {
+					idx := rowBase + (x>>4)*vStride + (x&12)<<2 + (x & 3)
+					data[idx], data[idx+256], data[idx+512], data[idx+768] = f0, f1, f2, f3
+				}
+			}
+		}
+	}
+	return true, ctx.Err()
 }
 
 // jxrInputSamples 按原生位模式选择整数、浮点或共享指数预处理，不执行颜色变换
@@ -753,30 +1547,128 @@ func (v *jxrComponentView) filterComponentWindow(ctx context.Context, needed ima
 	if chroma {
 		return v.filterChromaWindow(ctx, needed, edges, pre)
 	}
-	patch := func(x, y, width, height int) error {
-		if image.Rect(x, y, x+width, y+height).Overlaps(needed) {
-			return v.filterPatch(ctx, x, y, width, height, pre)
-		}
+	if needed.Empty() {
 		return ctx.Err()
 	}
-	for y := 2; y < v.height-2; y += 4 {
-		for x := 2; x < v.width-2; x += 4 {
-			if err := patch(x, y, 4, 4); err != nil {
-				return err
-			}
+	xStart := 2
+	if needed.Min.X > 2 {
+		xStart = 2 + ((needed.Min.X - 2) &^ 3)
+	}
+	xEnd := min(v.width-2, needed.Max.X)
+	yStart := 2
+	if needed.Min.Y > 2 {
+		yStart = 2 + ((needed.Min.Y - 2) &^ 3)
+	}
+	yEnd := min(v.height-2, needed.Max.Y)
+	left0 := edges[0] && needed.Min.X <= 0 && needed.Max.X > 0
+	left1 := edges[0] && needed.Min.X <= 1 && needed.Max.X > 1
+	right0 := edges[2] && needed.Min.X <= v.width-2 && needed.Max.X > v.width-2
+	right1 := edges[2] && needed.Min.X <= v.width-1 && needed.Max.X > v.width-1
+	fastSample := v.xShift > 2 && v.micro == 4
+	fastLow444 := v.micro == 1 && v.blockWidth == 4 && v.blockHeight == 4 && v.xShift == 2 && v.yShift == 2
+	data := v.data
+	stride := v.stride
+	xs := v.xShift
+	xMask, yMask := int(v.masks&15), int(v.masks>>4)
+	for y := yStart; y < yEnd; y += 4 {
+		if err := ctx.Err(); err != nil {
+			return err
 		}
-		for edge, x := range [4]int{0, 1, v.width - 2, v.width - 1} {
-			if edges[(edge/2)*2] {
-				if err := patch(x, y, 1, 4); err != nil {
+		if fastSample {
+			topBase := (y>>v.yShift)*v.columns*stride + v.offset + (y&yMask&^3)<<xs + 8
+			botBase := ((y+2)>>v.yShift)*v.columns*stride + v.offset + ((y+2)&yMask&^3)<<xs
+			for x := xStart; x < xEnd; x += 4 {
+				x0 := (x>>xs)*stride + (x&xMask&^3)<<2 + 2
+				x1 := ((x+2)>>xs)*stride + ((x+2)&xMask&^3)<<2
+				i00, i01, i10, i11 := topBase+x0, topBase+x1, botBase+x0, botBase+x1
+				s00 := data[i00 : i00+6]
+				s01 := data[i01 : i01+6]
+				s10 := data[i10 : i10+6]
+				s11 := data[i11 : i11+6]
+				values := [16]int64{
+					int64(s00[0]), int64(s00[1]), int64(s01[0]), int64(s01[1]),
+					int64(s00[4]), int64(s00[5]), int64(s01[4]), int64(s01[5]),
+					int64(s10[0]), int64(s10[1]), int64(s11[0]), int64(s11[1]),
+					int64(s10[4]), int64(s10[5]), int64(s11[4]), int64(s11[5]),
+				}
+				if err := v.applyPatch4x4(&values, pre); err != nil {
+					return err
+				}
+				s00[0], s00[1], s00[4], s00[5] = int32(values[0]), int32(values[1]), int32(values[4]), int32(values[5])
+				s01[0], s01[1], s01[4], s01[5] = int32(values[2]), int32(values[3]), int32(values[6]), int32(values[7])
+				s10[0], s10[1], s10[4], s10[5] = int32(values[8]), int32(values[9]), int32(values[12]), int32(values[13])
+				s11[0], s11[1], s11[4], s11[5] = int32(values[10]), int32(values[11]), int32(values[14]), int32(values[15])
+			}
+		} else if fastLow444 {
+			topBase := (y>>2)*v.columns*stride + v.offset + 8
+			botBase := ((y+2)>>2)*v.columns*stride + v.offset
+			for x := xStart; x < xEnd; x += 4 {
+				x0 := (x>>2)*stride + 2
+				x1 := ((x + 2) >> 2) * stride
+				i00, i01, i10, i11 := topBase+x0, topBase+x1, botBase+x0, botBase+x1
+				s00 := data[i00 : i00+6]
+				s01 := data[i01 : i01+6]
+				s10 := data[i10 : i10+6]
+				s11 := data[i11 : i11+6]
+				values := [16]int64{
+					int64(s00[0]), int64(s00[1]), int64(s01[0]), int64(s01[1]),
+					int64(s00[4]), int64(s00[5]), int64(s01[4]), int64(s01[5]),
+					int64(s10[0]), int64(s10[1]), int64(s11[0]), int64(s11[1]),
+					int64(s10[4]), int64(s10[5]), int64(s11[4]), int64(s11[5]),
+				}
+				if err := v.applyPatch4x4(&values, pre); err != nil {
+					return err
+				}
+				s00[0], s00[1], s00[4], s00[5] = int32(values[0]), int32(values[1]), int32(values[4]), int32(values[5])
+				s01[0], s01[1], s01[4], s01[5] = int32(values[2]), int32(values[3]), int32(values[6]), int32(values[7])
+				s10[0], s10[1], s10[4], s10[5] = int32(values[8]), int32(values[9]), int32(values[12]), int32(values[13])
+				s11[0], s11[1], s11[4], s11[5] = int32(values[10]), int32(values[11]), int32(values[14]), int32(values[15])
+			}
+		} else {
+			for x := xStart; x < xEnd; x += 4 {
+				if err := v.filterPatch4x4(x, y, pre); err != nil {
 					return err
 				}
 			}
 		}
+		if left0 {
+			if err := v.filterPatch4(0, y, 1, 4, pre); err != nil {
+				return err
+			}
+		}
+		if left1 {
+			if err := v.filterPatch4(1, y, 1, 4, pre); err != nil {
+				return err
+			}
+		}
+		if right0 {
+			if err := v.filterPatch4(v.width-2, y, 1, 4, pre); err != nil {
+				return err
+			}
+		}
+		if right1 {
+			if err := v.filterPatch4(v.width-1, y, 1, 4, pre); err != nil {
+				return err
+			}
+		}
 	}
-	for x := 2; x < v.width-2; x += 4 {
-		for edge, y := range [4]int{0, 1, v.height - 2, v.height - 1} {
-			if edges[(edge/2)*2+1] {
-				if err := patch(x, y, 4, 1); err != nil {
+	var edgeY [4]int
+	edgeYCount := 0
+	for edge, y := range [4]int{0, 1, v.height - 2, v.height - 1} {
+		if edges[(edge/2)*2+1] && needed.Min.Y <= y && needed.Max.Y > y {
+			edgeY[edgeYCount] = y
+			edgeYCount++
+		}
+	}
+	if edgeYCount != 0 && xStart < xEnd {
+		for x := xStart; x < xEnd; x += 4 {
+			if (x-xStart)&255 == 0 {
+				if err := ctx.Err(); err != nil {
+					return err
+				}
+			}
+			for idx := range edgeYCount {
+				if err := v.filterPatch4(x, edgeY[idx], 4, 1, pre); err != nil {
 					return err
 				}
 			}
@@ -784,8 +1676,11 @@ func (v *jxrComponentView) filterComponentWindow(ctx context.Context, needed ima
 	}
 	for row, y := range [2]int{0, v.height - 2} {
 		for column, x := range [2]int{0, v.width - 2} {
-			if edges[column*2] && edges[row*2+1] {
-				if err := patch(x, y, 2, 2); err != nil {
+			if edges[column*2] && edges[row*2+1] && image.Rect(x, y, x+2, y+2).Overlaps(needed) {
+				if err := ctx.Err(); err != nil {
+					return err
+				}
+				if err := v.filterPatch4(x, y, 2, 2, pre); err != nil {
 					return err
 				}
 			}
@@ -804,30 +1699,81 @@ func (v *jxrComponentView) filterChromaWindow(ctx context.Context, needed image.
 	if err := v.chromaWindowCorners(ctx, needed, edges, -1); err != nil {
 		return err
 	}
-	patch := func(x, y, width, height int) error {
-		if image.Rect(x, y, x+width, y+height).Overlaps(needed) {
-			return v.filterChromaPatch(ctx, x, y, width, height, pre)
-		}
-		return ctx.Err()
+	xStart := 1
+	if needed.Min.X > 1 {
+		xStart = 1 + ((needed.Min.X - 1) &^ 1)
 	}
-	for y := 1; y < v.height-1; y += 2 {
-		for x := 1; x < v.width-1; x += 2 {
-			if err := patch(x, y, 2, 2); err != nil {
-				return err
-			}
+	xEnd := min(v.width-1, needed.Max.X)
+	yStart := 1
+	if needed.Min.Y > 1 {
+		yStart = 1 + ((needed.Min.Y - 1) &^ 1)
+	}
+	yEnd := min(v.height-1, needed.Max.Y)
+	leftEdge := edges[0] && needed.Min.X <= 0 && needed.Max.X > 0
+	rightEdge := edges[2] && needed.Min.X <= v.width-1 && needed.Max.X > v.width-1
+	fastChroma := v.xShift == 1 && v.micro == 1
+	data := v.data
+	stride := v.stride
+	yMask := int(v.masks >> 4)
+	safeLong := v.wordBits == 0 || v.wordBits == 32
+	for y := yStart; y < yEnd; y += 2 {
+		if err := ctx.Err(); err != nil {
+			return err
 		}
-		for edge, x := range [2]int{0, v.width - 1} {
-			if edges[edge*2] {
-				if err := patch(x, y, 1, 2); err != nil {
+		if fastChroma {
+			topBase := (y>>v.yShift)*v.columns*stride + v.offset + (y&yMask)<<1
+			botBase := ((y+1)>>v.yShift)*v.columns*stride + v.offset + ((y+1)&yMask)<<1
+			for x := xStart; x < xEnd; x += 2 {
+				x0 := (x>>1)*stride + 1
+				x1 := ((x + 1) >> 1) * stride
+				i00, i01, i10, i11 := topBase+x0, topBase+x1, botBase+x0, botBase+x1
+				a, b, c, d := int64(data[i00]), int64(data[i01]), int64(data[i10]), int64(data[i11])
+				if jxrSafeValues4(a, b, c, d, safeLong) {
+					if pre {
+						a, b, c, d = jxrPrefilter2x2Fast(a, b, c, d)
+					} else {
+						a, b, c, d = jxrOverlap2x2Fast(a, b, c, d)
+					}
+					data[i00], data[i01], data[i10], data[i11] = int32(a), int32(b), int32(c), int32(d)
+				} else if err := v.filterChromaPatch2x2(x, y, pre); err != nil {
+					return err
+				}
+			}
+		} else {
+			for x := xStart; x < xEnd; x += 2 {
+				if err := v.filterChromaPatch2x2(x, y, pre); err != nil {
 					return err
 				}
 			}
 		}
+		if leftEdge {
+			if err := v.filterChromaPatch2(0, y, 1, 2, pre); err != nil {
+				return err
+			}
+		}
+		if rightEdge {
+			if err := v.filterChromaPatch2(v.width-1, y, 1, 2, pre); err != nil {
+				return err
+			}
+		}
 	}
-	for x := 1; x < v.width-1; x += 2 {
-		for edge, y := range [2]int{0, v.height - 1} {
-			if edges[edge*2+1] {
-				if err := patch(x, y, 2, 1); err != nil {
+	var edgeY [2]int
+	edgeYCount := 0
+	for edge, y := range [2]int{0, v.height - 1} {
+		if edges[edge*2+1] && needed.Min.Y <= y && needed.Max.Y > y {
+			edgeY[edgeYCount] = y
+			edgeYCount++
+		}
+	}
+	if edgeYCount != 0 && xStart < xEnd {
+		for x := xStart; x < xEnd; x += 2 {
+			if (x-xStart)&127 == 0 {
+				if err := ctx.Err(); err != nil {
+					return err
+				}
+			}
+			for idx := range edgeYCount {
+				if err := v.filterChromaPatch2(x, edgeY[idx], 2, 1, pre); err != nil {
 					return err
 				}
 			}

@@ -336,9 +336,6 @@ func (d *Decoder) decodeRowsFullParallel(ctx context.Context, target *Raster, pl
 		return false, nil
 	}
 	c := &d.source.container
-	if c.format.color == 1 || c.format.color == 2 {
-		return false, nil
-	}
 	h := &d.source.primary.header
 	if len(h.columns) < 2 || len(h.rows) < 2 {
 		return false, nil
@@ -386,6 +383,60 @@ func (d *Decoder) decodeRowsFullParallel(ctx context.Context, target *Raster, pl
 		} else {
 			alphaPlane, alphaView = &alphaState.primary, &alphaPrimary[0]
 		}
+	}
+	if c.format.color == 1 || c.format.color == 2 {
+		if state.header.depth == 4 || state.header.depth == 7 || state.header.color == 8 {
+			return true, fmt.Errorf("%w: JPEG XR non-integer output", ErrUnsupported)
+		}
+		mainCount, err := jxrOutputCount(&state.header, &state.primary.plane, false)
+		if err != nil {
+			return true, err
+		}
+		if max(state.primary.plane.channels, mainCount) > 3 {
+			return true, fmt.Errorf("%w: JPEG XR color output storage", ErrInvalid)
+		}
+		info := d.info
+		if len(target.planes) != len(info.Components) {
+			return true, fmt.Errorf("%w: JPEG XR subsampled output planes", ErrInvalid)
+		}
+		opacityNumber := c.format.number
+		transform := uint8(c.transform)
+		for index, component := range info.Components {
+			if err := ctx.Err(); err != nil {
+				return true, err
+			}
+			sx, sy := 1, 1
+			if index > 0 && index < info.Channels {
+				sx = 2
+				if c.format.color == 1 {
+					sy = 2
+				}
+			}
+			isAlpha := index == info.Channels
+			if isAlpha && (alphaView == nil || alphaPlane == nil) {
+				return true, fmt.Errorf("%w: subsampled alpha plane", ErrInvalid)
+			}
+			if !isAlpha && index >= len(views) {
+				return true, fmt.Errorf("%w: JPEG XR sample component storage", ErrInvalid)
+			}
+			srcW, srcH := int(c.width)/sx, int(c.height)/sy
+			dstW := component.Bounds.Dx()
+			left, top := int(state.header.left)/sx, int(state.header.top)/sy
+			var view *jxrComponentView
+			if isAlpha {
+				left, top = int(alphaHeader.left), int(alphaHeader.top)
+			} else {
+				view = &views[index]
+			}
+			workers, chunkRows, tasks := jxrMacroChunkPlan(srcH, 16, d.workers)
+			if err := runJXRWorkers(ctx, workers, tasks, func(runCtx context.Context, task int) error {
+				startY := task * chunkRows
+				return jxrDecodeSubsampledPlaneRange(runCtx, &state.header, &state.primary.plane, view, alphaView, alphaHeader, alphaPlane, opacityNumber, index, mainCount, srcW, srcH, dstW, left, top, startY, min(startY+chunkRows, srcH), transform, isAlpha, &target.planes[index])
+			}); err != nil {
+				return true, err
+			}
+		}
+		return true, nil
 	}
 	p := &state.primary.plane
 	if err := checkJXRPlaneComponents(p); err != nil {
@@ -496,6 +547,78 @@ func (d *Decoder) decodeRowsFullParallel(ctx context.Context, target *Raster, pl
 							}
 							if hasAlpha {
 								if err := jxrWriteUnsignedSteppedRow(&aSpec, aLayout, y+aTop, aLeft+start, seg, at, step, pAlpha, nil, nil, nil); err != nil {
+									return err
+								}
+							}
+						}
+					}
+					return runCtx.Err()
+				})
+				if err != nil {
+					return true, err
+				}
+				return true, nil
+			}
+		}
+	}
+	if upsample {
+		if uLayout, ok := checkJXRUpsampledFast(&state.header, p, c.format.number, outChannels, views, left, top, srcWidth, srcHeight); ok && hasAlpha == (alphaView != nil) && len(target.planes) >= outChannels {
+			dstPixels := dstWidth * dstHeight
+			planesOK := true
+			for i := range outChannels {
+				if target.planes[i].words != nil || len(target.planes[i].values) < dstPixels {
+					planesOK = false
+					break
+				}
+			}
+			var aSpec jxrUnsignedFastSpec
+			var aLayout jxrUnsignedViewLayout
+			var pAlpha []uint16
+			aLeft, aTop := 0, 0
+			if planesOK && hasAlpha {
+				if alphaPlane == nil || len(target.planes) <= outChannels || target.planes[outChannels].words != nil || len(target.planes[outChannels].values) < dstPixels {
+					planesOK = false
+				} else {
+					aLeft, aTop = int(alphaHeader.left), int(alphaHeader.top)
+					var aSpecOK, aViewOK bool
+					aSpec, aSpecOK = makeJXRUnsignedFastSpec(alphaHeader, &alphaPlane.plane, opacityNumber, 1, true)
+					aLayout, aViewOK = checkJXRUnsignedViews([]jxrComponentView{*alphaView}, 1, aLeft, aTop, srcWidth, srcHeight)
+					planesOK = aSpecOK && aViewOK
+					if planesOK {
+						pAlpha = target.planes[outChannels].values
+					}
+				}
+			}
+			if planesOK && (transform != 0 || dstWidth == srcWidth && dstHeight == srcHeight) {
+				p0, p1, p2 := target.planes[0].values, target.planes[1].values, target.planes[2].values
+				err = runJXRWorkers(ctx, workers, tasks, func(runCtx context.Context, task int) error {
+					startY := task * chunkRows
+					endY := min(startY+chunkRows, srcHeight)
+					for y := startY; y < endY; y++ {
+						if err := runCtx.Err(); err != nil {
+							return err
+						}
+						at0, step := y*dstWidth, 1
+						if transform != 0 {
+							at0, step = jxrUnsignedSteppedTransform(y, srcWidth, srcHeight, dstWidth, transform)
+						}
+						for start := 0; start < srcWidth; start += 1024 {
+							if start > 0 {
+								if err := runCtx.Err(); err != nil {
+									return err
+								}
+							}
+							seg := min(1024, srcWidth-start)
+							at := at0 + start*step
+							if err := jxrWriteUpsampledPlanarRow(&uLayout, y+top, left+start, seg, at, step, p0, p1, p2); err != nil {
+								return err
+							}
+							if hasAlpha {
+								if transform == 0 {
+									if err := jxrWriteUnsignedPlanarRow(&aSpec, aLayout, y+aTop, aLeft+start, seg, pAlpha[at:], nil, nil, nil); err != nil {
+										return err
+									}
+								} else if err := jxrWriteUnsignedSteppedRow(&aSpec, aLayout, y+aTop, aLeft+start, seg, at, step, pAlpha, nil, nil, nil); err != nil {
 									return err
 								}
 							}
@@ -1010,8 +1133,10 @@ func (r *jxrSpatialRows) readRow(ctx context.Context, target *jxrCoefficientImag
 		r.rows[i].startRow()
 	}
 	for x := range r.width {
-		if err := ctx.Err(); err != nil {
-			return err
+		if x > 0 && x&63 == 0 {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
 		}
 		for i, p := range planes {
 			if p == nil {
@@ -1220,8 +1345,10 @@ func (r *jxrFrequencyRows) readRow(ctx context.Context, target *jxrCoefficientIm
 			}
 		}
 		for x := range r.width {
-			if err := ctx.Err(); err != nil {
-				return err
+			if x > 0 && x&63 == 0 {
+				if err := ctx.Err(); err != nil {
+					return err
+				}
 			}
 			for i, p := range planes {
 				if p == nil || band >= 4-int(p.plane.bands) {
@@ -1540,7 +1667,7 @@ func (r *jxrInverseRows) inverseFirst(ctx context.Context, row int) error {
 	return ctx.Err()
 }
 
-// prepareWindow 复制目标行及相邻原始值到独立工作区，人工上下边缘不会冒充真实图像边缘
+// prepareWindow 复制目标行全部数据及跨越上下邻行边界所需的前后两行像素或低通系数到独立工作区，人工上下边缘不会冒充真实图像边缘
 // 入参: ctx Context, row 全块宏块行号, samples 是否复制二级样本而非首级系数
 // 返回: image.Rectangle 局部目标宏块行, [4]bool 左上右下真实边缘, error 行号或取消错误
 func (r *jxrInverseRows) prepareWindow(ctx context.Context, row int, samples bool) (image.Rectangle, [4]bool, error) {
@@ -1562,6 +1689,7 @@ func (r *jxrInverseRows) prepareWindow(ctx context.Context, row int, samples boo
 	r.work.header.height, r.work.header.top, r.work.header.bottom = uint64((last-first)*16), 0, 0
 	r.rowEnds[1] = uint32(last - first)
 	r.work.header.rows = r.rowEnds[:]
+	needNeighbors := r.header.overlap == 2 || (samples && r.header.overlap != 0)
 	for i, target := range [2]*jxrCoefficients{&r.work.primary, r.work.alpha} {
 		if target == nil {
 			continue
@@ -1570,23 +1698,106 @@ func (r *jxrInverseRows) prepareWindow(ctx context.Context, row int, samples boo
 		if samples {
 			source = [2]*jxrCoefficients{&r.samples.primary, r.samples.alpha}[i]
 		}
+		channels, color := source.plane.channels, source.plane.color
 		for y := first; y < last; y++ {
 			if err := ctx.Err(); err != nil {
 				return image.Rectangle{}, [4]bool{}, err
 			}
-			stride := source.plane.channels * 16 * r.width
+			stride := channels * 16 * r.width
 			from, to := source.low, target.low
 			if samples {
 				stride *= 16
 				from, to = source.high, target.high
 			}
-			copy(to[(y-first)*stride:(y-first+1)*stride], from[(y%3)*stride:(y%3+1)*stride])
+			if y == row {
+				copy(to[(y-first)*stride:(y-first+1)*stride], from[(y%3)*stride:(y%3+1)*stride])
+				continue
+			}
+			if !needNeighbors {
+				continue
+			}
+			srcRow := from[(y%3)*stride : (y%3+1)*stride]
+			dstRow := to[(y-first)*stride : (y-first+1)*stride]
+			above := y < row
+			if samples {
+				jxrCopySampleNeighborRow(dstRow, srcRow, r.width, channels, color, above)
+			} else {
+				jxrCopyLowNeighborRow(dstRow, srcRow, r.width, channels, color, above)
+			}
 		}
 	}
 	return image.Rect(0, row-first, r.width, row-first+1), [4]bool{true, first == top, true, last == bottom}, nil
 }
 
-// inverseSecond 在首级邻行可用后恢复目标行样本，结果保留到独立样本环等待二级后滤波
+// jxrCopySampleNeighborRow 仅拷贝相邻宏块行跨越边界所需的两行重建样本（上邻行末两行或下邻行首两行）
+// 入参: dst, src 单宏块行样本缓冲, width 宏块列数, channels 分量数, color 内部颜色格式, above 是否为上方邻行
+func jxrCopySampleNeighborRow(dst, src []int32, width, channels int, color uint8, above bool) {
+	mbStride := channels * 256
+	for mb := range width {
+		base := mb * mbStride
+		for ch := range channels {
+			chBase := base + ch*256
+			if ch != 0 && color == 1 {
+				if above {
+					copy(dst[chBase+40:chBase+48], src[chBase+40:chBase+48])
+					copy(dst[chBase+56:chBase+64], src[chBase+56:chBase+64])
+				} else {
+					copy(dst[chBase:chBase+8], src[chBase:chBase+8])
+					copy(dst[chBase+16:chBase+24], src[chBase+16:chBase+24])
+				}
+			} else if ch != 0 && color == 2 {
+				if above {
+					copy(dst[chBase+104:chBase+112], src[chBase+104:chBase+112])
+					copy(dst[chBase+120:chBase+128], src[chBase+120:chBase+128])
+				} else {
+					copy(dst[chBase:chBase+8], src[chBase:chBase+8])
+					copy(dst[chBase+16:chBase+24], src[chBase+16:chBase+24])
+				}
+			} else if above {
+				copy(dst[chBase+200:chBase+208], src[chBase+200:chBase+208])
+				copy(dst[chBase+216:chBase+224], src[chBase+216:chBase+224])
+				copy(dst[chBase+232:chBase+240], src[chBase+232:chBase+240])
+				copy(dst[chBase+248:chBase+256], src[chBase+248:chBase+256])
+			} else {
+				copy(dst[chBase:chBase+8], src[chBase:chBase+8])
+				copy(dst[chBase+16:chBase+24], src[chBase+16:chBase+24])
+				copy(dst[chBase+32:chBase+40], src[chBase+32:chBase+40])
+				copy(dst[chBase+48:chBase+56], src[chBase+48:chBase+56])
+			}
+		}
+	}
+}
+
+// jxrCopyLowNeighborRow 仅拷贝相邻宏块行跨越低通重叠边界所需的两行（子采样色度一行）低通系数
+// 入参: dst, src 单宏块行低通缓冲, width 宏块列数, channels 分量数, color 内部颜色格式, above 是否为上方邻行
+func jxrCopyLowNeighborRow(dst, src []int32, width, channels int, color uint8, above bool) {
+	mbStride := channels * 16
+	for mb := range width {
+		base := mb * mbStride
+		for ch := range channels {
+			chBase := base + ch*16
+			if ch != 0 && color == 1 {
+				if above {
+					dst[chBase+2], dst[chBase+3] = src[chBase+2], src[chBase+3]
+				} else {
+					dst[chBase], dst[chBase+1] = src[chBase], src[chBase+1]
+				}
+			} else if ch != 0 && color == 2 {
+				if above {
+					dst[chBase+6], dst[chBase+7] = src[chBase+6], src[chBase+7]
+				} else {
+					dst[chBase], dst[chBase+1] = src[chBase], src[chBase+1]
+				}
+			} else if above {
+				copy(dst[chBase+8:chBase+16], src[chBase+8:chBase+16])
+			} else {
+				copy(dst[chBase:chBase+8], src[chBase:chBase+8])
+			}
+		}
+	}
+}
+
+// inverseSecond 在首级邻行可用后恢复目标行样本，结果直接写入独立样本环等待二级后滤波
 // 入参: ctx Context, row 全块宏块行号
 // 返回: error 邻域、数值范围或取消错误
 func (r *jxrInverseRows) inverseSecond(ctx context.Context, row int) error {
@@ -1610,12 +1821,12 @@ func (r *jxrInverseRows) inverseSecond(ctx context.Context, row int) error {
 		view.high, view.info = original.high, original.info
 		rowHeader := h
 		rowHeader.height, rowHeader.rows = 16, []uint32{0, 1}
-		if err := view.inverseSecondRange(ctx, &rowHeader, 0, len(view.info)); err != nil {
-			return err
-		}
 		target := [2]*jxrCoefficients{&r.samples.primary, r.samples.alpha}[i]
 		stride := r.width * plane.plane.channels * 256
-		copy(target.high[(row%3)*stride:(row%3+1)*stride], view.high)
+		dstHigh := target.high[(row%3)*stride : (row%3+1)*stride]
+		if err := view.inverseSecondRangeInto(ctx, &rowHeader, 0, len(view.info), dstHigh); err != nil {
+			return err
+		}
 	}
 	return ctx.Err()
 }
@@ -1968,7 +2179,7 @@ func (r *jxrUpsampleRows) release() {
 	r.image.release()
 }
 
-// accept 保存连续最终样本行并在下一行已完成时输出前一行，始终保留真实上下插值邻域
+// accept 按三槽环形下标保存连续最终样本行并在下一行已完成时输出前一行，避免每行搬移已缓存邻行
 // 入参: ctx Context, output 区域输出, h 当前样本窗口, views 主平面样本, alpha 透明度样本, row 原块行号
 // 返回: error 行序列、容量、数值或取消错误
 func (r *jxrUpsampleRows) accept(ctx context.Context, output jxrSampleRowOutput, h *jxrHeader, views []jxrComponentView, alpha *jxrComponentView, row int) error {
@@ -1978,7 +2189,7 @@ func (r *jxrUpsampleRows) accept(ctx context.Context, output jxrSampleRowOutput,
 	if row != r.count || row >= r.height || len(views) != r.image.primary.plane.channels || h.top%16 != 0 {
 		return fmt.Errorf("%w: JPEG XR vertical sample row sequence", ErrInvalid)
 	}
-	slot := min(r.count, 2)
+	slot := row % 3
 	for i, p := range [2]*jxrCoefficients{&r.image.primary, r.image.alpha} {
 		if p == nil {
 			continue
@@ -1995,29 +2206,41 @@ func (r *jxrUpsampleRows) accept(ctx context.Context, output jxrSampleRowOutput,
 		if view == nil || view.columns != r.width || view.micro != 4 || view.stride != p.plane.channels*256 || view.offset != 0 || start > len(view.data)-stride {
 			return fmt.Errorf("%w: JPEG XR vertical sample row storage", ErrInvalid)
 		}
-		if r.count >= 3 {
-			copy(p.high[:2*stride], p.high[stride:3*stride])
-		}
 		copy(p.high[slot*stride:(slot+1)*stride], view.data[start:start+stride])
 	}
 	r.count++
 	if r.count < 2 {
 		return ctx.Err()
 	}
-	return r.emit(ctx, output, r.count-2, min(r.count, 3)-2)
+	return r.emit(ctx, output, r.count-2)
 }
 
-// emit 在已完成的邻域中按原始扩展网格插值，局部top只定位当前行而不改变可见裁剪相位
-// 入参: ctx Context, output 区域输出, row 原块行号, local 缓存内目标行号
+// emit 在已完成的环形邻域中按原始扩展网格插值，局部top与环形槽表共同定位逻辑行与物理槽
+// 入参: ctx Context, output 区域输出, row 原块行号
 // 返回: error 数值、输出或取消错误
-func (r *jxrUpsampleRows) emit(ctx context.Context, output jxrSampleRowOutput, row, local int) error {
-	r.rows[1] = uint32(min(r.count, 3))
-	r.image.header.height, r.image.header.top = uint64(r.rows[1])*16, uint32(local)*16
+func (r *jxrUpsampleRows) emit(ctx context.Context, output jxrSampleRowOutput, row int) error {
+	validRows := min(r.count, 3)
+	firstRow := r.count - validRows
+	local := row - firstRow
+	r.rows[1] = uint32(validRows)
+	r.image.header.height, r.image.header.top = uint64(validRows)*16, uint32(local)*16
 	var storage [17]jxrComponentView
 	views := r.image.primary.componentViewsStorage(&r.image.header, true, storage[:16:16])
+	base := firstRow % 3
+	if base != 0 {
+		ringRows := [3]uint8{uint8(base), uint8((base + 1) % 3), uint8((base + 2) % 3)}
+		for index := range views {
+			views[index].ring = 1
+			views[index].ringRows = ringRows
+		}
+	}
 	var alpha *jxrComponentView
 	if r.image.alpha != nil {
 		alphaViews := r.image.alpha.componentViewsStorage(&r.image.header, true, storage[16:17:17])
+		if base != 0 {
+			alphaViews[0].ring = 1
+			alphaViews[0].ringRows = [3]uint8{uint8(base), uint8((base + 1) % 3), uint8((base + 2) % 3)}
+		}
 		alpha = &alphaViews[0]
 	}
 	return output.copy(ctx, &r.image.header, views, alpha, row)
@@ -2030,7 +2253,7 @@ func (r *jxrUpsampleRows) finish(ctx context.Context, output jxrSampleRowOutput)
 	if r.count != r.height || r.count < 1 {
 		return fmt.Errorf("%w: JPEG XR incomplete vertical sample rows", ErrInvalid)
 	}
-	return r.emit(ctx, output, r.count-1, min(r.count, 3)-1)
+	return r.emit(ctx, output, r.count-1)
 }
 
 // decodeUncompressedStripsLocked 按至多十六编码行一批读取无压缩容器图像并同步回调可复用行带

@@ -124,6 +124,22 @@ type jxrStripNeighbors struct {
 	right  *Raster
 }
 
+// jxrRowSampler 缓存单行重采样所需的垂直轴参数与行底层切片，避免逐像素重算垂直相位与边界
+type jxrRowSampler struct {
+	info    ComponentInfo
+	vals0   []uint16
+	vals1   []uint16
+	words0  []uint32
+	words1  []uint32
+	stride  int
+	srcW    int
+	offsetX float64
+	fy      float64
+	nearest bool
+	direct  bool
+	valid   bool
+}
+
 // Display 按分量相位将原生图像绘制为十六位非预乘sRGB图像，不修改原图也不构造整幅重采样中间图
 // 未知色度相位按ITU-T T.832默认居中相位处理；色彩按Transform优先、ApplyICC内建ICC或默认CICP与BT.2446方法A策略转换
 // 入参: ctx Context，nil采用Background, opts 显示策略及限制，nil采用默认值
@@ -366,6 +382,18 @@ func (lr *LinearReader) readRow(ctx context.Context, y int, dst []float64) error
 	} else {
 		values = values[:count]
 	}
+	var samplerStorage [9]jxrRowSampler
+	samplers := samplerStorage[:]
+	if !lr.useNearest {
+		if count > len(samplers) {
+			samplers = make([]jxrRowSampler, count)
+		} else {
+			samplers = samplers[:count]
+		}
+		for index, component := range lr.components {
+			samplers[index].prepare(component, row, width, height, lr.filter)
+		}
+	}
 	for x := range width {
 		if x&1023 == 0 {
 			if err := ctx.Err(); err != nil {
@@ -377,9 +405,9 @@ func (lr *LinearReader) readRow(ctx context.Context, y int, dst []float64) error
 				return err
 			}
 		} else {
-			for index, component := range lr.components {
+			for index := range count {
 				var err error
-				values[index], err = displayJXRSample(component, x, row, width, height, lr.filter)
+				values[index], err = samplers[index].sample(x, width)
 				if err != nil {
 					return err
 				}
@@ -610,6 +638,13 @@ func (rr *RGBReader) readRow(ctx context.Context, y int, dst []float64) error {
 	count := len(rr.components)
 	var valueStorage [5]float64
 	values := valueStorage[:count]
+	var samplerStorage [5]jxrRowSampler
+	samplers := samplerStorage[:count]
+	if !rr.useNearest {
+		for index, component := range rr.components {
+			samplers[index].prepare(component, row, width, height, rr.filter)
+		}
+	}
 	for x := range width {
 		if x&1023 == 0 {
 			if err := ctx.Err(); err != nil {
@@ -621,9 +656,9 @@ func (rr *RGBReader) readRow(ctx context.Context, y int, dst []float64) error {
 				return err
 			}
 		} else {
-			for index, component := range rr.components {
+			for index := range count {
 				var err error
-				values[index], err = displayJXRSample(component, x, row, width, height, rr.filter)
+				values[index], err = samplers[index].sample(x, width)
 				if err != nil {
 					return err
 				}
@@ -731,58 +766,221 @@ func renderJXRDisplay(ctx context.Context, r *Raster, info Info, mapping jxrDisp
 		return nil, err
 	}
 	output := image.NewNRGBA64(bounds)
+	width, height := bounds.Dx(), bounds.Dy()
 	useNearestFast := filter == ResampleNearest && bounds.Min == (image.Point{})
-	for y := range bounds.Dy() {
-		if err := ctx.Err(); err != nil {
-			return nil, err
-		}
-		for x := range bounds.Dx() {
-			if x&1023 == 0 {
-				if err := ctx.Err(); err != nil {
-					return nil, err
+	renderRange := func(runCtx context.Context, startY, endY int, rowValues []float64, samplers []jxrRowSampler) error {
+		for y := startY; y < endY; y++ {
+			if err := runCtx.Err(); err != nil {
+				return err
+			}
+			if !useNearestFast {
+				for index, component := range components {
+					samplers[index].prepare(component, y, width, height, filter)
 				}
 			}
-			if useNearestFast {
-				if err := jxrDisplayNearestPixel(r, x, y, values); err != nil {
-					return nil, err
-				}
-			} else {
-				for index, component := range components {
-					var err error
-					values[index], err = displayJXRSample(component, x, y, bounds.Dx(), bounds.Dy(), filter)
-					if err != nil {
-						return nil, err
+			dst := output.Pix[y*output.Stride : y*output.Stride+width*8]
+			for x := range width {
+				if x&1023 == 0 {
+					if err := runCtx.Err(); err != nil {
+						return err
 					}
 				}
-			}
-			alpha := 1.0
-			if info.Alpha {
-				alpha = values[info.Channels]
-			}
-			var red, green, blue float64
-			if transform != nil {
-				var err error
-				red, green, blue, err = transform(values[:info.Channels:info.Channels], alpha)
-				if err != nil {
-					return nil, jxrCallbackError{err: err}
+				if useNearestFast {
+					if err := jxrDisplayNearestPixel(r, x, y, rowValues); err != nil {
+						return err
+					}
+				} else {
+					for index := range count {
+						var err error
+						rowValues[index], err = samplers[index].sample(x, width)
+						if err != nil {
+							return err
+						}
+					}
 				}
-				if err := ctx.Err(); err != nil {
-					return nil, err
+				alpha := 1.0
+				if info.Alpha {
+					alpha = rowValues[info.Channels]
 				}
-			} else {
-				var err error
-				red, green, blue, err = mapping.color(ctx, info, values, alpha)
-				if err != nil {
-					return nil, err
+				var r16, g16, b16 uint16
+				if transform != nil {
+					red, green, blue, err := transform(rowValues[:info.Channels:info.Channels], alpha)
+					if err != nil {
+						return jxrCallbackError{err: err}
+					}
+					if err := runCtx.Err(); err != nil {
+						return err
+					}
+					r16, g16, b16 = displayWord(red), displayWord(green), displayWord(blue)
+				} else {
+					var err error
+					r16, g16, b16, err = mapping.colorWords(runCtx, info, rowValues, alpha)
+					if err != nil {
+						return err
+					}
 				}
+				a16 := displayWord(alpha)
+				di := x * 8
+				dst[di], dst[di+1], dst[di+2], dst[di+3], dst[di+4], dst[di+5], dst[di+6], dst[di+7] = byte(r16>>8), byte(r16), byte(g16>>8), byte(g16), byte(b16>>8), byte(b16), byte(a16>>8), byte(a16)
 			}
-			output.SetNRGBA64(bounds.Min.X+x, bounds.Min.Y+y, color.NRGBA64{R: displayWord(red), G: displayWord(green), B: displayWord(blue), A: displayWord(alpha)})
+		}
+		return runCtx.Err()
+	}
+	if transform == nil && height >= 32 && width*height >= 16384 {
+		workers, chunkRows, tasks := jxrMacroChunkPlan(height, 16, normalizeJXRWorkers(0))
+		if workers > 1 {
+			if err := runJXRWorkers(ctx, workers, tasks, func(runCtx context.Context, task int) error {
+				var vStorage [9]float64
+				var sStorage [9]jxrRowSampler
+				rowValues := vStorage[:]
+				samplers := sStorage[:]
+				if count > len(rowValues) {
+					rowValues = make([]float64, count)
+					samplers = make([]jxrRowSampler, count)
+				} else {
+					rowValues = rowValues[:count]
+					samplers = samplers[:count]
+				}
+				startY := task * chunkRows
+				return renderRange(runCtx, startY, min(startY+chunkRows, height), rowValues, samplers)
+			}); err != nil {
+				return nil, err
+			}
+			return output, ctx.Err()
 		}
 	}
-	if err := ctx.Err(); err != nil {
+	var samplerStorage [9]jxrRowSampler
+	samplers := samplerStorage[:]
+	if count > len(samplers) {
+		samplers = make([]jxrRowSampler, count)
+	} else {
+		samplers = samplers[:count]
+	}
+	if err := renderRange(ctx, 0, height, values, samplers); err != nil {
 		return nil, err
 	}
 	return output, nil
+}
+
+// prepare 为当前显示行预计算分量的垂直插值权重、零偏移直读标记并缓存对应源行切片
+// 入参: source 原生分量视图, y 零起点显示行号, width,height 显示尺寸, filter 采样策略
+func (s *jxrRowSampler) prepare(source Component, y, width, height int, filter ResampleFilter) {
+	info := source.info
+	s.info = info
+	s.nearest = filter == ResampleNearest
+	s.valid = false
+	if source.source == nil {
+		return
+	}
+	stride := source.source.channels
+	if source.source.alpha {
+		stride++
+	}
+	srcBounds := source.source.bounds
+	srcW, srcH := info.Bounds.Dx(), info.Bounds.Dy()
+	if stride <= 0 || source.index < 0 || source.index >= stride || srcW <= 0 || srcH <= 0 {
+		return
+	}
+	offsetX := jxrEffectiveOffset(info.XOffset, info.XStep, info.XPositionKnown)
+	offsetY := jxrEffectiveOffset(info.YOffset, info.YStep, info.YPositionKnown)
+	y0, y1, fy := resampleJXRAxis(y, height, height, srcH, offsetY, info.YStep)
+	if s.nearest {
+		if fy >= 0.5 {
+			y0 = y1
+		}
+		fy = 0
+	}
+	ay0 := info.Bounds.Min.Y + y0
+	ay1 := info.Bounds.Min.Y + y1
+	if info.Bounds.Min.X < srcBounds.Min.X || info.Bounds.Max.X > srcBounds.Max.X || ay0 < srcBounds.Min.Y || ay0 >= srcBounds.Max.Y || (fy != 0 && (ay1 < srcBounds.Min.Y || ay1 >= srcBounds.Max.Y)) {
+		return
+	}
+	rowStride := srcBounds.Dx() * stride
+	colOff := (info.Bounds.Min.X-srcBounds.Min.X)*stride + source.index
+	base0 := (ay0-srcBounds.Min.Y)*rowStride + colOff
+	base1 := base0
+	if fy != 0 {
+		base1 = (ay1-srcBounds.Min.Y)*rowStride + colOff
+	}
+	s.stride = stride
+	s.srcW = srcW
+	s.offsetX = offsetX
+	s.fy = fy
+	s.direct = info.XStep == 1 && info.YStep == 1 && srcW == width && srcH == height && offsetX == 0 && offsetY == 0
+	if source.source.words != nil {
+		s.words0 = source.source.words[base0:]
+		s.words1 = source.source.words[base1:]
+		s.vals0, s.vals1 = nil, nil
+	} else {
+		s.vals0 = source.source.values[base0:]
+		s.vals1 = source.source.values[base1:]
+		s.words0, s.words1 = nil, nil
+	}
+	s.valid = true
+}
+
+// sampleAtLine 从已缓存行切片读取指定局部列的分量浮点数值
+// 入参: row1 是否读取下邻缓存行, col 零起点分量列号
+// 返回: float64 原生分量数值
+func (s *jxrRowSampler) sampleAtLine(row1 bool, col int) float64 {
+	at := col * s.stride
+	if s.words0 != nil {
+		if row1 {
+			return sampleValue(s.words1[at], s.info)
+		}
+		return sampleValue(s.words0[at], s.info)
+	}
+	if row1 {
+		return sampleValue(uint32(s.vals1[at]), s.info)
+	}
+	return sampleValue(uint32(s.vals0[at]), s.info)
+}
+
+// sample 利用已缓存的行切片与垂直轴参数计算指定显示列的采样结果，与displayJXRSample逐位一致
+// 入参: x 零起点显示列号, width 显示宽度
+// 返回: float64 原生分量数值, error 视图或非有限插值错误
+func (s *jxrRowSampler) sample(x, width int) (float64, error) {
+	if !s.valid {
+		return 0, fmt.Errorf("%w: uninitialized component view", ErrInvalid)
+	}
+	if s.direct {
+		return s.sampleAtLine(false, x), nil
+	}
+	x0, x1, fx := resampleJXRAxis(x, width, width, s.srcW, s.offsetX, s.info.XStep)
+	if s.nearest {
+		if fx >= 0.5 {
+			x0 = x1
+		}
+		return s.sampleAtLine(false, x0), nil
+	}
+	fy := s.fy
+	if fx == 0 && fy == 0 {
+		return s.sampleAtLine(false, x0), nil
+	}
+	v0 := s.sampleAtLine(false, x0)
+	if math.IsNaN(v0) || math.IsInf(v0, 0) {
+		return 0, fmt.Errorf("%w: nonfinite display interpolation", ErrInvalid)
+	}
+	var v1, v2, v3 float64
+	if fx != 0 {
+		v1 = s.sampleAtLine(false, x1)
+		if math.IsNaN(v1) || math.IsInf(v1, 0) {
+			return 0, fmt.Errorf("%w: nonfinite display interpolation", ErrInvalid)
+		}
+	}
+	if fy != 0 {
+		v2 = s.sampleAtLine(true, x0)
+		if math.IsNaN(v2) || math.IsInf(v2, 0) {
+			return 0, fmt.Errorf("%w: nonfinite display interpolation", ErrInvalid)
+		}
+		if fx != 0 {
+			v3 = s.sampleAtLine(true, x1)
+			if math.IsNaN(v3) || math.IsInf(v3, 0) {
+				return 0, fmt.Errorf("%w: nonfinite display interpolation", ErrInvalid)
+			}
+		}
+	}
+	return (v0*(1-fx)+v1*fx)*(1-fy) + (v2*(1-fx)+v3*fx)*fy, nil
 }
 
 // jxrDisplayNearestPixel 按原生相位取得整幅显示网格上的分量，兼容交织和独立色度
@@ -974,6 +1172,23 @@ func canDisplayJXRDirect(raster *Raster, info Info, mapping jxrDisplayMapping) (
 // 返回: error 取消错误
 func displayJXRDirect(ctx context.Context, raster *Raster, info Info, precision uint8, interleaved bool, output *image.NRGBA64) error {
 	width, height := output.Rect.Dx(), output.Rect.Dy()
+	if height >= 32 && width*height >= 16384 {
+		minRows := max(16, 16384/max(width, 1))
+		workers, chunkRows, tasks := jxrMacroChunkPlan(height, minRows, normalizeJXRWorkers(0))
+		if workers > 1 {
+			return runJXRWorkers(ctx, workers, tasks, func(runCtx context.Context, task int) error {
+				startY := task * chunkRows
+				endY := min(startY+chunkRows, height)
+				for y := startY; y < endY; y++ {
+					if err := runCtx.Err(); err != nil {
+						return err
+					}
+					displayJXRDirectRow64(raster, info, precision, interleaved, y, width, output.Pix[y*output.Stride:y*output.Stride+width*8])
+				}
+				return runCtx.Err()
+			})
+		}
+	}
 	for y := range height {
 		if err := ctx.Err(); err != nil {
 			return err
@@ -1042,19 +1257,15 @@ func canDisplayJXRFloat32Direct(raster *Raster, info Info, mapping jxrDisplayMap
 	return false, false
 }
 
-// displayFloat32Word 将32位浮点编码位模式按可选线性转sRGB直接转换为十六位显示值，与通用路径逐位一致
-// 入参: bits IEEE-754单精度浮点位模式, linear 是否执行线性到sRGB转换
-// 返回: uint16 十六位显示值
-func displayFloat32Word(bits uint32, linear bool) uint16 {
-	v := float64(math.Float32frombits(bits))
+// displayLinearWord 利用安全查表与边界回退将线性浮点值转换为十六位sRGB显示值，与displayWord(displayLinear(v))逐位一致
+// 入参: v 线性光分量值
+// 返回: uint16 十六位sRGB显示值
+func displayLinearWord(v float64) uint16 {
 	if !(v > 0) {
 		return 0
 	}
 	if v >= 1 {
 		return 65535
-	}
-	if !linear {
-		return uint16(math.Floor(v*65535 + 0.5))
 	}
 	if v <= 0.0031308 {
 		return uint16(math.Floor((v*12.92)*65535 + 0.5))
@@ -1072,6 +1283,118 @@ func displayFloat32Word(bits uint32, linear bool) uint16 {
 	return uint16(math.Floor(displayLinear(v)*65535 + 0.5))
 }
 
+// displayLinearByte 利用安全查表与边界回退将线性浮点值转换为八位sRGB显示字节，与displayByte(displayLinear(v))逐位一致
+// 入参: v 线性光分量值
+// 返回: byte 八位sRGB显示字节
+func displayLinearByte(v float64) byte {
+	if !(v > 0) {
+		return 0
+	}
+	if v >= 1 {
+		return 255
+	}
+	if v <= 0.0031308 {
+		return byte(math.Floor((v*12.92)*255 + 0.5))
+	}
+	scaled := math.Sqrt(v) * 4096.0
+	idx := int(scaled)
+	if idx >= 4096 {
+		return 255
+	}
+	est := (srgbLinearWordLUT[idx] + (scaled-float64(idx))*(srgbLinearWordLUT[idx+1]-srgbLinearWordLUT[idx])) / 257.0
+	rem := est - math.Floor(est)
+	if rem < 0.495 || rem > 0.505 {
+		return byte(math.Floor(est + 0.5))
+	}
+	return byte(math.Floor(displayLinear(v)*255 + 0.5))
+}
+
+// displayFloat32Word 将32位浮点编码位模式按可选线性转sRGB直接转换为十六位显示值，与通用路径逐位一致
+// 入参: bits IEEE-754单精度浮点位模式, linear 是否执行线性到sRGB转换
+// 返回: uint16 十六位显示值
+func displayFloat32Word(bits uint32, linear bool) uint16 {
+	v := float64(math.Float32frombits(bits))
+	if linear {
+		return displayLinearWord(v)
+	}
+	if !(v > 0) {
+		return 0
+	}
+	if v >= 1 {
+		return 65535
+	}
+	return uint16(math.Floor(v*65535 + 0.5))
+}
+
+// displayJXRFloat32DirectRow 将32位浮点原生图像单行直接写入大端十六位RGBA字节切片
+// 入参: raster 源原生图像, info 图像元数据, linear 是否线性转sRGB, interleaved 是否交织存储, y 零起点行号, width 行宽, dst 目标字节切片
+func displayJXRFloat32DirectRow(raster *Raster, info Info, linear, interleaved bool, y, width int, dst []byte) {
+	rowBase := y * width
+	if info.ColorSpace == ColorGray {
+		var g0, a0 []uint32
+		step := 1
+		if interleaved {
+			if info.Alpha {
+				step = 2
+			}
+			src := raster.native.words[rowBase*step : (rowBase+width)*step]
+			g0 = src
+			if info.Alpha {
+				a0 = src[1:]
+			}
+		} else {
+			g0 = raster.planes[0].words[rowBase : rowBase+width]
+			if info.Alpha {
+				a0 = raster.planes[1].words[rowBase : rowBase+width]
+			}
+		}
+		for x := range width {
+			si, di := x*step, x*8
+			gw := displayFloat32Word(g0[si], linear)
+			gh, gl := byte(gw>>8), byte(gw)
+			ah, al := byte(0xff), byte(0xff)
+			if a0 != nil {
+				aw := displayFloat32Word(a0[si], false)
+				ah, al = byte(aw>>8), byte(aw)
+			}
+			dst[di], dst[di+1], dst[di+2], dst[di+3], dst[di+4], dst[di+5], dst[di+6], dst[di+7] = gh, gl, gh, gl, gh, gl, ah, al
+		}
+		return
+	}
+	var r0, g0, b0, a0 []uint32
+	step := 1
+	if interleaved {
+		step = 3
+		if info.Alpha {
+			step = 4
+		}
+		src := raster.native.words[rowBase*step : (rowBase+width)*step]
+		r0, g0, b0 = src, src[1:], src[2:]
+		if info.Alpha {
+			a0 = src[3:]
+		}
+	} else {
+		r0 = raster.planes[0].words[rowBase : rowBase+width]
+		g0 = raster.planes[1].words[rowBase : rowBase+width]
+		b0 = raster.planes[2].words[rowBase : rowBase+width]
+		if info.Alpha {
+			a0 = raster.planes[3].words[rowBase : rowBase+width]
+		}
+	}
+	for x := range width {
+		si, di := x*step, x*8
+		rw := displayFloat32Word(r0[si], linear)
+		gw := displayFloat32Word(g0[si], linear)
+		bw := displayFloat32Word(b0[si], linear)
+		ah, al := byte(0xff), byte(0xff)
+		if a0 != nil {
+			aw := displayFloat32Word(a0[si], false)
+			ah, al = byte(aw>>8), byte(aw)
+		}
+		dst[di], dst[di+1], dst[di+2], dst[di+3], dst[di+4], dst[di+5], dst[di+6], dst[di+7] = byte(rw>>8), byte(rw), byte(gw>>8), byte(gw), byte(bw>>8), byte(bw), ah, al
+	}
+}
+
 // displayJXRFloat32Direct 将32位浮点原生图像直接写入非预乘十六位标准图像缓冲区，与通用路径逐位一致
 // 入参: ctx Context, raster 原生图像, info 图像元数据, linear 是否线性转sRGB, interleaved 是否交织存储, output 目标标准图像
 // 返回: error 取消错误
@@ -1080,75 +1403,27 @@ func displayJXRFloat32Direct(ctx context.Context, raster *Raster, info Info, lin
 	if width == 0 || height == 0 {
 		return ctx.Err()
 	}
+	if height >= 32 && width*height >= 16384 {
+		workers, chunkRows, tasks := jxrMacroChunkPlan(height, 16, normalizeJXRWorkers(0))
+		if workers > 1 {
+			return runJXRWorkers(ctx, workers, tasks, func(runCtx context.Context, task int) error {
+				startY := task * chunkRows
+				endY := min(startY+chunkRows, height)
+				for y := startY; y < endY; y++ {
+					if err := runCtx.Err(); err != nil {
+						return err
+					}
+					displayJXRFloat32DirectRow(raster, info, linear, interleaved, y, width, output.Pix[y*output.Stride:y*output.Stride+width*8])
+				}
+				return runCtx.Err()
+			})
+		}
+	}
 	for y := range height {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		rowBase := y * width
-		dst := output.Pix[y*output.Stride : y*output.Stride+width*8]
-		if info.ColorSpace == ColorGray {
-			var g0, a0 []uint32
-			step := 1
-			if interleaved {
-				if info.Alpha {
-					step = 2
-				}
-				src := raster.native.words[rowBase*step : (rowBase+width)*step]
-				g0 = src
-				if info.Alpha {
-					a0 = src[1:]
-				}
-			} else {
-				g0 = raster.planes[0].words[rowBase : rowBase+width]
-				if info.Alpha {
-					a0 = raster.planes[1].words[rowBase : rowBase+width]
-				}
-			}
-			for x := range width {
-				si, di := x*step, x*8
-				gw := displayFloat32Word(g0[si], linear)
-				gh, gl := byte(gw>>8), byte(gw)
-				ah, al := byte(0xff), byte(0xff)
-				if a0 != nil {
-					aw := displayFloat32Word(a0[si], false)
-					ah, al = byte(aw>>8), byte(aw)
-				}
-				dst[di], dst[di+1], dst[di+2], dst[di+3], dst[di+4], dst[di+5], dst[di+6], dst[di+7] = gh, gl, gh, gl, gh, gl, ah, al
-			}
-			continue
-		}
-		var r0, g0, b0, a0 []uint32
-		step := 1
-		if interleaved {
-			step = 3
-			if info.Alpha {
-				step = 4
-			}
-			src := raster.native.words[rowBase*step : (rowBase+width)*step]
-			r0, g0, b0 = src, src[1:], src[2:]
-			if info.Alpha {
-				a0 = src[3:]
-			}
-		} else {
-			r0 = raster.planes[0].words[rowBase : rowBase+width]
-			g0 = raster.planes[1].words[rowBase : rowBase+width]
-			b0 = raster.planes[2].words[rowBase : rowBase+width]
-			if info.Alpha {
-				a0 = raster.planes[3].words[rowBase : rowBase+width]
-			}
-		}
-		for x := range width {
-			si, di := x*step, x*8
-			rw := displayFloat32Word(r0[si], linear)
-			gw := displayFloat32Word(g0[si], linear)
-			bw := displayFloat32Word(b0[si], linear)
-			ah, al := byte(0xff), byte(0xff)
-			if a0 != nil {
-				aw := displayFloat32Word(a0[si], false)
-				ah, al = byte(aw>>8), byte(aw)
-			}
-			dst[di], dst[di+1], dst[di+2], dst[di+3], dst[di+4], dst[di+5], dst[di+6], dst[di+7] = byte(rw>>8), byte(rw), byte(gw>>8), byte(gw), byte(bw>>8), byte(bw), ah, al
-		}
+		displayJXRFloat32DirectRow(raster, info, linear, interleaved, y, width, output.Pix[y*output.Stride:y*output.Stride+width*8])
 	}
 	return ctx.Err()
 }
@@ -1629,12 +1904,22 @@ func (c *ColorConverter) convertStripNeighborsNRGBA(ctx context.Context, neighbo
 		}
 	}
 	return c.walkStripRowNeighbors(ctx, neighbors, curr, row, width, height, func(x int, values []float64, alpha float64) error {
-		red, green, blue, err := c.displayPixel(ctx, curr.info, values, alpha)
-		if err != nil {
-			return err
+		var r8, g8, b8 byte
+		if c.transform != nil {
+			red, green, blue, err := c.displayPixel(ctx, curr.info, values, alpha)
+			if err != nil {
+				return err
+			}
+			r8, g8, b8 = displayByte(red), displayByte(green), displayByte(blue)
+		} else {
+			var err error
+			r8, g8, b8, err = c.mapping.colorBytes(ctx, curr.info, values, alpha)
+			if err != nil {
+				return err
+			}
 		}
 		base := x * 4
-		dst[base], dst[base+1], dst[base+2], dst[base+3] = displayByte(red), displayByte(green), displayByte(blue), displayByte(alpha)
+		dst[base], dst[base+1], dst[base+2], dst[base+3] = r8, g8, b8, displayByte(alpha)
 		return nil
 	})
 }
@@ -1667,11 +1952,21 @@ func (c *ColorConverter) convertStripNeighborsNRGBA64(ctx context.Context, neigh
 		}
 	}
 	return c.walkStripRowNeighbors(ctx, neighbors, curr, row, width, height, func(x int, values []float64, alpha float64) error {
-		red, green, blue, err := c.displayPixel(ctx, curr.info, values, alpha)
-		if err != nil {
-			return err
+		var r16, g16, b16 uint16
+		if c.transform != nil {
+			red, green, blue, err := c.displayPixel(ctx, curr.info, values, alpha)
+			if err != nil {
+				return err
+			}
+			r16, g16, b16 = displayWord(red), displayWord(green), displayWord(blue)
+		} else {
+			var err error
+			r16, g16, b16, err = c.mapping.colorWords(ctx, curr.info, values, alpha)
+			if err != nil {
+				return err
+			}
 		}
-		r16, g16, b16, a16 := displayWord(red), displayWord(green), displayWord(blue), displayWord(alpha)
+		a16 := displayWord(alpha)
 		base := x * 8
 		dst[base], dst[base+1], dst[base+2], dst[base+3], dst[base+4], dst[base+5], dst[base+6], dst[base+7] = byte(r16>>8), byte(r16), byte(g16>>8), byte(g16), byte(b16>>8), byte(b16), byte(a16>>8), byte(a16)
 		return nil

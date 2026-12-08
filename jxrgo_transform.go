@@ -374,16 +374,26 @@ func (c *jxrCoefficients) inverseSecondValuesContext(ctx context.Context, h *jxr
 // 入参: ctx Context, h 图像头, start 起始宏块, end 结束宏块
 // 返回: error 数值范围或取消错误
 func (c *jxrCoefficients) inverseSecondRange(ctx context.Context, h *jxrHeader, start, end int) error {
+	return c.inverseSecondRangeInto(ctx, h, start, end, c.high)
+}
+
+// inverseSecondRangeInto 执行指定宏块区间的二级逆变换并将结果直接写入dstHigh，dstHigh与c.high相同时为原地写入
+// 入参: ctx Context, h 图像头, start 起始宏块, end 结束宏块, dstHigh 目标样本切片
+// 返回: error 数值范围或取消错误
+func (c *jxrCoefficients) inverseSecondRangeInto(ctx context.Context, h *jxrHeader, start, end int, dstHigh []int32) error {
 	longWord := h.longWord
 	channels := c.plane.channels
 	color := c.plane.color
+	highStride := channels * 256
 	for at := start; at < end; at++ {
 		if (at-start)&63 == 0 {
 			if err := ctx.Err(); err != nil {
 				return err
 			}
 		}
-		low, high := c.lowMacro(at), c.highMacro(at)
+		low := c.lowMacro(at)
+		srcHigh := c.high[at*highStride : (at+1)*highStride]
+		outHigh := dstHigh[at*highStride : (at+1)*highStride]
 		for i := range channels {
 			blocks := 16
 			if i != 0 && color == 1 {
@@ -395,12 +405,13 @@ func (c *jxrCoefficients) inverseSecondRange(ctx context.Context, h *jxrHeader, 
 			highBase := i * 256
 			for block := range blocks {
 				from := highBase + block*16
-				dst := high[from : from+16]
+				src := srcHigh[from : from+16]
+				dst := outHigh[from : from+16]
 				values := [16]int64{
-					int64(low[lowBase+block]), int64(dst[1]), int64(dst[2]), int64(dst[3]),
-					int64(dst[4]), int64(dst[5]), int64(dst[6]), int64(dst[7]),
-					int64(dst[8]), int64(dst[9]), int64(dst[10]), int64(dst[11]),
-					int64(dst[12]), int64(dst[13]), int64(dst[14]), int64(dst[15]),
+					int64(low[lowBase+block]), int64(src[1]), int64(src[2]), int64(src[3]),
+					int64(src[4]), int64(src[5]), int64(src[6]), int64(src[7]),
+					int64(src[8]), int64(src[9]), int64(src[10]), int64(src[11]),
+					int64(src[12]), int64(src[13]), int64(src[14]), int64(src[15]),
 				}
 				if jxrSafeBlock16(&values, longWord) {
 					jxrInverse4Fast(&values)
@@ -502,6 +513,15 @@ func jxrForwardOddOdd(a, b, c, d int64, pre bool, check *jxrArithmetic) (int64, 
 func jxrForward2(a, b int64, check *jxrArithmetic) (int64, int64) {
 	b = check.value(b - a)
 	a = check.value(a + ((b + 1) >> 1))
+	return a, b
+}
+
+// jxrForward2Fast 执行无校验的两点整数正变换快路径
+// 入参: a, b 处于安全范围的输入值
+// 返回: int64 两个变换值
+func jxrForward2Fast(a, b int64) (int64, int64) {
+	b -= a
+	a += (b + 1) >> 1
 	return a, b
 }
 

@@ -1007,6 +1007,9 @@ func (e *RowEncoder) initStreamState(ctx context.Context, codedInfo Info, source
 			coders[slot].budget = jxrWriteBudget{limit: ps.budget.limit, shared: &e.sharedBudget}
 		}
 		if err := coders[slot].init(ctx, codedInfo, &streamPlan, &ps.stream, &options, ps.maximum-ps.total, budget); err != nil {
+			for prev := range slot {
+				coders[prev].release()
+			}
 			return err
 		}
 	}
@@ -1371,6 +1374,9 @@ func (e *RowEncoder) finishSeparateAlpha(ctx context.Context) error {
 	if mainEnd < 0 || uint64(mainEnd) < e.mainStart || uint64(mainEnd) > e.fileMaxBytes {
 		return fmt.Errorf("%w: incremental separate alpha main extent", ErrInvalid)
 	}
+	for index := range e.coders {
+		e.coders[index].release()
+	}
 	e.coders = nil
 	e.packetStream = nil
 	e.sharedBudget = jxrSharedWriteBudget{}
@@ -1480,6 +1486,9 @@ func (e *RowEncoder) release() {
 	e.separateIn = jxrSeparateTileInput{}
 	e.packetStream = nil
 	e.streamPlan = jxrHardTileStreamPlan{}
+	for index := range e.coders {
+		e.coders[index].release()
+	}
 	e.coders = nil
 	e.sharedBudget = jxrSharedWriteBudget{}
 	e.uncHeader = nil

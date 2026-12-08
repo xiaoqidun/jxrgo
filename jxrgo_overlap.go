@@ -374,17 +374,59 @@ func (v *jxrComponentView) filterChromaRegion(ctx context.Context, left, top, ri
 		if err := ctx.Err(); err != nil {
 			return err
 		}
+		if err := v.filterChromaRegionBand(left, right, y, pre); err != nil {
+			return err
+		}
+	}
+	return v.filterChromaRegionBorders(ctx, left, top, right, bottom, pre)
+}
+
+// filterChromaRegionBand 在子采样色度低通单个两行对齐条带上执行内部二乘二与左右边缘滤波并外提行基址
+// 入参: left, right 区域水平边界, y 条带起始行, pre 是否执行预滤波
+// 返回: error 数值范围或容量错误
+func (v *jxrComponentView) filterChromaRegionBand(left, right, y int, pre bool) error {
+	if v.xShift == 1 && v.micro == 1 && left >= 0 && y >= 0 && left&1 == 0 && y&1 == 1 {
+		data := v.data
+		stride := v.stride
+		yMask := int(v.masks >> 4)
+		safeLong := v.wordBits == 0 || v.wordBits == 32
+		topBase := (y>>v.yShift)*v.columns*stride + v.offset + (y&yMask)<<1
+		botBase := ((y+1)>>v.yShift)*v.columns*stride + v.offset + ((y+1)&yMask)<<1
+		for x := left + 1; x < right-1; x += 2 {
+			x0 := (x>>1)*stride + 1
+			x1 := ((x + 1) >> 1) * stride
+			i00, i01, i10, i11 := topBase+x0, topBase+x1, botBase+x0, botBase+x1
+			a, b, c, d := int64(data[i00]), int64(data[i01]), int64(data[i10]), int64(data[i11])
+			if jxrSafeValues4(a, b, c, d, safeLong) {
+				if pre {
+					a, b, c, d = jxrPrefilter2x2Fast(a, b, c, d)
+				} else {
+					a, b, c, d = jxrOverlap2x2Fast(a, b, c, d)
+				}
+				data[i00], data[i01], data[i10], data[i11] = int32(a), int32(b), int32(c), int32(d)
+			} else if err := v.filterChromaPatch2x2(x, y, pre); err != nil {
+				return err
+			}
+		}
+	} else {
 		for x := left + 1; x < right-1; x += 2 {
 			if err := v.filterChromaPatch2x2(x, y, pre); err != nil {
 				return err
 			}
 		}
-		for _, x := range [2]int{left, right - 1} {
-			if err := v.filterChromaPatch2(x, y, 1, 2, pre); err != nil {
-				return err
-			}
+	}
+	for _, x := range [2]int{left, right - 1} {
+		if err := v.filterChromaPatch2(x, y, 1, 2, pre); err != nil {
+			return err
 		}
 	}
+	return nil
+}
+
+// filterChromaRegionBorders 执行子采样色度低通阶段二的上下边缘两点滤波并恢复四角残差
+// 入参: ctx Context, left, top, right, bottom 区域边界, pre 是否执行预滤波
+// 返回: error 数值范围、容量或取消错误
+func (v *jxrComponentView) filterChromaRegionBorders(ctx context.Context, left, top, right, bottom int, pre bool) error {
 	for x := left + 1; x < right-1; x += 2 {
 		if (x-left-1)&127 == 0 {
 			if err := ctx.Err(); err != nil {
@@ -593,7 +635,7 @@ func (c *jxrCoefficients) filterGrid(ctx context.Context, h *jxrHeader, samples,
 	return ctx.Err()
 }
 
-// filterGridBands 按四行对齐的水平条带两阶段全核并行执行重叠滤波，阶段间以工作池屏障同步
+// filterGridBands 按四行或色度低通两行对齐的水平条带两阶段全核并行执行重叠滤波，阶段间以工作池屏障同步
 // 入参: ctx Context, h 图像头, views 各分量网格视图, samples 是否为完整样本网格, pre 是否执行预滤波
 // 返回: error 数值范围、资源或取消错误
 func (c *jxrCoefficients) filterGridBands(ctx context.Context, h *jxrHeader, views []jxrComponentView, samples, pre bool) error {
@@ -603,14 +645,16 @@ func (c *jxrCoefficients) filterGridBands(ctx context.Context, h *jxrHeader, vie
 		regionCap *= tileCols * tileRows
 	}
 	regions := make([]jxrOverlapRegion, 0, regionCap)
-	totalBands, chromaCount := 0, 0
+	totalBands, chromaBands := 0, 0
 	for i := range views {
 		v := &views[i]
 		chroma := !samples && i != 0 && (c.plane.color == 1 || c.plane.color == 2)
 		if !h.hardTiles {
 			regions = append(regions, jxrOverlapRegion{view: v, right: v.width, bottom: v.height, chroma: chroma})
 			if chroma {
-				chromaCount++
+				if v.height > 2 {
+					chromaBands += (v.height - 1) / 2
+				}
 			} else if v.height > 4 {
 				totalBands += (v.height - 1) / 4
 			}
@@ -623,21 +667,44 @@ func (c *jxrCoefficients) filterGridBands(ctx context.Context, h *jxrHeader, vie
 				left, right := int(h.columns[tx])*width, int(h.columns[tx+1])*width
 				regions = append(regions, jxrOverlapRegion{view: v, left: left, top: top, right: right, bottom: bottom, chroma: chroma})
 				if chroma {
-					chromaCount++
+					if bottom-top > 2 {
+						chromaBands += (bottom - top - 1) / 2
+					}
 				} else if bottom-top > 4 {
 					totalBands += (bottom - top - 1) / 4
 				}
 			}
 		}
 	}
+	for _, r := range regions {
+		if !r.chroma {
+			continue
+		}
+		if r.right-r.left < 4 {
+			return fmt.Errorf("%w: JPEG XR chroma filter region width", ErrInvalid)
+		}
+		if err := r.view.chromaCornerResidual(r.left, r.top, r.right, r.bottom, -1); err != nil {
+			return err
+		}
+	}
 	chunkBands := 4
 	if target := c.workers * 4; totalBands > target*chunkBands {
 		chunkBands = ((totalBands+target-1)/target + 3) &^ 3
 	}
-	tasks := make([]jxrOverlapTask, 0, chromaCount+(totalBands+chunkBands-1)/chunkBands+len(regions))
+	chromaChunk := 4
+	if target := c.workers * 4; chromaBands > target*chromaChunk {
+		chromaChunk = ((chromaBands+target-1)/target + 3) &^ 3
+	}
+	tasks := make([]jxrOverlapTask, 0, (chromaBands+chromaChunk-1)/chromaChunk+(totalBands+chunkBands-1)/chunkBands+len(regions))
 	for _, r := range regions {
 		if r.chroma {
-			tasks = append(tasks, jxrOverlapTask{view: r.view, left: r.left, top: r.top, right: r.right, bottom: r.bottom, chroma: true})
+			if r.bottom-r.top <= 2 {
+				continue
+			}
+			bands := (r.bottom - r.top - 1) / 2
+			for start := 0; start < bands; start += chromaChunk {
+				tasks = append(tasks, jxrOverlapTask{view: r.view, left: r.left, top: r.top, right: r.right, bottom: r.bottom, bandStart: start, bandEnd: min(start+chromaChunk, bands), chroma: true})
+			}
 			continue
 		}
 		if r.bottom-r.top <= 4 {
@@ -651,7 +718,15 @@ func (c *jxrCoefficients) filterGridBands(ctx context.Context, h *jxrHeader, vie
 	runTask := func(runCtx context.Context, index int) error {
 		t := tasks[index]
 		if t.chroma {
-			return t.view.filterChromaRegion(runCtx, t.left, t.top, t.right, t.bottom, pre)
+			for band := t.bandStart; band < t.bandEnd; band++ {
+				if err := runCtx.Err(); err != nil {
+					return err
+				}
+				if err := t.view.filterChromaRegionBand(t.left, t.right, t.top+1+band*2, pre); err != nil {
+					return err
+				}
+			}
+			return nil
 		}
 		for band := t.bandStart; band < t.bandEnd; band++ {
 			if err := runCtx.Err(); err != nil {
@@ -676,6 +751,9 @@ func (c *jxrCoefficients) filterGridBands(ctx context.Context, h *jxrHeader, vie
 	}
 	for _, r := range regions {
 		if r.chroma {
+			if err := r.view.filterChromaRegionBorders(ctx, r.left, r.top, r.right, r.bottom, pre); err != nil {
+				return err
+			}
 			continue
 		}
 		if err := r.view.filterRegionBorders(ctx, r.left, r.top, r.right, r.bottom, pre); err != nil {
@@ -784,19 +862,6 @@ func (v *jxrComponentView) filterRegionBorders(ctx context.Context, left, top, r
 		}
 	}
 	return nil
-}
-
-// filterPatch 预滤波或后滤波一个内部、边缘或角部区域，先校验结果再写回
-// 入参: ctx Context, x, y 区域起点, width, height 区域尺寸, pre 是否执行预滤波
-// 返回: error 错误信息
-func (v *jxrComponentView) filterPatch(ctx context.Context, x, y, width, height int, pre bool) error {
-	if err := ctx.Err(); err != nil {
-		return err
-	}
-	if width == 4 && height == 4 {
-		return v.filterPatch4x4(x, y, pre)
-	}
-	return v.filterPatch4(x, y, width, height, pre)
 }
 
 // filterPatch4x4 预滤波或后滤波一个内部四乘四块，按四个二乘二微块基址批量读写

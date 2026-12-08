@@ -449,6 +449,7 @@ func (c *jxrTileCoder) init(ctx context.Context, codedInfo Info, streamPlan *jxr
 		if plane != nil {
 			c.planes[index], err = newJXRTransformPlane(ctx, &streamPlan.template.header, plane, available-allocated)
 			if err != nil {
+				c.release()
 				return err
 			}
 			allocated += uint64(cap(c.planes[index].low)+cap(c.planes[index].high))*4 + uint64(cap(c.planes[index].info))*6
@@ -456,6 +457,16 @@ func (c *jxrTileCoder) init(ctx context.Context, codedInfo Info, streamPlan *jxr
 	}
 	c.local = local
 	return nil
+}
+
+// release 归还单块编码工作槽持有的池化正变换系数缓冲并清理引用
+func (c *jxrTileCoder) release() {
+	for index := range c.planes {
+		if c.planes[index] != nil {
+			c.planes[index].release()
+			c.planes[index] = nil
+		}
+	}
 }
 
 // encodeLocal 在当前槽位已装载local样本前提下执行正变换与熵编码，结果写入本槽位独占的packets缓冲
@@ -538,13 +549,19 @@ func encodeJXRHardTileSourceTo(ctx context.Context, w io.WriteSeeker, info Info,
 	if source.header.transform&4 != 0 {
 		rowTiles = len(source.header.rows) - 1
 	}
+	totalMB := uint64(source.header.columns[len(source.header.columns)-1]) * uint64(source.header.rows[len(source.header.rows)-1])
+	crossRow := !options.rowOrder && (rowTiles <= 1 || totalMB >= 64)
+	maxBatch := rowTiles
+	if crossRow {
+		maxBatch = streamPlan.tiles
+	}
 	freePacket := ps.budget.limit
 	if ps.budget.used < freePacket {
 		freePacket -= ps.budget.used
 	} else {
 		freePacket = 0
 	}
-	slots := jxrTileCoderSlots(options.workers, rowTiles, streamPlan.tileMax, freePacket)
+	slots := jxrTileCoderSlots(options.workers, maxBatch, streamPlan.tileMax, freePacket)
 	var shared jxrSharedWriteBudget
 	memStage, _ := w.(*jxrMemWriteSeeker)
 	if slots > 1 {
@@ -555,6 +572,11 @@ func encodeJXRHardTileSourceTo(ctx context.Context, w io.WriteSeeker, info Info,
 		}
 	}
 	coders := make([]jxrTileCoder, slots)
+	defer func() {
+		for slot := range coders {
+			coders[slot].release()
+		}
+	}()
 	for slot := range slots {
 		var budget *jxrWriteBudget
 		if slots == 1 {
@@ -591,7 +613,7 @@ func encodeJXRHardTileSourceTo(ctx context.Context, w io.WriteSeeker, info Info,
 			if err != nil {
 				return err
 			}
-			if nextPlan.region.Max.Y != firstPlan.region.Max.Y {
+			if !crossRow && nextPlan.region.Max.Y != firstPlan.region.Max.Y {
 				break
 			}
 			batch = append(batch, jxrTileJob{tile: nextTile, plan: nextPlan})

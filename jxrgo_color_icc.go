@@ -88,12 +88,14 @@ type jxrDisplayMapping struct {
 	linear bool
 }
 
-// jxrICCCurve 保存ICC曲线函数或引用原配置中按大端存储的等距样本
+// jxrICCCurve 保存ICC曲线函数、预建无符号查找表或引用原配置中按大端存储的等距样本
 type jxrICCCurve struct {
 	function  uint16
 	params    [7]float64
 	threshold float64
 	table     []byte
+	lut       []float64
+	lutScale  float64
 }
 
 // jxrICCLUT 保存到PCS或目标设备空间的查表模型，表值引用原配置
@@ -305,6 +307,9 @@ func jxrReadICCTransform(ctx context.Context, profile []byte, info Info, maximum
 		if err != nil {
 			return jxrICCTransform{}, err
 		}
+		if !result.extended {
+			result.curves[0].buildLUT(info.Components[0].Precision, available)
+		}
 		result.grayXYZ = [3]float64{jxrICCD50White[0] * pcsScale[0], jxrICCD50White[1] * pcsScale[1], jxrICCD50White[2] * pcsScale[2]}
 		if intent == IntentAbsolute {
 			result.grayScale = jxrApplyColorMatrix(outMatrix, jxrICCD50White)
@@ -320,6 +325,25 @@ func jxrReadICCTransform(ctx context.Context, profile []byte, info Info, maximum
 		result.curves[col], err = jxrReadICCCurve(data)
 		if err != nil {
 			return jxrICCTransform{}, err
+		}
+	}
+	if !result.extended {
+		rem := available
+		for col := range 3 {
+			precision := info.Components[col].Precision
+			shared := false
+			for prev := range col {
+				if info.Components[prev].Precision == precision && jxrICCCurveSame(&result.curves[prev], &result.curves[col]) {
+					result.curves[col].lut = result.curves[prev].lut
+					result.curves[col].lutScale = result.curves[prev].lutScale
+					shared = true
+					break
+				}
+			}
+			if !shared {
+				used := result.curves[col].buildLUT(precision, rem)
+				rem -= used
+			}
 		}
 	}
 	colorants, err := jxrICCColorants(profile, tags)
@@ -715,6 +739,113 @@ func (mapping *jxrDisplayMapping) color(ctx context.Context, info Info, samples 
 	return mapping.icc.color(ctx, samples)
 }
 
+// colorWords 应用显示色彩映射并复用安全查表将线性输出直接量化为十六位sRGB值，避免逐像素调用幂函数
+// 入参: ctx Context, info 原生描述, samples 可复用颜色工作值, alpha 原透明度
+// 返回: uint16 非预乘红、绿、蓝十六位sRGB值, error 数值或取消错误
+func (mapping *jxrDisplayMapping) colorWords(ctx context.Context, info Info, samples []float64, alpha float64) (uint16, uint16, uint16, error) {
+	if mapping.cicp.transfer != 0 {
+		red, green, blue := mapping.cicp.color(info, samples, alpha)
+		return displayWord(red), displayWord(green), displayWord(blue), nil
+	}
+	if mapping.icc.channels == 0 {
+		if mapping.linear {
+			red, green, blue := displayJXRColor(info, samples, alpha, false)
+			return displayLinearWord(red), displayLinearWord(green), displayLinearWord(blue), nil
+		}
+		red, green, blue := displayJXRColor(info, samples, alpha, false)
+		return displayWord(red), displayWord(green), displayWord(blue), nil
+	}
+	if info.Premultiplied {
+		if !(alpha > 0) || !geometryFinite(alpha) {
+			return 0, 0, 0, nil
+		}
+		jxrUnpremultiplyDisplay(samples[:info.Channels], alpha)
+	}
+	if mapping.icc.directOutput {
+		red, green, blue, err := mapping.icc.color(ctx, samples)
+		if err != nil {
+			return 0, 0, 0, err
+		}
+		return displayWord(red), displayWord(green), displayWord(blue), nil
+	}
+	red, green, blue, err := mapping.icc.linearColor(ctx, samples)
+	if err != nil {
+		return 0, 0, 0, err
+	}
+	return displayLinearWord(red), displayLinearWord(green), displayLinearWord(blue), nil
+}
+
+// colorBytes 应用显示色彩映射并复用安全查表将线性输出直接量化为八位sRGB值，避免逐像素调用幂函数
+// 入参: ctx Context, info 原生描述, samples 可复用颜色工作值, alpha 原透明度
+// 返回: byte 非预乘红、绿、蓝八位sRGB值, error 数值或取消错误
+func (mapping *jxrDisplayMapping) colorBytes(ctx context.Context, info Info, samples []float64, alpha float64) (byte, byte, byte, error) {
+	if mapping.cicp.transfer != 0 {
+		red, green, blue := mapping.cicp.color(info, samples, alpha)
+		return displayByte(red), displayByte(green), displayByte(blue), nil
+	}
+	if mapping.icc.channels == 0 {
+		if mapping.linear {
+			red, green, blue := displayJXRColor(info, samples, alpha, false)
+			return displayLinearByte(red), displayLinearByte(green), displayLinearByte(blue), nil
+		}
+		red, green, blue := displayJXRColor(info, samples, alpha, false)
+		return displayByte(red), displayByte(green), displayByte(blue), nil
+	}
+	if info.Premultiplied {
+		if !(alpha > 0) || !geometryFinite(alpha) {
+			return 0, 0, 0, nil
+		}
+		jxrUnpremultiplyDisplay(samples[:info.Channels], alpha)
+	}
+	if mapping.icc.directOutput {
+		red, green, blue, err := mapping.icc.color(ctx, samples)
+		if err != nil {
+			return 0, 0, 0, err
+		}
+		return displayByte(red), displayByte(green), displayByte(blue), nil
+	}
+	red, green, blue, err := mapping.icc.linearColor(ctx, samples)
+	if err != nil {
+		return 0, 0, 0, err
+	}
+	return displayLinearByte(red), displayLinearByte(green), displayLinearByte(blue), nil
+}
+
+// jxrICCCurveSame 判断两条ICC色调曲线是否具有完全相同的定义，用于多通道共享预建查找表
+// 入参: a, b 待比较曲线指针
+// 返回: bool 定义完全一致时为真
+func jxrICCCurveSame(a, b *jxrICCCurve) bool {
+	if a.function != b.function || a.params != b.params || a.threshold != b.threshold || len(a.table) != len(b.table) {
+		return false
+	}
+	return len(a.table) == 0 || &a.table[0] == &b.table[0]
+}
+
+// buildLUT 在预算允许时为八位、十二位或十六位无符号输入预建一维精确浮点查找表，恒等曲线或预算不足时跳过
+// 入参: precision 无符号输入位深, available 当前剩余可用字节预算
+// 返回: uint64 实际占用的查找表字节数
+func (curve *jxrICCCurve) buildLUT(precision uint8, available uint64) uint64 {
+	if precision != 8 && precision != 12 && precision != 16 {
+		return 0
+	}
+	if len(curve.table) == 0 && curve.function == 0 && curve.params[0] == 1 {
+		return 0
+	}
+	size := 1 << precision
+	need := uint64(size) * 8
+	if available <= jxrICCDisplayWork || need > available-jxrICCDisplayWork {
+		return 0
+	}
+	lut := make([]float64, size)
+	scale := float64(size - 1)
+	for index := range size {
+		lut[index] = curve.value(float64(index) / scale)
+	}
+	curve.lut = lut
+	curve.lutScale = scale
+	return need
+}
+
 // jxrICCCurveSize 确定独立或嵌入曲线的有效字节长度
 // 入参: data 曲线起始位置的可用字节
 // 返回: int 曲线长度, error 格式或函数能力错误
@@ -878,13 +1009,16 @@ func jxrICCPowPositive(base, exponent float64) float64 {
 	return math.Pow(base, exponent)
 }
 
-// value 按已校验的ICC函数或一维查表解释归一化设备值
+// value 按已校验的ICC函数、预建无符号查找表或一维查表解释归一化设备值
 // 入参: input 已解除预乘的设备分量
 // 返回: float64 裁剪到单位区间的曲线结果
 func (curve *jxrICCCurve) value(input float64) float64 {
 	x := colorClamp(input)
-	if math.IsNaN(x) {
-		x = 0
+	if len(curve.lut) != 0 {
+		idx := int(x*curve.lutScale + 0.5)
+		if idx >= 0 && idx < len(curve.lut) && float64(idx)/curve.lutScale == x {
+			return curve.lut[idx]
+		}
 	}
 	if len(curve.table) != 0 {
 		end := len(curve.table)/2 - 1
@@ -1066,9 +1200,33 @@ func (grid *jxrICCGrid) value(input, result []float64) {
 			count++
 		}
 	}
-	slices.SortFunc(axes[:count], func(a, b jxrICCGridAxis) int {
-		return cmp.Compare(b.fraction, a.fraction)
-	})
+	switch count {
+	case 0, 1:
+	case 2:
+		if axes[0].fraction < axes[1].fraction {
+			axes[0], axes[1] = axes[1], axes[0]
+		}
+	case 3:
+		if axes[0].fraction < axes[1].fraction {
+			axes[0], axes[1] = axes[1], axes[0]
+		}
+		if axes[1].fraction < axes[2].fraction {
+			axes[1], axes[2] = axes[2], axes[1]
+		}
+		if axes[0].fraction < axes[1].fraction {
+			axes[0], axes[1] = axes[1], axes[0]
+		}
+	default:
+		for i := 1; i < count; i++ {
+			cur := axes[i]
+			j := i - 1
+			for j >= 0 && axes[j].fraction < cur.fraction {
+				axes[j+1] = axes[j]
+				j--
+			}
+			axes[j+1] = cur
+		}
+	}
 	clear(result)
 	for corner := range corners {
 		vertex := at + offsets[corner]

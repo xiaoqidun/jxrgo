@@ -505,6 +505,7 @@ func encodeJXRCodestreamTo(ctx context.Context, w io.WriteSeeker, raster *Raster
 	if err != nil {
 		return err
 	}
+	defer state.release()
 	options.maxMemory = available
 	return state.writeStreamTo(ctx, w, &s, options)
 }

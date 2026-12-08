@@ -94,6 +94,28 @@ type jxrUnsignedViewLayout struct {
 	offset int
 }
 
+// jxrUpsampledViewLayout 缓存四二零或四二二子采样视图的共享切片访问元数据与上采样参数
+type jxrUpsampledViewLayout struct {
+	data      []int32
+	stride    int
+	cols      int
+	cWidth    int
+	cHeight   int
+	cYShift   uint8
+	chromaX   uint8
+	chromaY   uint8
+	is420     bool
+	lRing     uint8
+	lRingRows [3]uint8
+	cRing     uint8
+	cRingRows [3]uint8
+	off       int64
+	round     int64
+	high      int64
+	scale     uint8
+	color     uint8
+}
+
 // jxrIntegerOutputChecked 在平面、输出颜色组合与缓冲容量已校验前提下执行整数输出转换与裁剪
 // 入参: h 图像头, p 已校验平面, values 原地替换的样本缓冲, color 有效输出颜色格式, count 已校验输出分量数
 // 返回: error 数值范围或位深错误
@@ -999,7 +1021,7 @@ func checkJXRUnsignedViews(views []jxrComponentView, channels, left, top, width,
 	vStride, vCols, vOffset := v0.stride, v0.columns, v0.offset
 	for i := range views {
 		v := &views[i]
-		if len(v.data) != len(v0.data) || &v.data[0] != &v0.data[0] || v.xShift != 4 || v.yShift != 4 || v.micro != 4 || v.stride != vStride || v.columns != vCols || v.offset != vOffset+i*256 {
+		if v.ring != 0 || len(v.data) != len(v0.data) || &v.data[0] != &v0.data[0] || v.xShift != 4 || v.yShift != 4 || v.micro != 4 || v.stride != vStride || v.columns != vCols || v.offset != vOffset+i*256 {
 			return layout, false
 		}
 	}
@@ -1550,6 +1572,473 @@ func jxrWriteUnsignedSteppedRow(spec *jxrUnsignedFastSpec, layout jxrUnsignedVie
 	return fmt.Errorf("%w: JPEG XR unsigned fast color", ErrInvalid)
 }
 
+// checkJXRUpsampledFast 校验四二零或四二二无移位无符号色度上采样快路径条件并构建共享视图访问元数据
+// 入参: h 图像头, p 平面参数, number 数值格式, outChannels 期望输出通道数, views 分量样本视图, left, top 采样起点, width, height 采样尺寸
+// 返回: jxrUpsampledViewLayout 上采样访问元数据, bool 是否满足快路径条件
+func checkJXRUpsampledFast(h *jxrHeader, p *jxrPlane, number uint8, outChannels int, views []jxrComponentView, left, top, width, height int) (jxrUpsampledViewLayout, bool) {
+	var layout jxrUpsampledViewLayout
+	if h == nil || p == nil || number != jxrUnsigned || (h.depth != 1 && (h.depth != 2 || p.shift != 0)) {
+		return layout, false
+	}
+	if (p.color != 1 && p.color != 2) || (h.color != 3 && h.color != 7) || p.channels != 3 || outChannels != 3 {
+		return layout, false
+	}
+	if width <= 0 || height <= 0 || left < 0 || top < 0 || len(views) != 3 || len(views[0].data) == 0 {
+		return layout, false
+	}
+	v0, v1, v2 := &views[0], &views[1], &views[2]
+	if (v0.ring != 0 && v0.ring != 1) || (v1.ring != 0 && v1.ring != 1) || v1.ring != v2.ring || v1.ringRows != v2.ringRows {
+		return layout, false
+	}
+	if v0.ring == 1 && (v0.ringRows[0] >= 3 || v0.ringRows[1] >= 3 || v0.ringRows[2] >= 3) {
+		return layout, false
+	}
+	if v1.ring == 1 && (v1.ringRows[0] >= 3 || v1.ringRows[1] >= 3 || v1.ringRows[2] >= 3) {
+		return layout, false
+	}
+	if len(v1.data) != len(v0.data) || len(v2.data) != len(v0.data) || &v1.data[0] != &v0.data[0] || &v2.data[0] != &v0.data[0] {
+		return layout, false
+	}
+	if v0.xShift != 4 || v0.yShift != 4 || v0.micro != 4 || v0.offset != 0 || v0.columns <= 0 || v0.stride < 768 {
+		return layout, false
+	}
+	is420 := p.color == 1
+	cYShift := uint8(4)
+	if is420 {
+		cYShift = 3
+	}
+	if v1.xShift != 3 || v1.yShift != cYShift || v1.micro != 4 || v1.stride != v0.stride || v1.columns != v0.columns || v1.offset != 256 {
+		return layout, false
+	}
+	if v2.xShift != 3 || v2.yShift != cYShift || v2.micro != 4 || v2.stride != v0.stride || v2.columns != v0.columns || v2.offset != 512 {
+		return layout, false
+	}
+	if left+width > v0.width || top+height > v0.height || v1.width <= 0 || v1.height <= 0 || v2.width != v1.width || v2.height != v1.height {
+		return layout, false
+	}
+	maxX := (left + width - 1) >> 1
+	if maxX >= v1.width {
+		return layout, false
+	}
+	maxCY := top + height - 1
+	if is420 {
+		if (top+height-1)>>1 >= v1.height {
+			return layout, false
+		}
+		maxCY = min(v1.height-1, ((top+height-1)>>1)+1)
+	} else if top+height > v1.height {
+		return layout, false
+	}
+	maxLumaRow := (top + height - 1) >> 4
+	if v0.ring != 0 {
+		if maxLumaRow >= 3 {
+			return layout, false
+		}
+		maxLumaRow = max(int(v0.ringRows[0]), max(int(v0.ringRows[1]), int(v0.ringRows[2])))
+	}
+	maxCX := min(v1.width-1, maxX+1)
+	maxChromaRow := maxCY >> cYShift
+	if v1.ring != 0 {
+		if maxChromaRow >= 3 {
+			return layout, false
+		}
+		maxChromaRow = max(int(v1.ringRows[0]), max(int(v1.ringRows[1]), int(v1.ringRows[2])))
+	}
+	maxLX := (left + width - 1) >> 4
+	maxCXBlock := maxCX >> 3
+	if maxLX >= v0.columns || maxCXBlock >= v0.columns {
+		return layout, false
+	}
+	maxBlocks := uint64(len(v0.data)) / uint64(v0.stride)
+	maxRowBound := maxBlocks / uint64(v0.columns)
+	if uint64(maxLumaRow) > maxRowBound || uint64(maxChromaRow) > maxRowBound {
+		return layout, false
+	}
+	maxLuma := (uint64(maxLumaRow)*uint64(v0.columns)+uint64(maxLX))*uint64(v0.stride) + 255
+	maxChroma := (uint64(maxChromaRow)*uint64(v0.columns)+uint64(maxCXBlock))*uint64(v0.stride) + 512 + (uint64(1) << (cYShift + 3)) - 1
+	if maxLuma >= uint64(len(v0.data)) || maxChroma >= uint64(len(v0.data)) {
+		return layout, false
+	}
+	off, _, round, high, scale := jxrUnsignedFastParams(h.depth, p.scaled)
+	layout = jxrUpsampledViewLayout{
+		data:      v0.data,
+		stride:    v0.stride,
+		cols:      v0.columns,
+		cWidth:    v1.width,
+		cHeight:   v1.height,
+		cYShift:   cYShift,
+		chromaX:   p.chromaX,
+		chromaY:   p.chromaY,
+		is420:     is420,
+		lRing:     v0.ring,
+		lRingRows: v0.ringRows,
+		cRing:     v1.ring,
+		cRingRows: v1.ringRows,
+		off:       off,
+		round:     round,
+		high:      high,
+		scale:     scale,
+		color:     h.color,
+	}
+	return layout, true
+}
+
+// jxrUpsampledRowSetup 计算指定亮度行的亮度与色度行基址及水平和垂直采样权重
+// 入参: layout 上采样布局参数, sy 源亮度行号
+// 返回: int 亮度行基址, int 色度主行基址, int 色度邻行基址, int64 垂直主权重, int64 垂直邻权重, bool 是否单行读取, int64 偶列水平邻权重, int64 奇列水平邻权重
+func jxrUpsampledRowSetup(layout *jxrUpsampledViewLayout, sy int) (int, int, int, int64, int64, bool, int64, int64) {
+	vCols, vStride := layout.cols, layout.stride
+	lMacroRow := sy >> 4
+	if layout.lRing != 0 {
+		lMacroRow = int(layout.lRingRows[lMacroRow])
+	}
+	lRowBase := lMacroRow*vCols*vStride + (sy&12)<<4 + (sy&3)<<2
+	cx := int64(layout.chromaX)
+	if cx > 4 {
+		cx = 2
+	}
+	wEven, wOdd := cx, 4-cx
+	if !layout.is420 {
+		cMacroRow := sy >> 4
+		if layout.cRing != 0 {
+			cMacroRow = int(layout.cRingRows[cMacroRow])
+		}
+		cRowBase0 := cMacroRow*vCols*vStride + (sy&12)<<3 + (sy&3)<<2
+		return lRowBase, cRowBase0, cRowBase0, 8, 0, true, wEven, wOdd
+	}
+	cRow, cNext, vW := jxrSamplePosition(sy, layout.cHeight, layout.chromaY)
+	cMacroRow0 := cRow >> 3
+	if layout.cRing != 0 {
+		cMacroRow0 = int(layout.cRingRows[cMacroRow0])
+	}
+	cRowBase0 := cMacroRow0*vCols*vStride + (cRow&4)<<3 + (cRow&3)<<2
+	if vW == 0 || cRow == cNext {
+		return lRowBase, cRowBase0, cRowBase0, 8, 0, true, wEven, wOdd
+	}
+	cMacroRow1 := cNext >> 3
+	if layout.cRing != 0 {
+		cMacroRow1 = int(layout.cRingRows[cMacroRow1])
+	}
+	cRowBase1 := cMacroRow1*vCols*vStride + (cNext&4)<<3 + (cNext&3)<<2
+	return lRowBase, cRowBase0, cRowBase1, 8 - vW, vW, false, wEven, wOdd
+}
+
+// jxrLoadChromaSample 从四二零或四二二共享样本缓冲读取并垂直插值单列色度对
+// 入参: data 共享样本缓冲, vStride 宏块步长, cRowBase0, cRowBase1 色度上下行基址, vW0, vW 垂直权重, singleRow 是否跳过垂直混合, ck 色度列号
+// 返回: int64 U分量, int64 V分量
+func jxrLoadChromaSample(data []int32, vStride, cRowBase0, cRowBase1 int, vW0, vW int64, singleRow bool, ck int) (int64, int64) {
+	co := (ck>>3)*vStride + (ck&4)<<2 + (ck & 3)
+	if singleRow {
+		idx := cRowBase0 + co
+		return int64(data[idx+256]), int64(data[idx+512])
+	}
+	i0, i1 := cRowBase0+co, cRowBase1+co
+	return (vW0*int64(data[i0+256]) + vW*int64(data[i1+256]) + 4) >> 3, (vW0*int64(data[i0+512]) + vW*int64(data[i1+512]) + 4) >> 3
+}
+
+// jxrFastUpsampledPixel 执行单像素上采样后的无符号RGB或YCC三通道范围检查与裁剪
+// 入参: layout 上采样布局与缩放参数, yv, uv, vv 亮度与上采样色度样本
+// 返回: uint16 通道0, uint16 通道1, uint16 通道2, bool 是否在三十二位安全范围内
+func jxrFastUpsampledPixel(layout *jxrUpsampledViewLayout, yv, uv, vv int64) (uint16, uint16, uint16, bool) {
+	if layout.color == 7 {
+		return jxrFastUnsignedRGB3(yv, uv, vv, layout.off, layout.round, layout.high, layout.scale)
+	}
+	return jxrFastUnsignedYCC3(yv, uv, vv, layout.off, layout.round, layout.high, layout.scale)
+}
+
+// jxrWriteUpsampledPlanarRow 采用成对滑窗色度上采样将单行重建样本按步长写入三个独立平面切片
+// 入参: layout 上采样布局参数, sy 源亮度行号, left 源亮度列起点, width 输出宽度, dstStart 首个目标下标, dstStep 目标下标步长, dst0, dst1, dst2 目标平面切片
+// 返回: error 三十二位数值范围错误
+func jxrWriteUpsampledPlanarRow(layout *jxrUpsampledViewLayout, sy, left, width, dstStart, dstStep int, dst0, dst1, dst2 []uint16) error {
+	if width <= 0 {
+		return nil
+	}
+	data, vStride, cWidth := layout.data, layout.stride, layout.cWidth
+	lRowBase, cRowBase0, cRowBase1, vW0, vW, singleRow, wEven, wOdd := jxrUpsampledRowSetup(layout, sy)
+	wEven0, wOdd0 := 8-wEven, 8-wOdd
+	k := left >> 1
+	curU, curV := jxrLoadChromaSample(data, vStride, cRowBase0, cRowBase1, vW0, vW, singleRow, k)
+	prevU, prevV := curU, curV
+	if k > 0 && left&1 == 0 {
+		prevU, prevV = jxrLoadChromaSample(data, vStride, cRowBase0, cRowBase1, vW0, vW, singleRow, k-1)
+	}
+	nextU, nextV := curU, curV
+	if (left&1 != 0 || width > 1) && k+1 < cWidth {
+		nextU, nextV = jxrLoadChromaSample(data, vStride, cRowBase0, cRowBase1, vW0, vW, singleRow, k+1)
+	}
+	x, at := 0, dstStart
+	if left&1 != 0 {
+		lIdx := lRowBase + (left>>4)*vStride + (left&12)<<2 + (left & 3)
+		u0 := (wOdd0*curU + wOdd*nextU + 4) >> 3
+		v0 := (wOdd0*curV + wOdd*nextV + 4) >> 3
+		c0, c1, c2, ok := jxrFastUpsampledPixel(layout, int64(data[lIdx]), u0, v0)
+		if !ok {
+			return fmt.Errorf("%w: JPEG XR 32-bit coefficient range", ErrInvalid)
+		}
+		dst0[at], dst1[at], dst2[at] = c0, c1, c2
+		at += dstStep
+		prevU, prevV = curU, curV
+		curU, curV = nextU, nextV
+		k++
+		x = 1
+		if x+1 < width {
+			if k+1 < cWidth {
+				nextU, nextV = jxrLoadChromaSample(data, vStride, cRowBase0, cRowBase1, vW0, vW, singleRow, k+1)
+			} else {
+				nextU, nextV = curU, curV
+			}
+		}
+	}
+	for ; x+2 <= width; x += 2 {
+		sx := left + x
+		lIdx := lRowBase + (sx>>4)*vStride + (sx&12)<<2 + (sx & 3)
+		u0 := (wEven0*curU + wEven*prevU + 4) >> 3
+		v0 := (wEven0*curV + wEven*prevV + 4) >> 3
+		a0, a1, a2, ok0 := jxrFastUpsampledPixel(layout, int64(data[lIdx]), u0, v0)
+		u1 := (wOdd0*curU + wOdd*nextU + 4) >> 3
+		v1 := (wOdd0*curV + wOdd*nextV + 4) >> 3
+		b0, b1, b2, ok1 := jxrFastUpsampledPixel(layout, int64(data[lIdx+1]), u1, v1)
+		if !ok0 || !ok1 {
+			return fmt.Errorf("%w: JPEG XR 32-bit coefficient range", ErrInvalid)
+		}
+		dst0[at], dst1[at], dst2[at] = a0, a1, a2
+		at += dstStep
+		dst0[at], dst1[at], dst2[at] = b0, b1, b2
+		at += dstStep
+		prevU, prevV = curU, curV
+		curU, curV = nextU, nextV
+		k++
+		if x+3 < width {
+			if k+1 < cWidth {
+				nextU, nextV = jxrLoadChromaSample(data, vStride, cRowBase0, cRowBase1, vW0, vW, singleRow, k+1)
+			} else {
+				nextU, nextV = curU, curV
+			}
+		}
+	}
+	if x < width {
+		sx := left + x
+		lIdx := lRowBase + (sx>>4)*vStride + (sx&12)<<2 + (sx & 3)
+		u0 := (wEven0*curU + wEven*prevU + 4) >> 3
+		v0 := (wEven0*curV + wEven*prevV + 4) >> 3
+		c0, c1, c2, ok := jxrFastUpsampledPixel(layout, int64(data[lIdx]), u0, v0)
+		if !ok {
+			return fmt.Errorf("%w: JPEG XR 32-bit coefficient range", ErrInvalid)
+		}
+		dst0[at], dst1[at], dst2[at] = c0, c1, c2
+	}
+	return nil
+}
+
+// jxrWriteUpsampledInterleavedRow 采用成对滑窗色度上采样将单行重建样本按步长写入交织目标切片
+// 入参: layout 上采样布局参数, sy 源亮度行号, left 源亮度列起点, width 输出宽度, dstStart 首个目标下标, dstStep 相邻像素目标步长, dst 目标交织切片
+// 返回: error 三十二位数值范围错误
+func jxrWriteUpsampledInterleavedRow(layout *jxrUpsampledViewLayout, sy, left, width, dstStart, dstStep int, dst []uint16) error {
+	if width <= 0 {
+		return nil
+	}
+	data, vStride, cWidth := layout.data, layout.stride, layout.cWidth
+	lRowBase, cRowBase0, cRowBase1, vW0, vW, singleRow, wEven, wOdd := jxrUpsampledRowSetup(layout, sy)
+	wEven0, wOdd0 := 8-wEven, 8-wOdd
+	k := left >> 1
+	curU, curV := jxrLoadChromaSample(data, vStride, cRowBase0, cRowBase1, vW0, vW, singleRow, k)
+	prevU, prevV := curU, curV
+	if k > 0 && left&1 == 0 {
+		prevU, prevV = jxrLoadChromaSample(data, vStride, cRowBase0, cRowBase1, vW0, vW, singleRow, k-1)
+	}
+	nextU, nextV := curU, curV
+	if (left&1 != 0 || width > 1) && k+1 < cWidth {
+		nextU, nextV = jxrLoadChromaSample(data, vStride, cRowBase0, cRowBase1, vW0, vW, singleRow, k+1)
+	}
+	x, at := 0, dstStart
+	if left&1 != 0 {
+		lIdx := lRowBase + (left>>4)*vStride + (left&12)<<2 + (left & 3)
+		u0 := (wOdd0*curU + wOdd*nextU + 4) >> 3
+		v0 := (wOdd0*curV + wOdd*nextV + 4) >> 3
+		c0, c1, c2, ok := jxrFastUpsampledPixel(layout, int64(data[lIdx]), u0, v0)
+		if !ok {
+			return fmt.Errorf("%w: JPEG XR 32-bit coefficient range", ErrInvalid)
+		}
+		dst[at], dst[at+1], dst[at+2] = c0, c1, c2
+		at += dstStep
+		prevU, prevV = curU, curV
+		curU, curV = nextU, nextV
+		k++
+		x = 1
+		if x+1 < width {
+			if k+1 < cWidth {
+				nextU, nextV = jxrLoadChromaSample(data, vStride, cRowBase0, cRowBase1, vW0, vW, singleRow, k+1)
+			} else {
+				nextU, nextV = curU, curV
+			}
+		}
+	}
+	for ; x+2 <= width; x += 2 {
+		sx := left + x
+		lIdx := lRowBase + (sx>>4)*vStride + (sx&12)<<2 + (sx & 3)
+		u0 := (wEven0*curU + wEven*prevU + 4) >> 3
+		v0 := (wEven0*curV + wEven*prevV + 4) >> 3
+		a0, a1, a2, ok0 := jxrFastUpsampledPixel(layout, int64(data[lIdx]), u0, v0)
+		u1 := (wOdd0*curU + wOdd*nextU + 4) >> 3
+		v1 := (wOdd0*curV + wOdd*nextV + 4) >> 3
+		b0, b1, b2, ok1 := jxrFastUpsampledPixel(layout, int64(data[lIdx+1]), u1, v1)
+		if !ok0 || !ok1 {
+			return fmt.Errorf("%w: JPEG XR 32-bit coefficient range", ErrInvalid)
+		}
+		dst[at], dst[at+1], dst[at+2] = a0, a1, a2
+		at += dstStep
+		dst[at], dst[at+1], dst[at+2] = b0, b1, b2
+		at += dstStep
+		prevU, prevV = curU, curV
+		curU, curV = nextU, nextV
+		k++
+		if x+3 < width {
+			if k+1 < cWidth {
+				nextU, nextV = jxrLoadChromaSample(data, vStride, cRowBase0, cRowBase1, vW0, vW, singleRow, k+1)
+			} else {
+				nextU, nextV = curU, curV
+			}
+		}
+	}
+	if x < width {
+		sx := left + x
+		lIdx := lRowBase + (sx>>4)*vStride + (sx&12)<<2 + (sx & 3)
+		u0 := (wEven0*curU + wEven*prevU + 4) >> 3
+		v0 := (wEven0*curV + wEven*prevV + 4) >> 3
+		c0, c1, c2, ok := jxrFastUpsampledPixel(layout, int64(data[lIdx]), u0, v0)
+		if !ok {
+			return fmt.Errorf("%w: JPEG XR 32-bit coefficient range", ErrInvalid)
+		}
+		dst[at], dst[at+1], dst[at+2] = c0, c1, c2
+	}
+	return nil
+}
+
+// jxrDecodeSubsampledPlaneRange 解码YCC420或YCC422单个分量或透明度平面的指定行区间并优先走无符号快路径
+// 入参: ctx Context, h 主图像头, p 主平面参数, view 当前分量视图, alpha 透明度视图, alphaHeader 透明度头, alphaPlane 透明度平面, opacityNumber 数值格式, index 分量索引, mainCount 主平面输出通道数, srcW, srcH 源分量尺寸, dstW 目标行宽, left, top 采样起点, startY, endY 行区间, transform 方向变换, isAlpha 是否为透明度平面, dst 目标平面存储
+// 返回: error 数值范围、位深或取消错误
+func jxrDecodeSubsampledPlaneRange(ctx context.Context, h *jxrHeader, p *jxrPlane, view *jxrComponentView, alpha *jxrComponentView, alphaHeader *jxrHeader, alphaPlane *jxrCoefficients, opacityNumber uint8, index, mainCount, srcW, srcH, dstW, left, top, startY, endY int, transform uint8, isAlpha bool, dst *imageComponents) error {
+	srcView, srcHeader, srcPlane := view, h, p
+	fastOK := h.depth == 1 || h.depth == 2 && p.shift == 0
+	if isAlpha {
+		srcView, srcHeader, srcPlane = alpha, alphaHeader, &alphaPlane.plane
+		fastOK = opacityNumber == jxrUnsigned && (alphaHeader.depth == 1 || alphaHeader.depth == 2 && srcPlane.shift == 0) && srcPlane.color == 0 && srcPlane.channels == 1
+	}
+	if fastOK && dst.words == nil && srcView.ring == 0 && srcView.micro == 4 && (srcView.xShift == 3 || srcView.xShift == 4) && (srcView.yShift == 3 || srcView.yShift == 4) && left >= 0 && top >= 0 && left+srcW <= srcView.width && top+srcH <= srcView.height && len(srcView.data) > 0 && len(dst.values) >= srcW*srcH && (transform != 0 || dstW == srcW) {
+		xShift, yShift := srcView.xShift, srcView.yShift
+		xBlockMask := (1<<xShift - 1) &^ 3
+		yBlockMask := (1<<yShift - 1) &^ 3
+		maxX, maxY := left+srcW-1, top+srcH-1
+		maxIdx := ((maxY>>yShift)*srcView.columns+(maxX>>xShift))*srcView.stride + srcView.offset + (maxY&yBlockMask)<<xShift + (maxY&3)<<2 + (maxX&xBlockMask)<<2 + (maxX & 3)
+		if maxIdx >= 0 && maxIdx < len(srcView.data) {
+			data, vStride, vCols, vOff := srcView.data, srcView.stride, srcView.columns, srcView.offset
+			_ = data[maxIdx]
+			off, _, round, high, scale := jxrUnsignedFastParams(srcHeader.depth, srcPlane.scaled)
+			dstVals := dst.values
+			for y := startY; y < endY; y++ {
+				if err := ctx.Err(); err != nil {
+					return err
+				}
+				sy := y + top
+				rowBase := (sy>>yShift)*vCols*vStride + vOff + (sy&yBlockMask)<<xShift + (sy&3)<<2
+				if transform == 0 {
+					outRow := dstVals[y*dstW : y*dstW+srcW]
+					for start := 0; start < srcW; start += 1024 {
+						if start > 0 {
+							if err := ctx.Err(); err != nil {
+								return err
+							}
+						}
+						end := min(start+1024, srcW)
+						x := start
+						for ; x < end && (left+x)&3 != 0; x++ {
+							sx := left + x
+							y0 := int64(data[rowBase+(sx>>xShift)*vStride+(sx&xBlockMask)<<2+(sx&3)]) + off
+							if (uint64(y0)+jxrInt32Bias)>>32 != 0 {
+								return fmt.Errorf("%w: JPEG XR 32-bit coefficient range", ErrInvalid)
+							}
+							outRow[x] = uint16(min(high, max(0, (y0+round)>>scale)))
+						}
+						for ; x+4 <= end; x += 4 {
+							sx := left + x
+							idx := rowBase + (sx>>xShift)*vStride + (sx&xBlockMask)<<2
+							s := data[idx : idx+4]
+							y0, y1, y2, y3 := int64(s[0])+off, int64(s[1])+off, int64(s[2])+off, int64(s[3])+off
+							if ((uint64(y0)+jxrInt32Bias)|(uint64(y1)+jxrInt32Bias)|(uint64(y2)+jxrInt32Bias)|(uint64(y3)+jxrInt32Bias))>>32 != 0 {
+								return fmt.Errorf("%w: JPEG XR 32-bit coefficient range", ErrInvalid)
+							}
+							d := outRow[x : x+4]
+							d[0] = uint16(min(high, max(0, (y0+round)>>scale)))
+							d[1] = uint16(min(high, max(0, (y1+round)>>scale)))
+							d[2] = uint16(min(high, max(0, (y2+round)>>scale)))
+							d[3] = uint16(min(high, max(0, (y3+round)>>scale)))
+						}
+						for ; x < end; x++ {
+							sx := left + x
+							y0 := int64(data[rowBase+(sx>>xShift)*vStride+(sx&xBlockMask)<<2+(sx&3)]) + off
+							if (uint64(y0)+jxrInt32Bias)>>32 != 0 {
+								return fmt.Errorf("%w: JPEG XR 32-bit coefficient range", ErrInvalid)
+							}
+							outRow[x] = uint16(min(high, max(0, (y0+round)>>scale)))
+						}
+					}
+					continue
+				}
+				at, step := jxrUnsignedSteppedTransform(y, srcW, srcH, dstW, transform)
+				for start := 0; start < srcW; start += 1024 {
+					if start > 0 {
+						if err := ctx.Err(); err != nil {
+							return err
+						}
+					}
+					end := min(start+1024, srcW)
+					for x := start; x < end; x++ {
+						sx := left + x
+						y0 := int64(data[rowBase+(sx>>xShift)*vStride+(sx&xBlockMask)<<2+(sx&3)]) + off
+						if (uint64(y0)+jxrInt32Bias)>>32 != 0 {
+							return fmt.Errorf("%w: JPEG XR 32-bit coefficient range", ErrInvalid)
+						}
+						dstVals[at] = uint16(min(high, max(0, (y0+round)>>scale)))
+						at += step
+					}
+				}
+			}
+			return ctx.Err()
+		}
+	}
+	for y := startY; y < endY; y++ {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		for x := range srcW {
+			if x&1023 == 1023 {
+				if err := ctx.Err(); err != nil {
+					return err
+				}
+			}
+			var values [3]int64
+			var bits uint32
+			if isAlpha {
+				values[0] = alpha.at(x+left, y+top)
+				var codes [1]uint32
+				if _, err := jxrRasterBitsComponents(alphaHeader, &alphaPlane.plane, opacityNumber, values[:], true, codes[:]); err != nil {
+					return err
+				}
+				bits = codes[0]
+			} else {
+				values[index] = view.at(x+left, y+top)
+				if err := jxrIntegerOutputChecked(h, p, values[:], h.color, mainCount); err != nil {
+					return err
+				}
+				bits = uint32(values[index])
+			}
+			px, py := jxrRasterPosition(x, y, srcW, srcH, transform)
+			dst.storeBits(py*dstW+px, bits)
+		}
+	}
+	return ctx.Err()
+}
+
 // decodeSubsampled 在独立网格中保留YCC420或YCC422分量，不进行未请求的色度上采样
 // 入参: ctx Context, state 重建主平面, views 主平面样本视图, alpha 透明度视图, alphaHeader 透明度头, alphaPlane 透明度参数, maxPixels RGBA64等价输出容量
 // 返回: *Raster 原生网格图像, error 分量、数值、资源或取消错误
@@ -1578,6 +2067,7 @@ func (s *jxrRasterSource) decodeSubsampled(ctx context.Context, state *jxrCoeffi
 	if max(state.primary.plane.channels, mainCount) > 3 {
 		return nil, fmt.Errorf("%w: JPEG XR color output storage", ErrInvalid)
 	}
+	transform := uint8(s.container.transform)
 	for index, component := range info.Components {
 		if err := ctx.Err(); err != nil {
 			return nil, err
@@ -1601,35 +2091,24 @@ func (s *jxrRasterSource) decodeSubsampled(ctx context.Context, state *jxrCoeffi
 			return nil, fmt.Errorf("%w: subsampled alpha plane", ErrInvalid)
 		}
 		width, height := int(s.container.width)/sx, int(s.container.height)/sy
-		for y := range height {
-			if err := ctx.Err(); err != nil {
+		dstW := component.Bounds.Dx()
+		left, top := int(state.header.left)/sx, int(state.header.top)/sy
+		var view *jxrComponentView
+		if isAlpha {
+			left, top = int(alphaHeader.left), int(alphaHeader.top)
+		} else {
+			view = &views[index]
+		}
+		if s.primary.workers > 1 && height >= 32 && width*height >= 16384 {
+			workers, chunkRows, tasks := jxrMacroChunkPlan(height, 16, s.primary.workers)
+			if err := runJXRWorkers(ctx, workers, tasks, func(runCtx context.Context, task int) error {
+				startY := task * chunkRows
+				return jxrDecodeSubsampledPlaneRange(runCtx, &state.header, &state.primary.plane, view, alpha, alphaHeader, alphaPlane, opacityNumber, index, mainCount, width, height, dstW, left, top, startY, min(startY+chunkRows, height), transform, isAlpha, &plane)
+			}); err != nil {
 				return nil, err
 			}
-			for x := range width {
-				if x&1023 == 1023 {
-					if err := ctx.Err(); err != nil {
-						return nil, err
-					}
-				}
-				var values [3]int64
-				var bits uint32
-				if isAlpha {
-					values[0] = alpha.at(x+int(alphaHeader.left), y+int(alphaHeader.top))
-					var codes [1]uint32
-					if _, err := jxrRasterBitsComponents(alphaHeader, &alphaPlane.plane, opacityNumber, values[:], true, codes[:]); err != nil {
-						return nil, err
-					}
-					bits = codes[0]
-				} else {
-					values[index] = views[index].at(x+int(state.header.left)/sx, y+int(state.header.top)/sy)
-					if err := jxrIntegerOutputChecked(&state.header, &state.primary.plane, values[:], state.header.color, mainCount); err != nil {
-						return nil, err
-					}
-					bits = uint32(values[index])
-				}
-				px, py := jxrRasterPosition(x, y, width, height, uint8(s.container.transform))
-				plane.storeBits(py*component.Bounds.Dx()+px, bits)
-			}
+		} else if err := jxrDecodeSubsampledPlaneRange(ctx, &state.header, &state.primary.plane, view, alpha, alphaHeader, alphaPlane, opacityNumber, index, mainCount, width, height, dstW, left, top, 0, height, transform, isAlpha, &plane); err != nil {
+			return nil, err
 		}
 		raster.planes[index] = plane
 	}

@@ -536,6 +536,9 @@ func (output *jxrRegionRowOutput) copy(ctx context.Context, h *jxrHeader, views 
 	if done, err := output.copyUnsignedFast(ctx, h, views, alpha, macroY); err != nil || done {
 		return err
 	}
+	if done, err := output.copyUpsampledFast(ctx, h, views, alpha, macroY); err != nil || done {
+		return err
+	}
 	source := output.source
 	s := &source.primary
 	target, origin, region := output.target, output.origin, output.region
@@ -593,6 +596,70 @@ func (output *jxrRegionRowOutput) copy(ctx context.Context, h *jxrHeader, views 
 		}
 	}
 	return ctx.Err()
+}
+
+// copyUpsampledFast 在无旋转无透明度的四二零或四二二上采样完整行路径上执行成对色度上采样并直写目标平面
+// 入参: ctx Context, h 当前样本窗口及行偏移, views 主平面样本, alpha 透明度视图, macroY 原块宏块行号
+// 返回: bool 是否已由快路径完成, error 数值范围或取消错误
+func (output *jxrRegionRowOutput) copyUpsampledFast(ctx context.Context, h *jxrHeader, views []jxrComponentView, alpha *jxrComponentView, macroY int) (bool, error) {
+	if output.transform != 0 || output.alphaOnly || alpha != nil {
+		return false, nil
+	}
+	source := output.source
+	s := &source.primary
+	format := &source.container.format
+	if format.alpha {
+		return false, nil
+	}
+	y0 := max(0, int(s.header.top)-macroY*16)
+	y1 := min(16, int(s.header.top)+int(s.header.height)-macroY*16)
+	if y0 >= y1 {
+		return true, ctx.Err()
+	}
+	rowW := int(s.header.width)
+	origin, region := output.origin, output.region
+	py0 := macroY*16 + y0 - int(s.header.top) + origin.Y
+	py1 := macroY*16 + y1 - int(s.header.top) + origin.Y
+	if origin.X < region.Min.X || origin.X+rowW > region.Max.X || py0 < region.Min.Y || py1 > region.Max.Y {
+		return false, nil
+	}
+	hLeft, hTop := int(h.left), int(h.top)
+	uLayout, ok := checkJXRUpsampledFast(h, &s.primary, format.number, format.channels, views, hLeft, hTop+y0, rowW, y1-y0)
+	if !ok {
+		return false, nil
+	}
+	target := output.target
+	regionW, regionPixels := region.Dx(), region.Dx()*region.Dy()
+	if len(target.planes) < 3 {
+		return false, nil
+	}
+	for i := range 3 {
+		if target.planes[i].words != nil || len(target.planes[i].values) < regionPixels {
+			return false, nil
+		}
+	}
+	p0, p1, p2 := target.planes[0].values, target.planes[1].values, target.planes[2].values
+	xOff := origin.X - region.Min.X
+	for y := y0; y < y1; y++ {
+		if err := ctx.Err(); err != nil {
+			return true, err
+		}
+		sy := y + hTop
+		py := macroY*16 + y - int(s.header.top) + origin.Y
+		dstBase := (py-region.Min.Y)*regionW + xOff
+		for start := 0; start < rowW; start += 1024 {
+			if start > 0 {
+				if err := ctx.Err(); err != nil {
+					return true, err
+				}
+			}
+			seg := min(1024, rowW-start)
+			if err := jxrWriteUpsampledPlanarRow(&uLayout, sy, hLeft+start, seg, dstBase+start, 1, p0, p1, p2); err != nil {
+				return true, err
+			}
+		}
+	}
+	return true, ctx.Err()
 }
 
 // copyUnsignedFast 在无旋转无子采样的无符号整数主流路径上将重建行直接写入目标区域平面切片

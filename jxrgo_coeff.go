@@ -110,6 +110,8 @@ type jxrComponentView struct {
 	xShift      uint8
 	yShift      uint8
 	masks       uint8
+	ring        uint8
+	ringRows    [3]uint8
 }
 
 // jxrDecodedMacro 持有当前分块复用的DC、低通及逐分量标志，不在宏块间共享输出视图
@@ -151,6 +153,35 @@ type jxrTileOutput struct {
 	maxMemory uint64
 }
 
+// predictionRowsWork 计算指定宏块宽度下同时持有的预测行总预算，频率模式按并发频带数计入
+// 入参: width 宏块宽度
+// 返回: uint64 预测行总字节数，无效频带或溢出返回最大值
+func (s *jxrStream) predictionRowsWork(width uint64) uint64 {
+	if s.header.frequency && s.primary.bands > 3 {
+		return ^uint64(0)
+	}
+	streamBands := 4 - int(s.primary.bands)
+	var total uint64
+	for _, p := range [2]*jxrPlane{&s.primary, s.alpha} {
+		if p == nil {
+			continue
+		}
+		copies := uint64(1)
+		if s.header.frequency {
+			if p.bands > 3 {
+				return ^uint64(0)
+			}
+			copies = uint64(min(3, min(streamBands, 4-int(p.bands))))
+		}
+		row := jxrPredictionRowWork(width, p.channels)
+		if row == ^uint64(0) || copies > (^uint64(0)-total)/row {
+			return ^uint64(0)
+		}
+		total += copies * row
+	}
+	return total
+}
+
 // coefficientWork 计算系数、宏块状态、图像头、分块索引及预测行缓存的总容量
 // 返回: uint64 需要的工作字节数
 func (s *jxrStream) coefficientWork() uint64 {
@@ -166,14 +197,12 @@ func (s *jxrStream) coefficientWork() uint64 {
 		planes++
 	}
 	quant := s.primary.quantWork() + uint64(channels)*(33+137) + planes*128
-	row := jxrPredictionRowWork(width, s.primary.channels)
 	if s.alpha != nil {
 		quant += s.alpha.quantWork()
-		other := jxrPredictionRowWork(width, s.alpha.channels)
-		if other > ^uint64(0)-row {
-			return ^uint64(0)
-		}
-		row += other
+	}
+	row := s.predictionRowsWork(width)
+	if row == ^uint64(0) {
+		return ^uint64(0)
 	}
 	stride := uint64(channels)*272*4 + planes*6
 	if stride == 0 || count > ^uint64(0)/stride {
@@ -208,14 +237,12 @@ func (s *jxrStream) tileScratchWork() uint64 {
 		planes++
 	}
 	quant := s.primary.quantWork() + uint64(channels)*(33+137) + planes*128
-	row := jxrPredictionRowWork(maxWidth, s.primary.channels)
 	if s.alpha != nil {
 		quant += s.alpha.quantWork()
-		other := jxrPredictionRowWork(maxWidth, s.alpha.channels)
-		if other > ^uint64(0)-row {
-			return ^uint64(0)
-		}
-		row += other
+	}
+	row := s.predictionRowsWork(maxWidth)
+	if row == ^uint64(0) {
+		return ^uint64(0)
 	}
 	work := row
 	for _, amount := range []uint64{quant, 32768} {
@@ -335,10 +362,10 @@ func getJXRInt32Buf(n int) ([]int32, *jxrInt32Buf) {
 	}
 	if cached := jxrInt32Pools[bucket].Get(); cached != nil {
 		buf := cached.(*jxrInt32Buf)
-		return buf.data[:n], buf
+		return buf.data[:n:n], buf
 	}
 	buf := &jxrInt32Buf{data: make([]int32, jxrInt32BucketCap(bucket))}
-	return buf.data[:n], buf
+	return buf.data[:n:n], buf
 }
 
 // putJXRInt32Buf 将合法容量的三十二位系数缓冲归还至对应分桶池
@@ -368,11 +395,11 @@ func (c *jxrCoefficients) release() {
 		return
 	}
 	if c.lowPool != nil {
-		clear(c.low)
+		clear(c.low[:cap(c.low)])
 		putJXRInt32Buf(c.lowPool)
 	}
 	if c.highPool != nil {
-		clear(c.high)
+		clear(c.high[:cap(c.high)])
 		putJXRInt32Buf(c.highPool)
 	}
 	c.lowPool, c.highPool = nil, nil
@@ -641,7 +668,11 @@ func (c *jxrCoefficients) componentViewsStorage(h *jxrHeader, samples bool, stor
 func (v *jxrComponentView) index(x, y int) int {
 	var macro, pos int
 	if xs := v.xShift; xs != 0 && x|y >= 0 {
-		macro = (y>>v.yShift)*v.columns + x>>xs
+		macroRow := y >> v.yShift
+		if v.ring != 0 {
+			macroRow = int(v.ringRows[macroRow])
+		}
+		macro = macroRow*v.columns + x>>xs
 		x, y = x&int(v.masks&15), y&int(v.masks>>4)
 		if xs > 2 {
 			pos = (y&^3)<<xs | (x&^3|y&3)<<2 | x&3
@@ -651,7 +682,11 @@ func (v *jxrComponentView) index(x, y int) int {
 	} else {
 		m := v.micro
 		w, h := v.blockWidth*m, v.blockHeight*m
-		macro = (y/h)*v.columns + x/w
+		macroRow := y / h
+		if v.ring != 0 {
+			macroRow = int(v.ringRows[macroRow])
+		}
+		macro = macroRow*v.columns + x/w
 		x, y = x%w, y%h
 		pos = ((y/m)*v.blockWidth+x/m)*m*m + (y%m)*m + x%m
 	}
@@ -671,7 +706,7 @@ func (v *jxrComponentView) set(x, y int, value int64) {
 	v.data[v.index(x, y)] = int32(value)
 }
 
-// readFrequency 按独立频带包解析系数，预测缓存及编码状态分别属于当前分块
+// readFrequency 按宏块行同步推进各频带独立位流解析系数，在缓存热态下完成高通细化与反量化，状态不跨越分块
 // 入参: ctx Context, data 独立码流, s 码流头, tile 分块编号
 // 返回: error 数据、量化、计算容量或取消错误
 func (img *jxrCoefficientImage) readFrequency(ctx context.Context, data []byte, s *jxrStream, tile int) error {
@@ -686,119 +721,203 @@ func (img *jxrCoefficientImage) readFrequency(ctx context.Context, data []byte, 
 	width := int(s.header.columns[column+1]) - leftEdge
 	height := int(s.header.rows[row+1]) - topEdge
 	stride := int(s.header.columns[len(s.header.columns)-1])
-	var rows [2]*jxrTileRow
-	var scratch [2]*jxrDecodedMacro
-	for i, p := range planes {
-		if p != nil {
-			var err error
-			rows[i], err = newJXRTileRow(ctx, width, p.plane.channels, s.coefficientWork())
-			if err != nil {
-				return err
-			}
-			scratch[i], err = newJXRDecodedMacro(ctx, p.plane.channels, s.coefficientWork())
-			if err != nil {
-				return err
-			}
-		}
-	}
-	dc := [2]jxrDC{newJXRDC(), newJXRDC()}
-	lp := [2]jxrLP{newJXRLP(), newJXRLP()}
-	hp := [2]jxrHP{newJXRHP(), newJXRHP()}
 	streamCount := 4 - int(s.primary.bands)
 	if streamCount < 1 || tile >= len(s.packets)/streamCount {
 		return fmt.Errorf("%w: JPEG XR frequency packet", ErrInvalid)
 	}
 	count := min(streamCount, 4-int(s.decodeBand))
+	var bits [4]jxrBits
+	var packets [4]jxrPacket
+	var clonedInputs [4]*jxrReaderAt
+	defer func() {
+		for idx := range clonedInputs {
+			if clonedInputs[idx] != nil {
+				clonedInputs[idx].ctx = nil
+			}
+		}
+	}()
 	for band := range count {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		var b jxrBits
-		var packet jxrPacket
-		var err error
 		packetIndex := tile*streamCount + band
 		if band == 3 && jxrEmptyFlexPacket(s, data, packetIndex) {
+			packets[band].trim = 15
+			continue
+		}
+		bits[band] = jxrPacketReader(data, s, packetIndex)
+		if s.input != nil && band > 0 {
+			in := cloneJXRReaderAt(s.input)
+			in.ctx = ctx
+			clonedInputs[band] = in
+			bits[band].input = in
+		}
+		packet, err := readJXRPacket(&bits[band], s, band, &q)
+		if err != nil {
+			return err
+		}
+		if !packet.valid {
 			packet.trim = 15
-		} else {
-			b = jxrPacketReader(data, s, packetIndex)
-			packet, err = readJXRPacket(&b, s, band, &q)
+		}
+		packets[band] = packet
+	}
+	tileWork := s.tileScratchWork()
+	if tileWork == ^uint64(0) {
+		return fmt.Errorf("%w: JPEG XR frequency tile scratch budget", ErrLimit)
+	}
+	channels := s.primary.channels
+	fixed := s.primary.quantWork()
+	if s.alpha != nil {
+		channels += s.alpha.channels
+		fixed += s.alpha.quantWork()
+	}
+	fixed += uint64(channels)*33 + 32768
+	if fixed > tileWork {
+		return fmt.Errorf("%w: JPEG XR frequency tile scratch budget", ErrLimit)
+	}
+	remaining := tileWork - fixed
+	var rows [3][2]*jxrTileRow
+	var scratch [2]*jxrDecodedMacro
+	for i, p := range planes {
+		if p != nil {
+			var err error
+			rowWork := jxrPredictionRowWork(uint64(width), p.plane.channels)
+			for band := range min(3, min(count, 4-int(p.plane.bands))) {
+				rows[band][i], err = newJXRTileRow(ctx, width, p.plane.channels, remaining)
+				if err != nil {
+					return err
+				}
+				remaining -= rowWork
+			}
+			scratch[i], err = newJXRDecodedMacro(ctx, p.plane.channels, remaining)
 			if err != nil {
 				return err
 			}
-			if !packet.valid {
-				packet.trim = 15
-			}
+			remaining -= uint64(p.plane.channels)*137 + 128
 		}
-		for _, row := range rows {
-			if row != nil {
-				row.reset()
-			}
+	}
+	dc := [2]jxrDC{newJXRDC(), newJXRDC()}
+	lp := [2]jxrLP{newJXRLP(), newJXRLP()}
+	hp := [2]jxrHP{newJXRHP(), newJXRHP()}
+	flexTrim := packets[3].trim
+	for y := range height {
+		if err := ctx.Err(); err != nil {
+			return err
 		}
-		for y := range height {
-			for _, row := range rows {
-				if row != nil {
-					row.startRow()
+		rowOffset := (topEdge+y)*stride + leftEdge
+		for band := range min(3, count) {
+			for _, r := range rows[band] {
+				if r != nil {
+					r.startRow()
 				}
 			}
-			for x := range width {
+		}
+		for x := range width {
+			if x > 0 && x&63 == 0 {
 				if err := ctx.Err(); err != nil {
 					return err
 				}
-				for i, p := range planes {
-					if p == nil || band >= 4-int(p.plane.bands) {
-						continue
-					}
-					row := rows[i]
-					m := jxrMacroContext{at: (topEdge+y)*stride + leftEdge + x, firstColumn: x == 0, firstRow: y == 0, reset: x%16 == 0, adapt: x == width-1 || x%16 == 0, left: &row.left, top: &row.top[x], corner: &row.corner}
-					info := &p.info[m.at]
-					current := &row.current
-					switch band {
-					case 0:
-						err = p.readDC(&b, &dc[i], &q[i], m, &current.low, scratch[i])
-						if err == nil && count == 1 && p.plane.bands != 3 {
-							err = p.storeDCComponents(m.at, &q[i], scratch[i].dc)
-						}
-					case 1:
-						if q[i].lpCount > 1 && !q[i].useDC {
-							info.lpIndex = uint8(readJXRQPIndex(&b, q[i].lpCount))
-						}
-						err = p.readLP(&b, &lp[i], &q[i], m, &current.low, scratch[i])
-					case 2:
-						if q[i].useLP {
-							info.hpIndex = info.lpIndex
-						} else if q[i].hpCount > 1 {
-							info.hpIndex = uint8(readJXRQPIndex(&b, q[i].hpCount))
-						}
-						err = p.readHP(&b, &hp[i], m, false, 0, row.residual, current.pattern)
-						if err == nil && (p.plane.bands == 1 || p.plane.bands == 0 && count == 3) {
-							err = refineJXRHigh(&b, &p.plane, info.bits, 15, p.highMacro(m.at))
-							if err == nil {
-								err = p.finishHighComponents(m.at, &q[i], scratch[i].low)
-							}
-						}
-					case 3:
-						err = refineJXRHigh(&b, &p.plane, info.bits, packet.trim, p.highMacro(m.at))
-						if err == nil {
-							err = p.finishHighComponents(m.at, &q[i], scratch[i].low)
-						}
-					}
-					if err != nil {
+			}
+			for i, p := range planes {
+				if p == nil {
+					continue
+				}
+				r := rows[0][i]
+				m := jxrMacroContext{at: rowOffset + x, firstColumn: x == 0, firstRow: y == 0, reset: x%16 == 0, adapt: x == width-1 || x%16 == 0, left: &r.left, top: &r.top[x], corner: &r.corner}
+				current := &r.current
+				err := p.readDC(&bits[0], &dc[i], &q[i], m, &current.low, scratch[i])
+				if err == nil && count == 1 && p.plane.bands != 3 {
+					err = p.storeDCComponents(m.at, &q[i], scratch[i].dc)
+				}
+				if err != nil {
+					return err
+				}
+				if err := r.advance(x, current); err != nil {
+					return err
+				}
+			}
+		}
+		if count > 1 {
+			for x := range width {
+				if x > 0 && x&63 == 0 {
+					if err := ctx.Err(); err != nil {
 						return err
 					}
-					if err := row.advance(x, current); err != nil {
+				}
+				for i, p := range planes {
+					if p == nil || p.plane.bands >= 3 {
+						continue
+					}
+					r := rows[1][i]
+					m := jxrMacroContext{at: rowOffset + x, firstColumn: x == 0, firstRow: y == 0, reset: x%16 == 0, adapt: x == width-1 || x%16 == 0, left: &r.left, top: &r.top[x], corner: &r.corner}
+					info := &p.info[m.at]
+					if q[i].lpCount > 1 && !q[i].useDC {
+						info.lpIndex = uint8(readJXRQPIndex(&bits[1], q[i].lpCount))
+					}
+					current := &r.current
+					if err := p.readLP(&bits[1], &lp[i], &q[i], m, &current.low, scratch[i]); err != nil {
+						return err
+					}
+					if err := r.advance(x, current); err != nil {
 						return err
 					}
 				}
 			}
 		}
-		if packet.valid {
-			b.align(true)
-			if b.err != nil {
-				return b.err
+		if count > 2 {
+			for x := range width {
+				if x > 0 && x&63 == 0 {
+					if err := ctx.Err(); err != nil {
+						return err
+					}
+				}
+				for i, p := range planes {
+					if p == nil || p.plane.bands >= 2 {
+						continue
+					}
+					r := rows[2][i]
+					m := jxrMacroContext{at: rowOffset + x, firstColumn: x == 0, firstRow: y == 0, reset: x%16 == 0, adapt: x == width-1 || x%16 == 0, left: &r.left, top: &r.top[x], corner: &r.corner}
+					info := &p.info[m.at]
+					if q[i].useLP {
+						info.hpIndex = info.lpIndex
+					} else if q[i].hpCount > 1 {
+						info.hpIndex = uint8(readJXRQPIndex(&bits[2], q[i].hpCount))
+					}
+					current := &r.current
+					if err := p.readHP(&bits[2], &hp[i], m, false, 0, r.residual, current.pattern); err != nil {
+						return err
+					}
+					if count == 4 && p.plane.bands == 0 {
+						if err := refineJXRHigh(&bits[3], &p.plane, info.bits, flexTrim, p.highMacro(m.at)); err != nil {
+							return err
+						}
+						if err := p.finishHighComponents(m.at, &q[i], scratch[i].low); err != nil {
+							return err
+						}
+					} else if p.plane.bands == 1 || p.plane.bands == 0 && count == 3 {
+						if err := refineJXRHigh(&bits[2], &p.plane, info.bits, 15, p.highMacro(m.at)); err != nil {
+							return err
+						}
+						if err := p.finishHighComponents(m.at, &q[i], scratch[i].low); err != nil {
+							return err
+						}
+					}
+					if err := r.advance(x, current); err != nil {
+						return err
+					}
+				}
 			}
 		}
 	}
-	return nil
+	for band := range count {
+		if packets[band].valid {
+			bits[band].align(true)
+			if bits[band].err != nil {
+				return bits[band].err
+			}
+		}
+	}
+	return ctx.Err()
 }
 
 // readDC 读取并预测宏块DC，只有缺失低通频带时立即完成反量化
