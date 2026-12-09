@@ -382,7 +382,7 @@ func (d *Decoder) imageDecoderIndependent(ctx context.Context, index int, opts *
 		info := cloneInfo(d.info)
 		if opts == nil {
 			retained, input := d.retainedHeaderWork(), d.inputWork()
-			shared := uint64(cap(d.data)) + d.inputExtra
+			shared := d.dataWork() + d.inputExtra
 			parentExtra := retained
 			if input > shared {
 				parentExtra += input - shared
@@ -436,7 +436,7 @@ func (d *Decoder) imageDecoderIndependent(ctx context.Context, index int, opts *
 				return nil, err
 			}
 		}
-		selected := &Decoder{data: d.data, source: source, info: info, limits: limits, singleImage: true, inputExtra: d.inputExtra, legacyHighpassPrediction: legacyHighpass, keepOrientation: keepOrientation, warning: warning, diagnostics: diagnostics}
+		selected := &Decoder{data: d.data, borrowed: d.borrowed, source: source, info: info, limits: limits, singleImage: true, inputExtra: d.inputExtra, legacyHighpassPrediction: legacyHighpass, keepOrientation: keepOrientation, warning: warning, diagnostics: diagnostics}
 		selected.setWorkers(workers)
 		selected.setDecodeBand(band)
 		selected.bindInputContext(nil)
@@ -469,7 +469,7 @@ func (d *Decoder) parseDirectoryDecoderWithOptions(ctx context.Context, director
 			return nil, &LimitError{Resource: "JPEG XR retained first image memory", Limit: limits.MaxMemoryBytes, Required: jxrSaturatedAdd(input, retained)}
 		}
 		parserLimit = limits.MaxMemoryBytes - input - retained
-		parentExtra = retained + (input - uint64(cap(d.data)))
+		parentExtra = retained + (input - d.dataWork())
 	} else {
 		resolved, optWarning, err := parseJXRDecodeOptions(opts)
 		if err != nil {
@@ -487,10 +487,10 @@ func (d *Decoder) parseDirectoryDecoderWithOptions(ctx context.Context, director
 		if d.fileInput == nil && uint64(len(d.data)) > limits.MaxInputBytes {
 			return nil, &LimitError{Resource: "max input bytes", Limit: limits.MaxInputBytes, Required: uint64(len(d.data)), Detail: "input byte budget"}
 		}
-		if uint64(cap(d.data)) >= limits.MaxMemoryBytes {
-			return nil, &LimitError{Resource: "max memory bytes", Limit: limits.MaxMemoryBytes, Required: jxrSaturatedAdd(uint64(cap(d.data)), 1), Detail: "decoder retained input memory"}
+		if d.dataWork() >= limits.MaxMemoryBytes {
+			return nil, &LimitError{Resource: "max memory bytes", Limit: limits.MaxMemoryBytes, Required: jxrSaturatedAdd(d.dataWork(), 1), Detail: "decoder retained input memory"}
 		}
-		parserLimit = limits.MaxMemoryBytes - uint64(cap(d.data))
+		parserLimit = limits.MaxMemoryBytes - d.dataWork()
 	}
 	parser := jxrParser{ctx: ctx, limit: parserLimit, legacyHighpassPrediction: legacyHighpass, warning: warning}
 	if d.fileInput != nil {
@@ -525,7 +525,7 @@ func (d *Decoder) parseDirectoryDecoderWithOptions(ctx context.Context, director
 	if d.fileInput != nil {
 		extra += uint64(cap(container.profile)) + uint64(cap(container.xmp)) + uint64(cap(container.iptc))
 	}
-	selected := &Decoder{data: d.data, source: source, info: info, limits: limits, singleImage: independent, fileInput: fileInput, inputExtra: extra, legacyHighpassPrediction: legacyHighpass, keepOrientation: keepOrientation, warning: warning, diagnostics: parser.diagnostics}
+	selected := &Decoder{data: d.data, borrowed: d.borrowed, source: source, info: info, limits: limits, singleImage: independent, fileInput: fileInput, inputExtra: extra, legacyHighpassPrediction: legacyHighpass, keepOrientation: keepOrientation, warning: warning, diagnostics: parser.diagnostics}
 	selected.setWorkers(workers)
 	selected.setDecodeBand(band)
 	selected.bindInputContext(nil)

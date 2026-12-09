@@ -1011,11 +1011,13 @@ func newJXRHalfReducedRows(ctx context.Context, data []byte, source *jxrStream, 
 	}
 	rows, err := newJXRReconstructedRows(ctx, source, reader, base)
 	if err != nil {
+		releaseJXRRowReader(reader)
 		return nil, err
 	}
 	ok := false
 	defer func() {
 		if !ok {
+			releaseJXRRowReader(reader)
 			rows.release()
 		}
 	}()
@@ -1072,9 +1074,10 @@ func newJXRHalfReducedRows(ctx context.Context, data []byte, source *jxrStream, 
 	return r, nil
 }
 
-// release 归还半尺寸缩减行游标持有的池化系数缓冲
+// release 归还半尺寸缩减行游标持有的池化系数与熵读取器缓冲
 func (r *jxrReducedRows) release() {
 	if r != nil && r.half != nil {
+		releaseJXRRowReader(r.half.reader)
 		r.half.release()
 	}
 }

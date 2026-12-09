@@ -19,6 +19,24 @@ import (
 	"fmt"
 	"image"
 	"io"
+	"sync"
+)
+
+// jxrSingleRow与jxrTripleRow保存只读单行和三行宏块端点切片，避免逐行切片堆逃逸
+var (
+	jxrSingleRow = [2]uint32{0, 1}
+	jxrTripleRow = [2]uint32{0, 3}
+)
+
+// jxrSpatialRowsPool等变量复用高频行解码状态与工作区结构体
+var (
+	jxrSpatialRowsPool       sync.Pool
+	jxrFrequencyRowsPool     sync.Pool
+	jxrInverseRowsPool       sync.Pool
+	jxrReconstructedRowsPool sync.Pool
+	jxrUpsampleRowsPool      sync.Pool
+	jxrTileRowsPool          sync.Pool
+	jxrRegionRowOutputPool   sync.Pool
 )
 
 // RasterStripWriter 同步消费按编码宏块行产生的原生行带，region为完整显示位置，source为零起点只读临时图像
@@ -32,6 +50,8 @@ type jxrStripRowOutput struct {
 	write      RasterStripWriter
 	cache      *Raster
 	view       Raster
+	compBuf    [8]ComponentInfo
+	planeBuf   [8]imageComponents
 	components []ComponentInfo
 	planes     []imageComponents
 	alpha      *jxrStripAlphaRows
@@ -59,6 +79,8 @@ type jxrStripPlan struct {
 type jxrSpatialRows struct {
 	bits       jxrBits
 	quant      [2]jxrTileQuant
+	quantBuf   [2][12]uint8
+	quantList  [2][2][]uint8
 	rows       [2]*jxrTileRow
 	scratch    [2]*jxrDecodedMacro
 	dc         [2]jxrDC
@@ -70,12 +92,15 @@ type jxrSpatialRows struct {
 	next       int
 	trim       uint8
 	decodeBand Band
+	pooled     bool
 }
 
 // jxrFrequencyRows 持有各频带连续位位置、独立预测行及共享的当前行系数工作，不保留整块系数
 type jxrFrequencyRows struct {
 	bits      [4]jxrBits
 	quant     [2]jxrTileQuant
+	quantBuf  [2][12]uint8
+	quantList [2][2][]uint8
 	rows      [3][2]*jxrTileRow
 	scratch   [2]*jxrDecodedMacro
 	dc        [2]jxrDC
@@ -89,6 +114,7 @@ type jxrFrequencyRows struct {
 	count     int
 	trim      uint8
 	flexValid bool
+	pooled    bool
 }
 
 // jxrReconstructedRow 定义只读消费已完成两级逆变换及重叠滤波宏块行的回调函数类型
@@ -99,10 +125,12 @@ type jxrReconstructedRows struct {
 	reader   jxrCoefficientRows
 	raw      jxrCoefficientImage
 	pipeline *jxrInverseRows
+	views    [17]jxrComponentView
 	height   int
 	read     int
 	nextRow  int
 	flushed  bool
+	pooled   bool
 }
 
 // jxrInverseRows 保留首级系数、二级样本及独立工作窗口各三行，避免后滤波覆盖下一行所需的原始邻域
@@ -114,6 +142,7 @@ type jxrInverseRows struct {
 	width   int
 	height  int
 	rowEnds [2]uint32
+	pooled  bool
 }
 
 // jxrTileRows 按原分块行组合各列独立熵状态，少列复用固定描述容量，完整网格仅按当前列数分配
@@ -128,6 +157,7 @@ type jxrTileRows struct {
 	next      int
 	tileRow   int
 	activeRow int
+	pooled    bool
 }
 
 // jxrUpsampleRows 保存最多三行已完成后滤波的原生样本，垂直插值不会读取仍待后滤波的邻行
@@ -137,6 +167,7 @@ type jxrUpsampleRows struct {
 	width  int
 	height int
 	count  int
+	pooled bool
 }
 
 // jxrSampleRowOutput 以具体目标描述分派最终样本，避免Interface调用使每行临时分量视图逃逸到堆
@@ -639,8 +670,10 @@ func (d *Decoder) decodeRowsFullParallel(ctx context.Context, target *Raster, pl
 		var valStorage [8]int64
 		var codeStorage [8]uint32
 		values, components := valStorage[:], codeStorage[:]
+		var pixelPool *jxrPixelScratch
 		if channels > len(values) {
-			values, components = make([]int64, channels), make([]uint32, channels)
+			values, components, pixelPool = getJXRPixelScratch(channels)
+			defer putJXRPixelScratch(pixelPool)
 		} else {
 			values, components = values[:channels], components[:channels]
 		}
@@ -850,12 +883,29 @@ func (d *Decoder) walkStrips(ctx context.Context, write RasterStripWriter, plan 
 	source := &d.source
 	s := &source.primary
 	h := &s.header
-	cache, err := newRasterContext(ctx, plan.info, Limits{MaxPixels: d.limits.MaxPixels, MaxMemoryBytes: plan.cacheWork})
+	cache, err := acquireJXRStripCache(ctx, plan.info, Limits{MaxPixels: d.limits.MaxPixels, MaxMemoryBytes: plan.cacheWork})
 	if err != nil {
 		return err
 	}
+	defer cache.release()
 	channels := max(3, s.primary.channels, source.container.format.channels)
-	output := jxrStripRowOutput{write: write, cache: cache, components: make([]ComponentInfo, len(plan.info.Components)), planes: make([]imageComponents, len(plan.info.Components)), output: jxrRegionRowOutput{source: source, width: int(h.width), height: int(h.height), transform: uint8(source.container.transform), values: make([]int64, channels), codes: make([]uint32, channels)}}
+	compCount := len(plan.info.Components)
+	output := jxrStripRowOutput{write: write, cache: &cache.raster, output: jxrRegionRowOutput{source: source, width: int(h.width), height: int(h.height), transform: uint8(source.container.transform)}}
+	if compCount <= len(output.compBuf) {
+		output.components = output.compBuf[:compCount]
+		output.planes = output.planeBuf[:compCount]
+	} else {
+		output.components = make([]ComponentInfo, compCount)
+		output.planes = make([]imageComponents, compCount)
+	}
+	if channels <= len(output.output.valueBuf) {
+		output.output.values = output.output.valueBuf[:channels]
+		output.output.codes = output.output.codeBuf[:channels]
+	} else {
+		var pixelPool *jxrPixelScratch
+		output.output.values, output.output.codes, pixelPool = getJXRPixelScratch(channels)
+		defer putJXRPixelScratch(pixelPool)
+	}
 	if source.alpha != nil {
 		primary := *source
 		primary.alpha = nil
@@ -868,11 +918,13 @@ func (d *Decoder) walkStrips(ctx context.Context, write RasterStripWriter, plan 
 	if err != nil {
 		return err
 	}
+	defer releaseJXRRowReader(reader)
 	if source.alpha != nil {
 		alphaReader, err := newJXRStreamRows(ctx, source.container.alpha, source.alpha, plan.alphaWork)
 		if err != nil {
 			return err
 		}
+		defer releaseJXRRowReader(alphaReader)
 		rows, err := newJXRReconstructedRows(ctx, source.alpha, alphaReader, plan.alphaWork)
 		if err != nil {
 			return err
@@ -909,6 +961,19 @@ func (d *Decoder) walkStrips(ctx context.Context, write RasterStripWriter, plan 
 		}
 	}
 	return ctx.Err()
+}
+
+// releaseJXRRowReader 归还已知具体行读取器持有的全部池化工作区与预测行缓冲
+// 入参: reader 连续宏块行读取器
+func releaseJXRRowReader(reader jxrCoefficientRows) {
+	switch r := reader.(type) {
+	case *jxrSpatialRows:
+		r.release()
+	case *jxrFrequencyRows:
+		r.release()
+	case *jxrTileRows:
+		r.release()
+	}
 }
 
 // newJXRStreamRows 根据完整流几何选择单块或跨块熵状态，单块构造会读取有效初始包头
@@ -1078,13 +1143,31 @@ func newJXRSpatialRows(ctx context.Context, data []byte, s *jxrStream, tile int,
 	}
 	columns := len(s.header.columns) - 1
 	x, y := tile%columns, tile/columns
-	r := &jxrSpatialRows{bits: jxrPacketReader(data, s, tile), width: int(s.header.columns[x+1] - s.header.columns[x]), height: int(s.header.rows[y+1] - s.header.rows[y]), decodeBand: s.decodeBand}
-	r.quant[0] = newJXRTileQuant(&s.primary)
+	var r *jxrSpatialRows
+	if cached := jxrSpatialRowsPool.Get(); cached != nil {
+		r = cached.(*jxrSpatialRows)
+	} else {
+		r = &jxrSpatialRows{}
+	}
+	r.bits = jxrPacketReader(data, s, tile)
+	r.rows = [2]*jxrTileRow{}
+	r.scratch = [2]*jxrDecodedMacro{}
+	r.channels = [2]int{}
+	r.width = int(s.header.columns[x+1] - s.header.columns[x])
+	r.height = int(s.header.rows[y+1] - s.header.rows[y])
+	r.next = 0
+	r.trim = 0
+	r.decodeBand = s.decodeBand
+	r.pooled = true
+	r.quant[0].initWithStorage(&s.primary, r.quantBuf[0][:], r.quantList[0][:])
 	if s.alpha != nil {
-		r.quant[1] = newJXRTileQuant(s.alpha)
+		r.quant[1].initWithStorage(s.alpha, r.quantBuf[1][:], r.quantList[1][:])
+	} else {
+		r.quant[1] = jxrTileQuant{}
 	}
 	packet, err := readJXRPacket(&r.bits, s, -1, &r.quant)
 	if err != nil {
+		r.release()
 		return nil, err
 	}
 	r.trim = packet.trim
@@ -1093,17 +1176,40 @@ func newJXRSpatialRows(ctx context.Context, data []byte, s *jxrStream, tile int,
 			continue
 		}
 		r.channels[i] = p.channels
-		r.rows[i], err = newJXRTileRow(ctx, r.width, p.channels, maximum)
+		r.rows[i], err = getJXRTileRow(ctx, r.width, p.channels, maximum)
 		if err != nil {
+			r.release()
 			return nil, err
 		}
-		r.scratch[i], err = newJXRDecodedMacro(ctx, p.channels, maximum)
+		r.scratch[i], err = getJXRDecodedMacro(ctx, p.channels, maximum)
 		if err != nil {
+			r.release()
 			return nil, err
 		}
 		r.dc[i], r.lp[i], r.hp[i] = newJXRDC(), newJXRLP(), newJXRHP()
 	}
 	return r, nil
+}
+
+// release 归还空间行读取器持有的池化预测行、宏块工作区及结构体本身
+func (r *jxrSpatialRows) release() {
+	if r == nil {
+		return
+	}
+	pooled := r.pooled
+	for i := range r.rows {
+		putJXRTileRow(r.rows[i])
+		putJXRDecodedMacro(r.scratch[i])
+	}
+	r.bits = jxrBits{}
+	r.quant = [2]jxrTileQuant{}
+	r.quantList = [2][2][]uint8{}
+	r.rows = [2]*jxrTileRow{}
+	r.scratch = [2]*jxrDecodedMacro{}
+	r.pooled = false
+	if pooled {
+		jxrSpatialRowsPool.Put(r)
+	}
 }
 
 // readRow 按原包顺序读取一宏块行，保留未反量化预测值并覆盖调用方指定的系数行
@@ -1258,13 +1364,33 @@ func newJXRFrequencyRows(ctx context.Context, data []byte, s *jxrStream, tile in
 	count := min(streamCount, 4-int(s.decodeBand))
 	columns := len(s.header.columns) - 1
 	x, y := tile%columns, tile/columns
-	r := &jxrFrequencyRows{width: int(s.header.columns[x+1] - s.header.columns[x]), height: int(s.header.rows[y+1] - s.header.rows[y]), count: count}
-	r.quant[0] = newJXRTileQuant(&s.primary)
+	var r *jxrFrequencyRows
+	if cached := jxrFrequencyRowsPool.Get(); cached != nil {
+		r = cached.(*jxrFrequencyRows)
+	} else {
+		r = &jxrFrequencyRows{}
+	}
+	r.bits = [4]jxrBits{}
+	r.rows = [3][2]*jxrTileRow{}
+	r.scratch = [2]*jxrDecodedMacro{}
+	r.channels = [2]int{}
+	r.bands = [2]uint8{}
+	r.width = int(s.header.columns[x+1] - s.header.columns[x])
+	r.height = int(s.header.rows[y+1] - s.header.rows[y])
+	r.next = 0
+	r.count = count
+	r.trim = 0
+	r.flexValid = false
+	r.pooled = true
+	r.quant[0].initWithStorage(&s.primary, r.quantBuf[0][:], r.quantList[0][:])
 	if s.alpha != nil {
-		r.quant[1] = newJXRTileQuant(s.alpha)
+		r.quant[1].initWithStorage(s.alpha, r.quantBuf[1][:], r.quantList[1][:])
+	} else {
+		r.quant[1] = jxrTileQuant{}
 	}
 	for band := range count {
 		if err := ctx.Err(); err != nil {
+			r.release()
 			return nil, err
 		}
 		packetIndex := tile*streamCount + band
@@ -1278,6 +1404,7 @@ func newJXRFrequencyRows(ctx context.Context, data []byte, s *jxrStream, tile in
 		}
 		packet, err := readJXRPacket(&r.bits[band], s, band, &r.quant)
 		if err != nil {
+			r.release()
 			return nil, err
 		}
 		if band == 3 {
@@ -1295,19 +1422,50 @@ func newJXRFrequencyRows(ctx context.Context, data []byte, s *jxrStream, tile in
 		r.bands[i] = p.bands
 		for band := range min(3, min(count, 4-int(p.bands))) {
 			var err error
-			r.rows[band][i], err = newJXRTileRow(ctx, r.width, p.channels, maximum)
+			r.rows[band][i], err = getJXRTileRow(ctx, r.width, p.channels, maximum)
 			if err != nil {
+				r.release()
 				return nil, err
 			}
 		}
 		var err error
-		r.scratch[i], err = newJXRDecodedMacro(ctx, p.channels, maximum)
+		r.scratch[i], err = getJXRDecodedMacro(ctx, p.channels, maximum)
 		if err != nil {
+			r.release()
 			return nil, err
 		}
 		r.dc[i], r.lp[i], r.hp[i] = newJXRDC(), newJXRLP(), newJXRHP()
 	}
-	return r, ctx.Err()
+	if err := ctx.Err(); err != nil {
+		r.release()
+		return nil, err
+	}
+	return r, nil
+}
+
+// release 归还频率行读取器持有的全部频带预测行、宏块工作区及结构体本身
+func (r *jxrFrequencyRows) release() {
+	if r == nil {
+		return
+	}
+	pooled := r.pooled
+	for band := range r.rows {
+		for i := range r.rows[band] {
+			putJXRTileRow(r.rows[band][i])
+		}
+	}
+	for i := range r.scratch {
+		putJXRDecodedMacro(r.scratch[i])
+	}
+	r.bits = [4]jxrBits{}
+	r.quant = [2]jxrTileQuant{}
+	r.quantList = [2][2][]uint8{}
+	r.rows = [3][2]*jxrTileRow{}
+	r.scratch = [2]*jxrDecodedMacro{}
+	r.pooled = false
+	if pooled {
+		jxrFrequencyRowsPool.Put(r)
+	}
 }
 
 // readRow 依次恢复当前宏块行的各频带，各频带预测缓存不与其他频带或反变换后的目标混用
@@ -1436,16 +1594,15 @@ func walkJXRReconstructedRows(ctx context.Context, s *jxrStream, reader jxrCoeff
 		return err
 	}
 	defer rows.release()
-	var storage [17]jxrComponentView
 	for rows.nextRow < rows.height {
 		row, macroY, err := rows.next(ctx)
 		if err != nil {
 			return err
 		}
-		views := row.primary.componentViewsStorage(&row.header, true, storage[:16:16])
+		views := row.primary.componentViewsStorage(&row.header, true, rows.views[:16:16])
 		var alpha *jxrComponentView
 		if row.alpha != nil {
-			alphaViews := row.alpha.componentViewsStorage(&row.header, true, storage[16:17:17])
+			alphaViews := row.alpha.componentViewsStorage(&row.header, true, rows.views[16:17:17])
 			alpha = &alphaViews[0]
 		}
 		if err := emit(ctx, &row.header, views, alpha, macroY); err != nil {
@@ -1469,17 +1626,24 @@ func newJXRReconstructedRows(ctx context.Context, s *jxrStream, reader jxrCoeffi
 		return nil, fmt.Errorf("%w: JPEG XR reconstructed row cursor memory", ErrLimit)
 	}
 	frame := jxrRowReconstructionStream(s)
-	r := &jxrReconstructedRows{reader: reader, height: int(frame.header.rows[1])}
+	var r *jxrReconstructedRows
+	if cached := jxrReconstructedRowsPool.Get(); cached != nil {
+		r = cached.(*jxrReconstructedRows)
+	} else {
+		r = &jxrReconstructedRows{}
+	}
+	*r = jxrReconstructedRows{reader: reader, height: int(frame.header.rows[1]), pooled: true}
 	if s.header.overlap != 0 {
 		pipeline, err := newJXRInverseRows(ctx, &frame, maximum)
 		if err != nil {
+			r.release()
 			return nil, err
 		}
 		pipeline.header = s.header
 		r.pipeline = pipeline
 	} else {
 		h := frame.header
-		h.height, h.top, h.bottom, h.rows = 16, 0, 0, []uint32{0, 1}
+		h.height, h.top, h.bottom, h.rows = 16, 0, 0, jxrSingleRow[:]
 		r.raw = jxrCoefficientImage{header: h, primary: newPooledJXRCoefficients(&s.primary, int(h.columns[1]), h.longWord)}
 		if s.alpha != nil {
 			alpha := newPooledJXRCoefficients(s.alpha, int(h.columns[1]), h.longWord)
@@ -1493,16 +1657,21 @@ func newJXRReconstructedRows(ctx context.Context, s *jxrStream, reader jxrCoeffi
 	return r, nil
 }
 
-// release 归还行重建游标持有的全部池化系数缓冲
+// release 归还行重建游标持有的全部池化系数缓冲及结构体本身
 func (r *jxrReconstructedRows) release() {
 	if r == nil {
 		return
 	}
+	pooled := r.pooled
 	if r.pipeline != nil {
 		r.pipeline.release()
-		return
+	} else {
+		r.raw.release()
 	}
-	r.raw.release()
+	*r = jxrReconstructedRows{}
+	if pooled {
+		jxrReconstructedRowsPool.Put(r)
+	}
 }
 
 // next 推进到下一最终行，借用结果仅在下次推进前有效，最后两行只执行一次真实末边界刷新
@@ -1602,9 +1771,15 @@ func newJXRInverseRows(ctx context.Context, s *jxrStream, maximum uint64) (*jxrI
 	if s.header.overlap < 1 || s.header.overlap > 2 {
 		return nil, fmt.Errorf("%w: JPEG XR inverse row overlap format", ErrUnsupported)
 	}
-	r := &jxrInverseRows{header: s.header, width: int(s.header.columns[1]), height: int(s.header.rows[1])}
+	var r *jxrInverseRows
+	if cached := jxrInverseRowsPool.Get(); cached != nil {
+		r = cached.(*jxrInverseRows)
+	} else {
+		r = &jxrInverseRows{}
+	}
+	*r = jxrInverseRows{header: s.header, width: int(s.header.columns[1]), height: int(s.header.rows[1]), pooled: true}
 	h := s.header
-	h.height, h.top, h.bottom, h.rows = 48, 0, 0, []uint32{0, 3}
+	h.height, h.top, h.bottom, h.rows = 48, 0, 0, jxrTripleRow[:]
 	for _, buffer := range []*jxrCoefficientImage{&r.raw, &r.samples, &r.work} {
 		if err := ctx.Err(); err != nil {
 			r.release()
@@ -1624,14 +1799,19 @@ func newJXRInverseRows(ctx context.Context, s *jxrStream, maximum uint64) (*jxrI
 	return r, nil
 }
 
-// release 归还三组重叠邻行缓冲持有的池化系数切片
+// release 归还三组重叠邻行缓冲持有的池化系数切片及结构体本身
 func (r *jxrInverseRows) release() {
 	if r == nil {
 		return
 	}
+	pooled := r.pooled
 	r.raw.release()
 	r.samples.release()
 	r.work.release()
+	*r = jxrInverseRows{}
+	if pooled {
+		jxrInverseRowsPool.Put(r)
+	}
 }
 
 // jxrCoefficientRow 建立已预算系数的连续行视图，变换只触及该行而不改相邻预测缓存
@@ -1639,7 +1819,7 @@ func (r *jxrInverseRows) release() {
 // 返回: jxrCoefficients 共享存储的行视图
 func jxrCoefficientRow(source *jxrCoefficients, first, count int) jxrCoefficients {
 	row := *source
-	row.lowPool, row.highPool = nil, nil
+	row.lowPool, row.highPool, row.infoPool = nil, nil, nil
 	low, high := source.plane.channels*16, source.plane.channels*256
 	row.low = source.low[first*low : (first+count)*low]
 	row.high = source.high[first*high : (first+count)*high]
@@ -1655,7 +1835,7 @@ func (r *jxrInverseRows) inverseFirst(ctx context.Context, row int) error {
 		return fmt.Errorf("%w: JPEG XR inverse first row", ErrInvalid)
 	}
 	h := r.raw.header
-	h.height, h.rows = 16, []uint32{0, 1}
+	h.height, h.rows = 16, jxrSingleRow[:]
 	for _, plane := range [2]*jxrCoefficients{&r.raw.primary, r.raw.alpha} {
 		if plane != nil {
 			view := jxrCoefficientRow(plane, (row%3)*r.width, r.width)
@@ -1820,7 +2000,7 @@ func (r *jxrInverseRows) inverseSecond(ctx context.Context, row int) error {
 		original := jxrCoefficientRow(raw, (row%3)*r.width, r.width)
 		view.high, view.info = original.high, original.info
 		rowHeader := h
-		rowHeader.height, rowHeader.rows = 16, []uint32{0, 1}
+		rowHeader.height, rowHeader.rows = 16, jxrSingleRow[:]
 		target := [2]*jxrCoefficients{&r.samples.primary, r.samples.alpha}[i]
 		stride := r.width * plane.plane.channels * 256
 		dstHigh := target.high[(row%3)*stride : (row%3+1)*stride]
@@ -1998,13 +2178,34 @@ func newJXRTileRows(ctx context.Context, data []byte, s *jxrStream, maximum uint
 	if jxrTileRowsWork(s) > min(maximum, uint64(^uint(0)>>1)) {
 		return nil, fmt.Errorf("%w: JPEG XR tile row memory", ErrLimit)
 	}
-	r := &jxrTileRows{source: *s, data: data, maximum: maximum, width: int(s.header.columns[len(s.header.columns)-1]), height: int(s.header.rows[len(s.header.rows)-1]), activeRow: -1}
+	var r *jxrTileRows
+	if cached := jxrTileRowsPool.Get(); cached != nil {
+		r = cached.(*jxrTileRows)
+	} else {
+		r = &jxrTileRows{}
+	}
+	*r = jxrTileRows{source: *s, data: data, maximum: maximum, width: int(s.header.columns[len(s.header.columns)-1]), height: int(s.header.rows[len(s.header.rows)-1]), activeRow: -1, pooled: true}
 	columns := len(s.header.columns) - 1
 	r.readers = r.storage[:min(columns, len(r.storage))]
 	if columns > len(r.storage) {
 		r.readers = make([]jxrCoefficientRows, columns)
 	}
 	return r, nil
+}
+
+// release 归还跨列分块行读取器当前持有的各列熵状态及结构体本身
+func (r *jxrTileRows) release() {
+	if r == nil {
+		return
+	}
+	pooled := r.pooled
+	for index := range r.readers {
+		releaseJXRRowReader(r.readers[index])
+	}
+	*r = jxrTileRows{}
+	if pooled {
+		jxrTileRowsPool.Put(r)
+	}
 }
 
 // readRow 保持每个原始分块内的行和频带顺序，将各列系数写入同一连续目标行的独立区间
@@ -2031,6 +2232,9 @@ func (r *jxrTileRows) readRow(ctx context.Context, target *jxrCoefficientImage, 
 	}
 	columns := len(r.source.header.columns) - 1
 	if r.activeRow != r.tileRow {
+		for index := range r.readers {
+			releaseJXRRowReader(r.readers[index])
+		}
 		clear(r.readers)
 		for column := range columns {
 			local := r.source
@@ -2153,7 +2357,13 @@ func newJXRUpsampleRows(ctx context.Context, s *jxrStream, maximum uint64) (*jxr
 	if work > min(maximum, uint64(^uint(0)>>1)) {
 		return nil, fmt.Errorf("%w: JPEG XR vertical sample row memory", ErrLimit)
 	}
-	r := &jxrUpsampleRows{width: int(s.header.columns[1]), height: int(s.header.rows[1])}
+	var r *jxrUpsampleRows
+	if cached := jxrUpsampleRowsPool.Get(); cached != nil {
+		r = cached.(*jxrUpsampleRows)
+	} else {
+		r = &jxrUpsampleRows{}
+	}
+	*r = jxrUpsampleRows{width: int(s.header.columns[1]), height: int(s.header.rows[1]), pooled: true}
 	r.rows[1] = 3
 	r.image.header = s.header
 	r.image.header.height, r.image.header.top, r.image.header.bottom = 48, 0, 0
@@ -2171,12 +2381,17 @@ func newJXRUpsampleRows(ctx context.Context, s *jxrStream, maximum uint64) (*jxr
 	return r, nil
 }
 
-// release 归还上采样三行样本缓存持有的池化存储
+// release 归还上采样三行样本缓存持有的池化存储及结构体本身
 func (r *jxrUpsampleRows) release() {
 	if r == nil {
 		return
 	}
+	pooled := r.pooled
 	r.image.release()
+	*r = jxrUpsampleRows{}
+	if pooled {
+		jxrUpsampleRowsPool.Put(r)
+	}
 }
 
 // accept 按三槽环形下标保存连续最终样本行并在下一行已完成时输出前一行，避免每行搬移已缓存邻行
@@ -2283,32 +2498,49 @@ func (d *Decoder) decodeUncompressedStripsLocked(ctx context.Context, write Rast
 	if rowWork > uint64(^uint(0)>>1) {
 		return &LimitError{Resource: "max memory bytes", Limit: uint64(^uint(0) >> 1), Required: rowWork, Detail: "uncompressed strip row capacity"}
 	}
-	cache, err := newRasterContext(ctx, firstInfo, Limits{MaxPixels: d.limits.MaxPixels, MaxMemoryBytes: stripWork})
+	cache, err := acquireJXRStripCache(ctx, firstInfo, Limits{MaxPixels: d.limits.MaxPixels, MaxMemoryBytes: stripWork})
 	if err != nil {
 		return err
 	}
-	rowBuf := make([]byte, int(layout.rowBytes))
+	defer cache.release()
+	rowBuf, rowPool := getJXRByteBuf(int(layout.rowBytes))
+	defer putJXRByteBuf(rowPool)
 	var alphaBuf []byte
+	var alphaPool *jxrByteBuf
 	if !layout.planar && layout.separateAlpha {
-		alphaBuf = make([]byte, int(layout.alphaRowBytes))
+		alphaBuf, alphaPool = getJXRByteBuf(int(layout.alphaRowBytes))
+		defer putJXRByteBuf(alphaPool)
 	}
-	view := Raster{planes: make([]imageComponents, len(cache.planes))}
-	viewComponents := make([]ComponentInfo, len(cache.info.Components))
+	var planeStorage [8]imageComponents
+	var compStorage [8]ComponentInfo
+	viewPlanes := planeStorage[:]
+	if len(cache.raster.planes) > len(viewPlanes) {
+		viewPlanes = make([]imageComponents, len(cache.raster.planes))
+	} else {
+		viewPlanes = viewPlanes[:len(cache.raster.planes)]
+	}
+	viewComponents := compStorage[:]
+	if len(cache.raster.info.Components) > len(viewComponents) {
+		viewComponents = make([]ComponentInfo, len(cache.raster.info.Components))
+	} else {
+		viewComponents = viewComponents[:len(cache.raster.info.Components)]
+	}
+	view := Raster{planes: viewPlanes}
 	for y0 := 0; y0 < codedH; y0 += 16 {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
 		y1 := min(y0+16, codedH)
 		dispRect := jxrRegionPosition(image.Rect(0, y0, codedW, y1), codedW, codedH, transform)
-		copy(viewComponents, cache.info.Components)
-		view.info = cache.info
+		copy(viewComponents, cache.raster.info.Components)
+		view.info = cache.raster.info
 		view.info.Bounds = image.Rect(0, 0, dispRect.Dx(), dispRect.Dy())
 		view.info.Components = viewComponents
 		for ci := range view.planes {
 			comp := &viewComponents[ci]
 			comp.Bounds = image.Rect(0, 0, dispRect.Dx()/int(comp.XStep), dispRect.Dy()/int(comp.YStep))
 			count := comp.Bounds.Dx() * comp.Bounds.Dy()
-			plane := cache.planes[ci]
+			plane := cache.raster.planes[ci]
 			plane.bounds = comp.Bounds
 			if plane.words != nil {
 				plane.words = plane.words[:count]

@@ -17,7 +17,21 @@ package jxrgo
 import (
 	"context"
 	"fmt"
+	"sync"
 )
+
+// jxrTileRowMinShift 等常量定义预测行有界分桶池的容量范围与桶数
+const (
+	jxrTileRowMinShift     = 5
+	jxrTileRowMaxShift     = 14
+	jxrTileRowBuckets      = jxrTileRowMaxShift - jxrTileRowMinShift + 1
+	jxrPoolMaxTileWidth    = 1024
+	jxrPoolMaxTileChannels = 16
+	jxrPoolMaxTileSlots    = 1 << jxrTileRowMaxShift
+)
+
+// jxrTileRowPools 按预测槽位数的二的幂次分桶复用解码侧宏块预测行缓冲
+var jxrTileRowPools [jxrTileRowBuckets]sync.Pool
 
 // jxrPrediction 保存反量化前的一项DC及六项低通预测系数和量化索引
 type jxrPrediction struct {
@@ -32,6 +46,10 @@ type jxrTileRow struct {
 	corner   jxrTileNeighbor
 	current  jxrTileNeighbor
 	residual []uint16
+	storage  [][7]int64
+	patterns []uint16
+	bucket   int
+	pooled   bool
 }
 
 // jxrEncodedMacro 保存供熵编码使用的宏块残差、相邻预测缓存及高通扫描方向
@@ -382,6 +400,98 @@ func jxrPredictionRowWork(width uint64, channels int) uint64 {
 		return ^uint64(0)
 	}
 	return work + (width+3)*size
+}
+
+// getJXRTileRow 在预算校验通过后优先从有界分桶池复用清零预测行，超出容量上限时直接分配
+// 入参: ctx Context, width 宏块宽度, channels 分量数, maximum 新行存储上限
+// 返回: *jxrTileRow 预测行, error 参数、资源或取消错误
+func getJXRTileRow(ctx context.Context, width, channels int, maximum uint64) (*jxrTileRow, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if width < 1 || channels < 1 || channels > rasterMaxComponents {
+		return nil, fmt.Errorf("%w: JPEG XR prediction row dimensions", ErrInvalid)
+	}
+	work := jxrPredictionRowWork(uint64(width), channels)
+	if work > maximum || work > uint64(^uint(0)>>1) {
+		return nil, fmt.Errorf("%w: JPEG XR prediction row memory", ErrLimit)
+	}
+	slots := (width + 3) * channels
+	patternSlots := (width + 4) * channels
+	bucket := -1
+	if width <= jxrPoolMaxTileWidth && channels <= jxrPoolMaxTileChannels {
+		bucket = jxrPow2Bucket(slots, jxrTileRowMinShift, jxrTileRowMaxShift)
+	}
+	if bucket < 0 {
+		return newJXRTileRow(ctx, width, channels, maximum)
+	}
+	var row *jxrTileRow
+	if cached := jxrTileRowPools[bucket].Get(); cached != nil {
+		row = cached.(*jxrTileRow)
+	} else {
+		row = &jxrTileRow{bucket: bucket}
+	}
+	row.pooled = true
+	row.bucket = bucket
+	bucketSlots := 1 << (jxrTileRowMinShift + bucket)
+	if cap(row.top) < width {
+		row.top = make([]jxrTileNeighbor, width)
+	} else {
+		row.top = row.top[:width]
+	}
+	if cap(row.storage) < slots {
+		row.storage = make([][7]int64, max(slots, bucketSlots))
+	} else {
+		row.storage = row.storage[:cap(row.storage)]
+		clear(row.storage[:slots])
+	}
+	if cap(row.patterns) < patternSlots {
+		row.patterns = make([]uint16, max(patternSlots, bucketSlots+channels))
+	} else {
+		row.patterns = row.patterns[:cap(row.patterns)]
+		clear(row.patterns[:patternSlots])
+	}
+	storage, patterns := row.storage[:slots], row.patterns[:patternSlots]
+	row.residual = patterns[slots:patternSlots:patternSlots]
+	for n := range width + 3 {
+		if n&1023 == 0 {
+			if err := ctx.Err(); err != nil {
+				putJXRTileRow(row)
+				return nil, err
+			}
+		}
+		cache := &row.current
+		if n < width {
+			cache = &row.top[n]
+		} else if n == width {
+			cache = &row.left
+		} else if n == width+1 {
+			cache = &row.corner
+		}
+		cache.low.values = storage[n*channels : (n+1)*channels : (n+1)*channels]
+		cache.low.index = 0
+		cache.pattern = patterns[n*channels : (n+1)*channels : (n+1)*channels]
+	}
+	if err := ctx.Err(); err != nil {
+		putJXRTileRow(row)
+		return nil, err
+	}
+	return row, nil
+}
+
+// putJXRTileRow 将合法容量的池化预测行清空引用后归还至对应分桶池
+// 入参: r 预测行指针
+func putJXRTileRow(r *jxrTileRow) {
+	if r == nil || !r.pooled {
+		return
+	}
+	r.pooled = false
+	if r.bucket >= 0 && r.bucket < len(jxrTileRowPools) && cap(r.top) <= jxrPoolMaxTileWidth && cap(r.storage) <= jxrPoolMaxTileSlots && cap(r.patterns) <= jxrPoolMaxTileSlots+jxrPoolMaxTileChannels {
+		r.top = r.top[:0]
+		r.left, r.corner, r.current = jxrTileNeighbor{}, jxrTileNeighbor{}, jxrTileNeighbor{}
+		r.residual = nil
+		jxrTileRowPools[r.bucket].Put(r)
+	}
 }
 
 // newJXRTileRow 在预算内一次分配预测行，所有缓存持有互不重叠的分量存储

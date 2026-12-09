@@ -20,10 +20,24 @@ import (
 	"fmt"
 	"image"
 	"math"
+	"math/bits"
+	"sync"
 )
 
 // jxrInt32Bias 保存三十二位有符号整数样本零点偏移量
 const jxrInt32Bias = uint64(1) << 31
+
+// jxrPixelPoolMinShift 等常量定义像素行与临时缓冲分桶池的容量上下限
+const (
+	jxrPixelPoolMinShift       = 8
+	jxrPixelPoolMaxUint16Shift = 20
+	jxrPixelPoolUint16Buckets  = jxrPixelPoolMaxUint16Shift - jxrPixelPoolMinShift + 1
+	jxrPixelPoolMaxUint32Shift = 19
+	jxrPixelPoolUint32Buckets  = jxrPixelPoolMaxUint32Shift - jxrPixelPoolMinShift + 1
+	jxrPixelPoolMaxByteShift   = 20
+	jxrPixelPoolByteBuckets    = jxrPixelPoolMaxByteShift - jxrPixelPoolMinShift + 1
+	jxrPixelPoolMaxChannels    = 256
+)
 
 const (
 	// ResampleNearest 表示最近邻几何重采样滤波
@@ -34,6 +48,15 @@ const (
 
 // jxrStandardPixelFormats 保存按标准GUID末字节索引的像素格式查找表
 var jxrStandardPixelFormats = makeJXRPixelFormats()
+
+// jxrUint16Pools、jxrUint32Pools、jxrBytePools、jxrPixelScratchPool与jxrStripCachePool按上限分桶复用像素行与临时工作区
+var (
+	jxrUint16Pools      [jxrPixelPoolUint16Buckets]sync.Pool
+	jxrUint32Pools      [jxrPixelPoolUint32Buckets]sync.Pool
+	jxrBytePools        [jxrPixelPoolByteBuckets]sync.Pool
+	jxrPixelScratchPool sync.Pool
+	jxrStripCachePool   sync.Pool
+)
 
 // ResampleFilter 指定原生分量的显式几何滤波，不改变传递函数、ICC或颜色空间
 type ResampleFilter uint8
@@ -114,6 +137,281 @@ type jxrUpsampledViewLayout struct {
 	high      int64
 	scale     uint8
 	color     uint8
+}
+
+// jxrUint16Buf 包装池化十六位像素样本切片以避免接口装箱分配
+type jxrUint16Buf struct {
+	data []uint16
+}
+
+// jxrUint32Buf 包装池化三十二位像素样本切片以避免接口装箱分配
+type jxrUint32Buf struct {
+	data []uint32
+}
+
+// jxrByteBuf 包装池化字节行缓冲切片以避免接口装箱分配
+type jxrByteBuf struct {
+	data []byte
+}
+
+// jxrPixelScratch 持有超过八通道像素行转换所需的临时样本与编码切片
+type jxrPixelScratch struct {
+	values []int64
+	codes  []uint32
+}
+
+// jxrStripCache 持有行带解码复用的十六行原生样本缓冲及其归还句柄
+type jxrStripCache struct {
+	raster      Raster
+	compBuf     [8]ComponentInfo
+	planeBuf    [8]imageComponents
+	u16Buf      [8]*jxrUint16Buf
+	u32Buf      [8]*jxrUint32Buf
+	uint16Pools []*jxrUint16Buf
+	uint32Pools []*jxrUint32Buf
+	pooled      bool
+}
+
+// jxrPow2Bucket 计算二的幂次分桶下标，非正或超过上限时返回负一表示不入池
+// 入参: n 所需元素数量, minShift 最小桶幂次, maxShift 最大桶幂次
+// 返回: int 分桶下标，负一表示不池化
+func jxrPow2Bucket(n, minShift, maxShift int) int {
+	if n <= 0 || n > 1<<maxShift {
+		return -1
+	}
+	if n <= 1<<minShift {
+		return 0
+	}
+	return bits.Len(uint(n-1)) - minShift
+}
+
+// getJXRUint16Buf 从有界分桶池取出已清零的十六位像素样本缓冲，超限时直接分配
+// 入参: n 所需十六位元素数量
+// 返回: []uint16 已清零样本切片, *jxrUint16Buf 归还句柄，非池化时为nil
+func getJXRUint16Buf(n int) ([]uint16, *jxrUint16Buf) {
+	bucket := jxrPow2Bucket(n, jxrPixelPoolMinShift, jxrPixelPoolMaxUint16Shift)
+	if bucket < 0 {
+		return make([]uint16, n), nil
+	}
+	if cached := jxrUint16Pools[bucket].Get(); cached != nil {
+		buf := cached.(*jxrUint16Buf)
+		clear(buf.data[:n])
+		return buf.data[:n:n], buf
+	}
+	buf := &jxrUint16Buf{data: make([]uint16, 1<<(jxrPixelPoolMinShift+bucket))}
+	return buf.data[:n:n], buf
+}
+
+// putJXRUint16Buf 将合法容量的十六位像素样本缓冲归还至对应分桶池
+// 入参: buf 池化缓冲句柄
+func putJXRUint16Buf(buf *jxrUint16Buf) {
+	if buf == nil {
+		return
+	}
+	bucket := jxrPow2Bucket(len(buf.data), jxrPixelPoolMinShift, jxrPixelPoolMaxUint16Shift)
+	if bucket >= 0 && len(buf.data) == 1<<(jxrPixelPoolMinShift+bucket) {
+		jxrUint16Pools[bucket].Put(buf)
+	}
+}
+
+// getJXRUint32Buf 从有界分桶池取出已清零的三十二位像素样本缓冲，超限时直接分配
+// 入参: n 所需三十二位元素数量
+// 返回: []uint32 已清零样本切片, *jxrUint32Buf 归还句柄，非池化时为nil
+func getJXRUint32Buf(n int) ([]uint32, *jxrUint32Buf) {
+	bucket := jxrPow2Bucket(n, jxrPixelPoolMinShift, jxrPixelPoolMaxUint32Shift)
+	if bucket < 0 {
+		return make([]uint32, n), nil
+	}
+	if cached := jxrUint32Pools[bucket].Get(); cached != nil {
+		buf := cached.(*jxrUint32Buf)
+		clear(buf.data[:n])
+		return buf.data[:n:n], buf
+	}
+	buf := &jxrUint32Buf{data: make([]uint32, 1<<(jxrPixelPoolMinShift+bucket))}
+	return buf.data[:n:n], buf
+}
+
+// putJXRUint32Buf 将合法容量的三十二位像素样本缓冲归还至对应分桶池
+// 入参: buf 池化缓冲句柄
+func putJXRUint32Buf(buf *jxrUint32Buf) {
+	if buf == nil {
+		return
+	}
+	bucket := jxrPow2Bucket(len(buf.data), jxrPixelPoolMinShift, jxrPixelPoolMaxUint32Shift)
+	if bucket >= 0 && len(buf.data) == 1<<(jxrPixelPoolMinShift+bucket) {
+		jxrUint32Pools[bucket].Put(buf)
+	}
+}
+
+// getJXRByteBuf 从有界分桶池取出字节行缓冲，超限时直接分配
+// 入参: n 所需字节数
+// 返回: []byte 定长字节切片, *jxrByteBuf 归还句柄，非池化时为nil
+func getJXRByteBuf(n int) ([]byte, *jxrByteBuf) {
+	bucket := jxrPow2Bucket(n, jxrPixelPoolMinShift, jxrPixelPoolMaxByteShift)
+	if bucket < 0 {
+		return make([]byte, n), nil
+	}
+	if cached := jxrBytePools[bucket].Get(); cached != nil {
+		buf := cached.(*jxrByteBuf)
+		clear(buf.data[:n])
+		return buf.data[:n:n], buf
+	}
+	buf := &jxrByteBuf{data: make([]byte, 1<<(jxrPixelPoolMinShift+bucket))}
+	return buf.data[:n:n], buf
+}
+
+// putJXRByteBuf 将合法容量的字节行缓冲归还至对应分桶池
+// 入参: buf 池化缓冲句柄
+func putJXRByteBuf(buf *jxrByteBuf) {
+	if buf == nil {
+		return
+	}
+	bucket := jxrPow2Bucket(len(buf.data), jxrPixelPoolMinShift, jxrPixelPoolMaxByteShift)
+	if bucket >= 0 && len(buf.data) == 1<<(jxrPixelPoolMinShift+bucket) {
+		jxrBytePools[bucket].Put(buf)
+	}
+}
+
+// getJXRPixelScratch 从有界池取出多通道像素行转换临时切片，超过容量上限时直接分配
+// 入参: channels 所需分量数
+// 返回: []int64 样本工作切片, []uint32 位模式工作切片, *jxrPixelScratch 归还句柄，非池化时为nil
+func getJXRPixelScratch(channels int) ([]int64, []uint32, *jxrPixelScratch) {
+	if channels <= 0 || channels > jxrPixelPoolMaxChannels {
+		return make([]int64, channels), make([]uint32, channels), nil
+	}
+	var buf *jxrPixelScratch
+	if cached := jxrPixelScratchPool.Get(); cached != nil {
+		buf = cached.(*jxrPixelScratch)
+	} else {
+		buf = &jxrPixelScratch{}
+	}
+	if cap(buf.values) < channels {
+		buf.values = make([]int64, channels)
+	} else {
+		buf.values = buf.values[:channels]
+		clear(buf.values)
+	}
+	if cap(buf.codes) < channels {
+		buf.codes = make([]uint32, channels)
+	} else {
+		buf.codes = buf.codes[:channels]
+		clear(buf.codes)
+	}
+	return buf.values, buf.codes, buf
+}
+
+// putJXRPixelScratch 将合法容量的多通道像素行转换临时切片归还至池
+// 入参: buf 池化工作区句柄
+func putJXRPixelScratch(buf *jxrPixelScratch) {
+	if buf == nil {
+		return
+	}
+	if cap(buf.values) <= jxrPixelPoolMaxChannels && cap(buf.codes) <= jxrPixelPoolMaxChannels {
+		jxrPixelScratchPool.Put(buf)
+	}
+}
+
+// acquireJXRStripCache 在完整执行预算与网格校验后从有界池分配十六行临时行带缓存，仅限库内部同步行带复用
+// 入参: ctx 已规范化Context, info 行带图像信息, limits 预算与像素上限
+// 返回: *jxrStripCache 可归还行带缓存, error 元数据、资源或取消错误
+func acquireJXRStripCache(ctx context.Context, info Info, limits Limits) (*jxrStripCache, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	limits = limits.normalized()
+	count := len(info.Components)
+	if count == 0 || count > rasterMaxComponents+1 {
+		return nil, fmt.Errorf("%w: raster component count", ErrInvalid)
+	}
+	memory := uint64(512) + uint64(count)*256 + uint64(len(info.ICCProfile)) + uint64(len(info.EXIF)) + uint64(len(info.GPS)) + uint64(len(info.XMP)) + uint64(len(info.IPTC)) + jxrDescriptionWork(info.Description)
+	if info.ColorEncoding != nil {
+		memory += 4
+	}
+	if memory > limits.MaxMemoryBytes {
+		return nil, &LimitError{Resource: "max memory bytes", Limit: limits.MaxMemoryBytes, Required: memory, Detail: "raster metadata storage"}
+	}
+	if info.Bounds.Empty() || info.Bounds.Min != (image.Point{}) || uint64(info.Bounds.Max.X) > 1<<32 || uint64(info.Bounds.Max.Y) > 1<<32 {
+		return nil, fmt.Errorf("%w: raster image bounds", ErrInvalid)
+	}
+	width, height := uint64(info.Bounds.Dx()), uint64(info.Bounds.Dy())
+	if width > limits.MaxPixels/height {
+		return nil, &LimitError{Resource: "max pixels", Limit: limits.MaxPixels, Required: jxrSaturatedMul(width, height), Detail: "raster image pixels"}
+	}
+	var cache *jxrStripCache
+	if cached := jxrStripCachePool.Get(); cached != nil {
+		cache = cached.(*jxrStripCache)
+	} else {
+		cache = &jxrStripCache{}
+	}
+	cache.pooled = true
+	srcComponents := info.Components
+	if count <= len(cache.compBuf) {
+		info.Components = cache.compBuf[:count:count]
+	} else {
+		info.Components = make([]ComponentInfo, count)
+	}
+	copy(info.Components, srcComponents)
+	if err := normalizeRasterInfo(&info); err != nil {
+		cache.release()
+		return nil, err
+	}
+	for _, component := range info.Components {
+		samples := uint64(component.Bounds.Dx()) * uint64(component.Bounds.Dy())
+		bytes := component.storageBytes()
+		if samples > uint64(^uint(0)>>1)/bytes {
+			cache.release()
+			return nil, &LimitError{Resource: "max memory bytes", Limit: uint64(^uint(0) >> 1), Required: jxrSaturatedMul(samples, bytes), Detail: "raster sample storage"}
+		}
+		if samples > (limits.MaxMemoryBytes-memory)/bytes {
+			cache.release()
+			return nil, &LimitError{Resource: "max memory bytes", Limit: limits.MaxMemoryBytes, Required: jxrSaturatedAdd(memory, jxrSaturatedMul(samples, bytes)), Detail: "raster sample storage"}
+		}
+		memory += samples * bytes
+	}
+	cache.raster.info = info
+	if count <= len(cache.planeBuf) {
+		cache.raster.planes = cache.planeBuf[:count:count]
+		cache.uint16Pools = cache.u16Buf[:count:count]
+		cache.uint32Pools = cache.u32Buf[:count:count]
+	} else {
+		cache.raster.planes = make([]imageComponents, count)
+		cache.uint16Pools = make([]*jxrUint16Buf, count)
+		cache.uint32Pools = make([]*jxrUint32Buf, count)
+	}
+	for index, component := range info.Components {
+		if err := ctx.Err(); err != nil {
+			cache.release()
+			return nil, err
+		}
+		plane := imageComponents{bounds: component.Bounds, channels: 1}
+		samples := component.Bounds.Dx() * component.Bounds.Dy()
+		if component.Precision > 16 {
+			plane.words, cache.uint32Pools[index] = getJXRUint32Buf(samples)
+		} else {
+			plane.values, cache.uint16Pools[index] = getJXRUint16Buf(samples)
+		}
+		cache.raster.planes[index] = plane
+	}
+	if err := ctx.Err(); err != nil {
+		cache.release()
+		return nil, err
+	}
+	return cache, nil
+}
+
+// release 归还行带缓存持有的全部池化样本切片并清空外部引用后放回对象池
+func (c *jxrStripCache) release() {
+	if c == nil || !c.pooled {
+		return
+	}
+	for index := range c.uint16Pools {
+		putJXRUint16Buf(c.uint16Pools[index])
+	}
+	for index := range c.uint32Pools {
+		putJXRUint32Buf(c.uint32Pools[index])
+	}
+	*c = jxrStripCache{}
+	jxrStripCachePool.Put(c)
 }
 
 // jxrIntegerOutputChecked 在平面、输出颜色组合与缓冲容量已校验前提下执行整数输出转换与裁剪

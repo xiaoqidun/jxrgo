@@ -168,6 +168,11 @@ type jxrLevel struct {
 	dimension, tiles, tileSize, buffer uint64
 }
 
+// jxrBytesSink 捕获*bytes.Reader副本通过WriteTo零拷贝暴露的底层字节切片
+type jxrBytesSink struct {
+	data []byte
+}
+
 // separateAlpha 判断目录是否声明独立透明度，兼容切片和随机码流视图
 // 返回: bool 是否存在独立透明度码流
 func (c *jxrContainer) separateAlpha() bool {
@@ -1694,6 +1699,9 @@ func newDecoderAt(ctx context.Context, r io.ReaderAt, size int64, opts *DecodeOp
 	if limits.MaxMemoryBytes < 8 {
 		return nil, &LimitError{Resource: "JPEG XR random input memory", Limit: limits.MaxMemoryBytes, Required: 8}
 	}
+	if raw, ok := jxrBytesReaderSlice(r, size); ok {
+		return newDecoderBytesResolved(ctx, raw, resolved, warning)
+	}
 	parser := jxrParser{ctx: ctx, limit: limits.MaxMemoryBytes - 8, legacyHighpassPrediction: resolved.LegacyHighpassPrediction, warning: warning}
 	if err := parser.reserve(jxrReaderAtWork); err != nil {
 		return nil, err
@@ -1836,10 +1844,46 @@ func (r *jxrReaderAt) copy(at uint64, data []byte) error {
 	return nil
 }
 
-// inputWork 计算当前解码器实际持有的输入缓冲，不把随机源的完整地址范围当作内存切片
+// Write 记录源切片引用并返回写入长度，供*bytes.Reader零拷贝直读底层切片
+// 入参: p 源底层字节切片
+// 返回: int 切片长度, error 恒为nil
+func (s *jxrBytesSink) Write(p []byte) (int, error) {
+	s.data = p
+	return len(p), nil
+}
+
+// jxrBytesReaderSlice 识别*bytes.Reader并在不修改原读取器游标的前提下零拷贝取得[0,size)底层只读切片
+// 入参: r 随机输入接口, size 声明读取字节长度
+// 返回: []byte 底层只读切片, bool 是否满足零拷贝直读条件
+func jxrBytesReaderSlice(r io.ReaderAt, size int64) ([]byte, bool) {
+	br, ok := r.(*bytes.Reader)
+	if !ok || br == nil || size < 0 || size > br.Size() || uint64(size) > uint64(^uint(0)>>1) {
+		return nil, false
+	}
+	clone := *br
+	if _, err := clone.Seek(0, io.SeekStart); err != nil {
+		return nil, false
+	}
+	var sink jxrBytesSink
+	if _, err := clone.WriteTo(&sink); err != nil || int64(len(sink.data)) < size {
+		return nil, false
+	}
+	return sink.data[:int(size):int(size)], true
+}
+
+// dataWork 返回解码器自身持有的输入字节容量，零拷贝借用输入不计入库内分配内存
+// 返回: uint64 自持有输入字节容量
+func (d *Decoder) dataWork() uint64 {
+	if d.borrowed {
+		return 0
+	}
+	return uint64(cap(d.data))
+}
+
+// inputWork 计算当前解码器实际持有的输入缓冲，不把随机源的完整地址范围或借用切片当作库内分配内存
 // 返回: uint64 输入缓冲及随机读取窗容量
 func (d *Decoder) inputWork() uint64 {
-	work := uint64(cap(d.data)) + d.inputExtra
+	work := d.dataWork() + d.inputExtra
 	if d.fileInput != nil {
 		work += jxrReaderAtWork
 	}

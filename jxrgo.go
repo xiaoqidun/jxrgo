@@ -33,7 +33,7 @@ const (
 	FormatCodestream
 )
 
-// rasterMaxWork 与 rasterMaxComponents 保存默认最大工作内存上限与最大颜色分量数
+// rasterMaxWork与rasterMaxComponents保存默认最大工作内存上限与最大颜色分量数
 const (
 	rasterMaxWork       = 1 << 27
 	rasterMaxComponents = (1 << 12) + 15
@@ -483,6 +483,76 @@ type imageComponents struct {
 // 返回: Limits 资源上限
 func DefaultLimits() Limits {
 	return Limits{MaxInputBytes: 64 << 20, MaxPixels: 1 << 24, MaxMemoryBytes: rasterMaxWork}
+}
+
+// NewDecoderBytes 零拷贝直读只读字节切片并检查容器文件或独立码流的头部，不复制输入也不重建像素
+// data在解码器存续期间须保持内容稳定不变，关闭后仅释放引用；返回前预留常驻索引、元数据及一份Info副本的预算
+// 入参: ctx Context，nil采用Background, data 完整容器或独立码流字节切片, opts 解码选项，nil采用默认上限
+// 返回: *Decoder 解码器, error 输入、结构、能力、资源或取消错误
+func NewDecoderBytes(ctx context.Context, data []byte, opts *DecodeOptions) (*Decoder, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	decoder, err := newDecoderBytes(ctx, data, opts)
+	if err != nil {
+		return nil, wrapJXRError("NewDecoderBytes", err)
+	}
+	return decoder, nil
+}
+
+// newDecoderBytes 校验选项并调用核心零拷贝字节切片解析，由公开入口统一归一化错误
+// 入参: ctx 已规范化Context, data 只读输入字节切片, opts 解码选项
+// 返回: *Decoder 解码器, error 输入、结构、能力、资源或取消错误
+func newDecoderBytes(ctx context.Context, data []byte, opts *DecodeOptions) (*Decoder, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	resolved, warning, err := parseJXRDecodeOptions(opts)
+	if err != nil {
+		return nil, err
+	}
+	return newDecoderBytesResolved(ctx, data, resolved, warning)
+}
+
+// newDecoderBytesResolved 在已校验解码选项前提下零拷贝借用只读切片构造解码器，供NewDecoderBytes与NewDecoderAt共用
+// 入参: ctx 已规范化Context, data 只读输入字节切片, resolved 已规范化解码选项, warning 并发安全警告回调
+// 返回: *Decoder 解码器, error 输入、结构、能力、资源或取消错误
+func newDecoderBytesResolved(ctx context.Context, data []byte, resolved DecodeOptions, warning func(Diagnostic)) (*Decoder, error) {
+	limits := resolved.Limits
+	if uint64(len(data)) > limits.MaxInputBytes {
+		return nil, &LimitError{Resource: "max input bytes", Limit: limits.MaxInputBytes, Required: uint64(len(data)), Detail: "input byte budget"}
+	}
+	if uint64(len(data)) > ^uint64(0)/8 {
+		return nil, &LimitError{Resource: "JPEG XR input bit capacity", Limit: ^uint64(0) / 8, Required: uint64(len(data))}
+	}
+	if len(data) < 8 {
+		return nil, fmt.Errorf("%w: JPEG XR file header", ErrInvalid)
+	}
+	data = data[:len(data):len(data)]
+	parser := jxrParser{ctx: ctx, limit: limits.MaxMemoryBytes, legacyHighpassPrediction: resolved.LegacyHighpassPrediction, warning: warning}
+	source, err := parser.rasterSource(data, limits.MaxPixels)
+	if err != nil {
+		return nil, err
+	}
+	if resolved.KeepOrientation {
+		source.container.transform = 0
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	info, err := parser.info(&source)
+	if err != nil {
+		return nil, err
+	}
+	extra := uint64(cap(source.container.exif)) + uint64(cap(source.container.gps))
+	decoder := &Decoder{data: data, borrowed: true, source: source, limits: limits, info: info, inputExtra: extra, legacyHighpassPrediction: resolved.LegacyHighpassPrediction, keepOrientation: resolved.KeepOrientation, warning: warning, diagnostics: parser.diagnostics}
+	decoder.setWorkers(resolved.Workers)
+	decoder.setDecodeBand(resolved.Band)
+	if err := decoder.checkInfoCopy(); err != nil {
+		return nil, err
+	}
+	parser.emitWarnings()
+	return decoder, nil
 }
 
 // Info 返回图像信息副本，不共享容器元数据、描述标签、颜色声明及分量网格切片

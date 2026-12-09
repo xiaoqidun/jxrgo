@@ -36,6 +36,8 @@ type jxrRegionRowOutput struct {
 	height    int
 	transform uint8
 	alphaOnly bool
+	valueBuf  [8]int64
+	codeBuf   [8]uint32
 	values    []int64
 	codes     []uint32
 	samples   *jxrUpsampleRows
@@ -491,8 +493,27 @@ func (source *jxrRasterSource) copyCoefficientRegionRows(ctx context.Context, ta
 	if err != nil {
 		return err
 	}
+	defer releaseJXRRowReader(reader)
 	channels := max(3, s.primary.channels, source.container.format.channels)
-	output := jxrRegionRowOutput{source: source, target: target, origin: origin, region: region, width: width, height: height, transform: transform, alphaOnly: alphaOnly, values: make([]int64, channels), codes: make([]uint32, channels)}
+	var output *jxrRegionRowOutput
+	if cached := jxrRegionRowOutputPool.Get(); cached != nil {
+		output = cached.(*jxrRegionRowOutput)
+	} else {
+		output = &jxrRegionRowOutput{}
+	}
+	*output = jxrRegionRowOutput{source: source, target: target, origin: origin, region: region, width: width, height: height, transform: transform, alphaOnly: alphaOnly}
+	defer func() {
+		*output = jxrRegionRowOutput{}
+		jxrRegionRowOutputPool.Put(output)
+	}()
+	if channels <= len(output.valueBuf) {
+		output.values = output.valueBuf[:channels]
+		output.codes = output.codeBuf[:channels]
+	} else {
+		var pixelPool *jxrPixelScratch
+		output.values, output.codes, pixelPool = getJXRPixelScratch(channels)
+		defer putJXRPixelScratch(pixelPool)
+	}
 	if jxrUpsampleRowWork(&frame) != 0 {
 		output.samples, err = newJXRUpsampleRows(ctx, &frame, maximum)
 		if err != nil {

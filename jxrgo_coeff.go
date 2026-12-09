@@ -23,14 +23,22 @@ import (
 
 // jxrPoolMinShift、jxrPoolMaxShift、jxrPoolBuckets与jxrPoolMaxInt32定义系数平面分桶池的容量范围与桶数
 const (
-	jxrPoolMinShift = 10
-	jxrPoolMaxShift = 24
-	jxrPoolBuckets  = (jxrPoolMaxShift-jxrPoolMinShift)*2 + 1
-	jxrPoolMaxInt32 = 1 << jxrPoolMaxShift
+	jxrPoolMinShift         = 10
+	jxrPoolMaxShift         = 24
+	jxrPoolBuckets          = (jxrPoolMaxShift-jxrPoolMinShift)*2 + 1
+	jxrPoolMaxInt32         = 1 << jxrPoolMaxShift
+	jxrMacroInfoMinShift    = 6
+	jxrMacroInfoMaxShift    = 16
+	jxrMacroInfoBuckets     = jxrMacroInfoMaxShift - jxrMacroInfoMinShift + 1
+	jxrPoolMaxMacroChannels = 16
 )
 
-// jxrInt32Pools 按二的幂次分桶复用解码侧三十二位变换系数缓冲
-var jxrInt32Pools [jxrPoolBuckets]sync.Pool
+// jxrInt32Pools、jxrMacroInfoPools与jxrDecodedMacroPool按上限分桶复用解码侧系数及宏块工作区缓冲
+var (
+	jxrInt32Pools       [jxrPoolBuckets]sync.Pool
+	jxrMacroInfoPools   [jxrMacroInfoBuckets]sync.Pool
+	jxrDecodedMacroPool sync.Pool
+)
 
 // jxrScanOrder 保存低通及水平、垂直高通的初始逆扫描顺序
 var jxrScanOrder = [2][16]uint8{{0, 4, 1, 5, 8, 2, 9, 6, 12, 3, 10, 13, 7, 14, 11, 15}, {0, 1, 2, 5, 4, 3, 6, 9, 8, 7, 12, 15, 13, 10, 11, 14}}
@@ -52,6 +60,11 @@ type jxrInt32Buf struct {
 	data []int32
 }
 
+// jxrMacroInfoBuf 包装池化宏块状态切片以避免接口装箱分配
+type jxrMacroInfoBuf struct {
+	data []jxrMacroInfo
+}
+
 // jxrCoefficients 保存单平面逐宏块的低通、高通系数及跨包状态
 type jxrCoefficients struct {
 	plane    jxrPlane
@@ -62,6 +75,7 @@ type jxrCoefficients struct {
 	info     []jxrMacroInfo
 	lowPool  *jxrInt32Buf
 	highPool *jxrInt32Buf
+	infoPool *jxrMacroInfoBuf
 }
 
 // jxrCoefficientImage 保存有界双平面系数，不将系数解析视为像素重建
@@ -116,9 +130,10 @@ type jxrComponentView struct {
 
 // jxrDecodedMacro 持有当前分块复用的DC、低通及逐分量标志，不在宏块间共享输出视图
 type jxrDecodedMacro struct {
-	dc    []int64
-	low   [][16]int64
-	flags []bool
+	dc     []int64
+	low    [][16]int64
+	flags  []bool
+	pooled bool
 }
 
 // jxrTileQuant 保存分块量化集合、频带复用关系及可选的核心宏块索引表
@@ -380,16 +395,45 @@ func putJXRInt32Buf(buf *jxrInt32Buf) {
 	}
 }
 
-// newPooledJXRCoefficients 从分桶池分配解码侧单平面系数缓冲，需在解码完成后归还
+// getJXRMacroInfoBuf 从有界分桶池取出已清零的宏块状态切片，超限时直接分配
+// 入参: n 所需宏块数量
+// 返回: []jxrMacroInfo 已清零宏块状态切片, *jxrMacroInfoBuf 归还句柄，非池化时为nil
+func getJXRMacroInfoBuf(n int) ([]jxrMacroInfo, *jxrMacroInfoBuf) {
+	bucket := jxrPow2Bucket(n, jxrMacroInfoMinShift, jxrMacroInfoMaxShift)
+	if bucket < 0 {
+		return make([]jxrMacroInfo, n), nil
+	}
+	if cached := jxrMacroInfoPools[bucket].Get(); cached != nil {
+		buf := cached.(*jxrMacroInfoBuf)
+		return buf.data[:n:n], buf
+	}
+	buf := &jxrMacroInfoBuf{data: make([]jxrMacroInfo, 1<<(jxrMacroInfoMinShift+bucket))}
+	return buf.data[:n:n], buf
+}
+
+// putJXRMacroInfoBuf 将合法容量的宏块状态切片归还至对应分桶池
+// 入参: buf 池化缓冲句柄
+func putJXRMacroInfoBuf(buf *jxrMacroInfoBuf) {
+	if buf == nil {
+		return
+	}
+	bucket := jxrPow2Bucket(len(buf.data), jxrMacroInfoMinShift, jxrMacroInfoMaxShift)
+	if bucket >= 0 && len(buf.data) == 1<<(jxrMacroInfoMinShift+bucket) {
+		jxrMacroInfoPools[bucket].Put(buf)
+	}
+}
+
+// newPooledJXRCoefficients 从分桶池分配解码侧单平面系数及状态缓冲，需在解码完成后归还
 // 入参: plane 图像平面, count 宏块数量, longWord 是否使用三十二位数值范围
 // 返回: jxrCoefficients 已清零的系数缓冲
 func newPooledJXRCoefficients(plane *jxrPlane, count int, longWord bool) jxrCoefficients {
 	low, lowPool := getJXRInt32Buf(count * plane.channels * 16)
 	high, highPool := getJXRInt32Buf(count * plane.channels * 256)
-	return jxrCoefficients{plane: *plane, longWord: longWord, low: low, high: high, info: make([]jxrMacroInfo, count), lowPool: lowPool, highPool: highPool}
+	info, infoPool := getJXRMacroInfoBuf(count)
+	return jxrCoefficients{plane: *plane, longWord: longWord, low: low, high: high, info: info, lowPool: lowPool, highPool: highPool, infoPool: infoPool}
 }
 
-// release 清零并归还单平面持有的池化系数缓冲，清除本地引用防止重复归还或并发共享
+// release 清零并归还单平面持有的池化系数与宏块状态缓冲，清除本地引用防止重复归还或并发共享
 func (c *jxrCoefficients) release() {
 	if c == nil {
 		return
@@ -402,8 +446,12 @@ func (c *jxrCoefficients) release() {
 		clear(c.high[:cap(c.high)])
 		putJXRInt32Buf(c.highPool)
 	}
-	c.lowPool, c.highPool = nil, nil
-	c.low, c.high = nil, nil
+	if c.infoPool != nil {
+		clear(c.info[:cap(c.info)])
+		putJXRMacroInfoBuf(c.infoPool)
+	}
+	c.lowPool, c.highPool, c.infoPool = nil, nil, nil
+	c.low, c.high, c.info = nil, nil, nil
 }
 
 // release 归还双平面系数图像持有的池化系数缓冲
@@ -547,6 +595,7 @@ func (img *jxrCoefficientImage) readSpatial(ctx context.Context, data []byte, s 
 	if err != nil {
 		return err
 	}
+	defer r.release()
 	columns := len(s.header.columns) - 1
 	column, row := tile%columns, tile/columns
 	leftEdge, topEdge := int(s.header.columns[column]), int(s.header.rows[row])
@@ -711,9 +760,12 @@ func (v *jxrComponentView) set(x, y int, value int64) {
 // 返回: error 数据、量化、计算容量或取消错误
 func (img *jxrCoefficientImage) readFrequency(ctx context.Context, data []byte, s *jxrStream, tile int) error {
 	planes := [2]*jxrCoefficients{&img.primary, img.alpha}
-	q := [2]jxrTileQuant{newJXRTileQuant(&s.primary)}
+	var q [2]jxrTileQuant
+	var quantBuf [2][12]uint8
+	var quantList [2][2][]uint8
+	q[0].initWithStorage(&s.primary, quantBuf[0][:], quantList[0][:])
 	if s.alpha != nil {
-		q[1] = newJXRTileQuant(s.alpha)
+		q[1].initWithStorage(s.alpha, quantBuf[1][:], quantList[1][:])
 	}
 	columns := len(s.header.columns) - 1
 	column, row := tile%columns, tile/columns
@@ -778,18 +830,28 @@ func (img *jxrCoefficientImage) readFrequency(ctx context.Context, data []byte, 
 	remaining := tileWork - fixed
 	var rows [3][2]*jxrTileRow
 	var scratch [2]*jxrDecodedMacro
+	defer func() {
+		for band := range rows {
+			for i := range rows[band] {
+				putJXRTileRow(rows[band][i])
+			}
+		}
+		for i := range scratch {
+			putJXRDecodedMacro(scratch[i])
+		}
+	}()
 	for i, p := range planes {
 		if p != nil {
 			var err error
 			rowWork := jxrPredictionRowWork(uint64(width), p.plane.channels)
 			for band := range min(3, min(count, 4-int(p.plane.bands))) {
-				rows[band][i], err = newJXRTileRow(ctx, width, p.plane.channels, remaining)
+				rows[band][i], err = getJXRTileRow(ctx, width, p.plane.channels, remaining)
 				if err != nil {
 					return err
 				}
 				remaining -= rowWork
 			}
-			scratch[i], err = newJXRDecodedMacro(ctx, p.plane.channels, remaining)
+			scratch[i], err = getJXRDecodedMacro(ctx, p.plane.channels, remaining)
 			if err != nil {
 				return err
 			}
@@ -1010,6 +1072,66 @@ func (c *jxrCoefficients) readHP(b *jxrBits, decoder *jxrHP, m jxrMacroContext, 
 	return b.err
 }
 
+// getJXRDecodedMacro 在预算校验通过后优先从有界池复用宏块工作缓冲，超过容量上限时直接分配
+// 入参: ctx Context, channels 分量数, maximum 本缓冲可用的字节预算
+// 返回: *jxrDecodedMacro 工作缓冲, error 参数、资源或取消错误
+func getJXRDecodedMacro(ctx context.Context, channels int, maximum uint64) (*jxrDecodedMacro, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if channels < 1 || channels > rasterMaxComponents {
+		return nil, fmt.Errorf("%w: JPEG XR decoded macro components", ErrInvalid)
+	}
+	if uint64(channels)*137+128 > min(maximum, uint64(^uint(0)>>1)) {
+		return nil, fmt.Errorf("%w: JPEG XR decoded macro budget", ErrLimit)
+	}
+	if channels > jxrPoolMaxMacroChannels {
+		return newJXRDecodedMacro(ctx, channels, maximum)
+	}
+	var scratch *jxrDecodedMacro
+	if cached := jxrDecodedMacroPool.Get(); cached != nil {
+		scratch = cached.(*jxrDecodedMacro)
+	} else {
+		scratch = &jxrDecodedMacro{}
+	}
+	scratch.pooled = true
+	if cap(scratch.dc) < channels {
+		scratch.dc = make([]int64, channels)
+	} else {
+		scratch.dc = scratch.dc[:channels]
+		clear(scratch.dc)
+	}
+	if cap(scratch.low) < channels {
+		scratch.low = make([][16]int64, channels)
+	} else {
+		scratch.low = scratch.low[:channels]
+		clear(scratch.low)
+	}
+	if cap(scratch.flags) < channels {
+		scratch.flags = make([]bool, channels)
+	} else {
+		scratch.flags = scratch.flags[:channels]
+		clear(scratch.flags)
+	}
+	if err := ctx.Err(); err != nil {
+		putJXRDecodedMacro(scratch)
+		return nil, err
+	}
+	return scratch, nil
+}
+
+// putJXRDecodedMacro 将合法容量的宏块工作缓冲归还至对象池
+// 入参: m 宏块工作缓冲指针
+func putJXRDecodedMacro(m *jxrDecodedMacro) {
+	if m == nil || !m.pooled {
+		return
+	}
+	m.pooled = false
+	if cap(m.dc) <= jxrPoolMaxMacroChannels && cap(m.low) <= jxrPoolMaxMacroChannels && cap(m.flags) <= jxrPoolMaxMacroChannels {
+		jxrDecodedMacroPool.Put(m)
+	}
+}
+
 // newJXRDecodedMacro 在预算内分配实际分量工作缓冲，三类存储仅在分块开始时创建
 // 入参: ctx Context, channels 分量数, maximum 本缓冲可用的字节预算
 // 返回: *jxrDecodedMacro 工作缓冲, error 参数、资源或取消错误
@@ -1028,6 +1150,26 @@ func newJXRDecodedMacro(ctx context.Context, channels int, maximum uint64) (*jxr
 		return nil, err
 	}
 	return scratch, nil
+}
+
+// initWithStorage 原地初始化分块量化集合，优先复用调用方提供的小通道存储避免堆分配
+// 入参: p 图像平面, buf 可选量化字节存储, list 可选分组切片存储
+func (q *jxrTileQuant) initWithStorage(p *jxrPlane, buf []uint8, list [][]uint8) {
+	*q = jxrTileQuant{lpCount: 1, hpCount: 1}
+	var storage []uint8
+	if p.channels*3 <= len(buf) && len(list) >= 2 {
+		storage = buf[: p.channels*3 : p.channels*3]
+		q.lp, q.hp = list[:1:1], list[1:2:2]
+	} else {
+		storage = make([]uint8, p.channels*3)
+		groups := make([][]uint8, 2)
+		q.lp, q.hp = groups[:1:1], groups[1:]
+	}
+	q.dc = storage[:p.channels:p.channels]
+	q.lp[0], q.hp[0] = storage[p.channels:p.channels*2:p.channels*2], storage[p.channels*2:p.channels*3:p.channels*3]
+	copy(q.dc, p.dcQuant)
+	copy(q.lp[0], p.lpQuant)
+	copy(q.hp[0], p.hpQuant)
 }
 
 // newJXRTileQuant 初始化分块量化集合，图像级共用参数只保留一组

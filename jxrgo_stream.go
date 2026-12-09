@@ -188,14 +188,28 @@ func (p *jxrParser) emitWarnings() {
 // 入参: data 独立码流, maxPixels 输出像素预算
 // 返回: jxrStream 解析结果, error 数据、能力或资源错误
 func (parser *jxrParser) stream(data []byte, maxPixels uint64) (jxrStream, error) {
-	return parser.streamReader(jxrBits{data: data, parser: parser}, maxPixels)
+	return parser.streamReader(jxrNewSliceBits(data, 0, parser), maxPixels)
 }
 
 // streamView 解析目录已校验的切片或随机码流，两个来源共用相同位语法与容量检查
 // 入参: data 可选完整码流切片, input 可选随机视图, base 码流在完整输入中的起始字节偏移, maxPixels 输出像素预算
 // 返回: jxrStream 已解析码流, error 数据、读取、能力或资源错误
 func (parser *jxrParser) streamView(data []byte, input *jxrReaderAt, base, maxPixels uint64) (jxrStream, error) {
-	return parser.streamReader(jxrBits{data: data, base: base, input: input, parser: parser}, maxPixels)
+	if input == nil {
+		return parser.streamReader(jxrNewSliceBits(data, base, parser), maxPixels)
+	}
+	return parser.streamReader(jxrBits{base: base, input: input, parser: parser}, maxPixels)
+}
+
+// jxrNewSliceBits 为内存切片构造预填安全上界的位读取器，零拷贝直读底层字节
+// 入参: data 只读码流字节切片, base 码流在完整输入中的起始偏移, parser 可选共享解析器
+// 返回: jxrBits 位读取器
+func jxrNewSliceBits(data []byte, base uint64, parser *jxrParser) jxrBits {
+	var safeEnd uint64
+	if uint64(len(data)) >= 8 && uint64(len(data)) <= ^uint64(0)/8 {
+		safeEnd = uint64(len(data))
+	}
+	return jxrBits{data: data, base: base, safeEnd: safeEnd, parser: parser}
 }
 
 // streamReader 共用切片及随机输入解析头部、索引和平面，包边界按逻辑范围校验而不下载包数据

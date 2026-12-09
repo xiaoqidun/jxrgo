@@ -25,11 +25,12 @@ import (
 )
 
 // Decoder 持有图像索引并串行执行解码，不关闭调用方输入流
-// NewDecoder独立复制输入，NewDecoderAt引用调用方须保持稳定的随机输入
+// NewDecoder独立复制输入，NewDecoderBytes与NewDecoderAt借用调用方须保持稳定的输入
 // 创建后不得复制，关闭后不再保留输入，可重复解码为独立图像
 type Decoder struct {
 	mu                       sync.Mutex
 	data                     []byte
+	borrowed                 bool
 	source                   jxrRasterSource
 	limits                   Limits
 	info                     Info
@@ -315,7 +316,7 @@ func (d *Decoder) Close() error {
 	}
 	d.mu.Lock()
 	defer d.mu.Unlock()
-	d.data, d.source, d.info, d.closed = nil, jxrRasterSource{}, Info{}, true
+	d.data, d.borrowed, d.source, d.info, d.closed = nil, false, jxrRasterSource{}, Info{}, true
 	d.fileInput, d.inputExtra, d.diagnostics = nil, 0, nil
 	return nil
 }
@@ -345,7 +346,8 @@ func readDecoderInput(source io.Reader, limits Limits) ([]byte, error) {
 	if bufferSize == 0 {
 		return nil, &LimitError{Resource: "max memory bytes", Limit: limits.MaxMemoryBytes, Required: 2, Detail: "input buffer memory"}
 	}
-	buffer := make([]byte, int(bufferSize))
+	buffer, bufPool := getJXRByteBuf(int(bufferSize))
+	defer putJXRByteBuf(bufPool)
 	var data []byte
 	idle := 0
 	for {
@@ -757,8 +759,10 @@ func (source *jxrRasterSource) decodeContext(ctx context.Context, maxPixels, max
 		var valStorage [8]int64
 		var codeStorage [8]uint32
 		values, components := valStorage[:], codeStorage[:]
+		var pixelPool *jxrPixelScratch
 		if channels > len(values) {
-			values, components = make([]int64, channels), make([]uint32, channels)
+			values, components, pixelPool = getJXRPixelScratch(channels)
+			defer putJXRPixelScratch(pixelPool)
 		} else {
 			values, components = values[:channels], components[:channels]
 		}
@@ -1377,10 +1381,13 @@ func (d *Decoder) decodeUncompressedLocked(ctx context.Context, region image.Rec
 	if err != nil {
 		return nil, err
 	}
-	rowBuf := make([]byte, int(layout.rowBytes))
+	rowBuf, rowPool := getJXRByteBuf(int(layout.rowBytes))
+	defer putJXRByteBuf(rowPool)
 	var alphaBuf []byte
+	var alphaPool *jxrByteBuf
 	if !layout.planar && layout.separateAlpha {
-		alphaBuf = make([]byte, int(layout.alphaRowBytes))
+		alphaBuf, alphaPool = getJXRByteBuf(int(layout.alphaRowBytes))
+		defer putJXRByteBuf(alphaPool)
 	}
 	if err := d.decodeUncompressedInto(ctx, target, region, &layout, rowBuf, alphaBuf); err != nil {
 		return nil, err
