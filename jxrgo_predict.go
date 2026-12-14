@@ -35,18 +35,19 @@ var jxrTileRowPools [jxrTileRowBuckets]sync.Pool
 
 // jxrPrediction 保存反量化前的一项DC及六项低通预测系数和量化索引
 type jxrPrediction struct {
-	values [][7]int64
+	values [][7]int32
 	index  uint8
 }
 
-// jxrTileRow 持有当前平面一行的独立预测缓存，宏块更新只复制有效分量
+// jxrTileRow 持有当前平面一行的独立预测缓存，行内推进通过槽位指针交换零拷贝滚动
 type jxrTileRow struct {
 	top      []jxrTileNeighbor
 	left     jxrTileNeighbor
+	zero     jxrTileNeighbor
 	corner   jxrTileNeighbor
 	current  jxrTileNeighbor
 	residual []uint16
-	storage  [][7]int64
+	storage  [][7]int32
 	patterns []uint16
 	bucket   int
 	pooled   bool
@@ -75,8 +76,8 @@ func applyJXRDCChecked(p *jxrPlane, values []int64, left, top, corner *jxrPredic
 	} else if !firstColumn && firstRow {
 		mode = 0
 	} else if !firstColumn && !firstRow {
-		horizontal := jxrAbs(corner.values[0][0] - left.values[0][0])
-		vertical := jxrAbs(corner.values[0][0] - top.values[0][0])
+		horizontal := jxrAbs(int64(corner.values[0][0]) - int64(left.values[0][0]))
+		vertical := jxrAbs(int64(corner.values[0][0]) - int64(top.values[0][0]))
 		if p.color != 0 && p.color != 6 {
 			scale := int64(2)
 			if p.color == 1 {
@@ -87,8 +88,8 @@ func applyJXRDCChecked(p *jxrPlane, values []int64, left, top, corner *jxrPredic
 			horizontal *= scale
 			vertical *= scale
 			for i := 1; i <= 2; i++ {
-				horizontal += jxrAbs(corner.values[i][0] - left.values[i][0])
-				vertical += jxrAbs(corner.values[i][0] - top.values[i][0])
+				horizontal += jxrAbs(int64(corner.values[i][0]) - int64(left.values[i][0]))
+				vertical += jxrAbs(int64(corner.values[i][0]) - int64(top.values[i][0]))
 			}
 		}
 		if horizontal < jxrLongWordMin || horizontal > jxrLongWordMax || vertical < jxrLongWordMin || vertical > jxrLongWordMax {
@@ -105,15 +106,15 @@ func applyJXRDCChecked(p *jxrPlane, values []int64, left, top, corner *jxrPredic
 		predicted := int64(0)
 		switch mode {
 		case 0:
-			predicted = left.values[i][0]
+			predicted = int64(left.values[i][0])
 		case 1:
-			predicted = top.values[i][0]
+			predicted = int64(top.values[i][0])
 		case 2:
 			round := int64(0)
 			if i != 0 && (p.color == 1 || p.color == 2) {
 				round = 1
 			}
-			predicted = (left.values[i][0] + top.values[i][0] + round) >> 1
+			predicted = (int64(left.values[i][0]) + int64(top.values[i][0]) + round) >> 1
 		}
 		if residual {
 			values[i] -= predicted
@@ -147,28 +148,28 @@ func applyJXRLPChecked(p *jxrPlane, values [][16]int64, dcMode, index uint8, lef
 		}
 		if i == 0 || p.color != 1 && p.color != 2 {
 			if mode == 0 {
-				values[i][4] += sign * left.values[i][4]
-				values[i][8] += sign * left.values[i][5]
-				values[i][12] += sign * left.values[i][6]
+				values[i][4] += sign * int64(left.values[i][4])
+				values[i][8] += sign * int64(left.values[i][5])
+				values[i][12] += sign * int64(left.values[i][6])
 			} else if mode == 1 {
 				for j := 1; j <= 3; j++ {
-					values[i][j] += sign * top.values[i][j]
+					values[i][j] += sign * int64(top.values[i][j])
 				}
 			}
 		} else if p.color == 1 {
 			if mode == 0 {
-				values[i][2] += sign * left.values[i][2]
+				values[i][2] += sign * int64(left.values[i][2])
 			} else if mode == 1 {
-				values[i][1] += sign * top.values[i][1]
+				values[i][1] += sign * int64(top.values[i][1])
 			}
 		} else {
 			if mode == 0 {
 				for _, j := range [3]int{4, 2, 6} {
-					values[i][j] += sign * left.values[i][j]
+					values[i][j] += sign * int64(left.values[i][j])
 				}
 			} else if mode == 1 {
-				values[i][4] += sign * top.values[i][4]
-				values[i][1] += sign * top.values[i][5]
+				values[i][4] += sign * int64(top.values[i][4])
+				values[i][1] += sign * int64(top.values[i][5])
 			}
 			if !residual && dcMode == 1 {
 				values[i][5] += values[i][1]
@@ -187,20 +188,20 @@ func storeJXRLowChecked(p *jxrPlane, dc []int64, lp [][16]int64, index uint8, ds
 	clear(dst.values)
 	dst.index = index
 	for i := range p.channels {
-		dst.values[i][0] = dc[i]
+		dst.values[i][0] = int32(dc[i])
 		if lp == nil {
 			continue
 		}
 		if i == 0 || p.color != 1 && p.color != 2 {
 			for j := 1; j <= 4; j++ {
-				dst.values[i][j] = lp[i][j]
+				dst.values[i][j] = int32(lp[i][j])
 			}
-			dst.values[i][5], dst.values[i][6] = lp[i][8], lp[i][12]
+			dst.values[i][5], dst.values[i][6] = int32(lp[i][8]), int32(lp[i][12])
 		} else if p.color == 1 {
-			dst.values[i][1], dst.values[i][2] = lp[i][1], lp[i][2]
+			dst.values[i][1], dst.values[i][2] = int32(lp[i][1]), int32(lp[i][2])
 		} else {
 			for _, j := range [5]int{1, 2, 4, 5, 6} {
-				dst.values[i][j] = lp[i][j]
+				dst.values[i][j] = int32(lp[i][j])
 			}
 		}
 	}
@@ -395,7 +396,7 @@ func jxrPredictionRowWork(width uint64, channels int) uint64 {
 		return ^uint64(0)
 	}
 	work += uint64(channels) * 2
-	size := uint64(channels) * 58
+	size := uint64(channels) * 30
 	if width+3 > (^uint64(0)-work)/size {
 		return ^uint64(0)
 	}
@@ -440,7 +441,7 @@ func getJXRTileRow(ctx context.Context, width, channels int, maximum uint64) (*j
 		row.top = row.top[:width]
 	}
 	if cap(row.storage) < slots {
-		row.storage = make([][7]int64, max(slots, bucketSlots))
+		row.storage = make([][7]int32, max(slots, bucketSlots))
 	} else {
 		row.storage = row.storage[:cap(row.storage)]
 		clear(row.storage[:slots])
@@ -464,7 +465,7 @@ func getJXRTileRow(ctx context.Context, width, channels int, maximum uint64) (*j
 		if n < width {
 			cache = &row.top[n]
 		} else if n == width {
-			cache = &row.left
+			cache = &row.zero
 		} else if n == width+1 {
 			cache = &row.corner
 		}
@@ -472,6 +473,7 @@ func getJXRTileRow(ctx context.Context, width, channels int, maximum uint64) (*j
 		cache.low.index = 0
 		cache.pattern = patterns[n*channels : (n+1)*channels : (n+1)*channels]
 	}
+	row.left = row.zero
 	if err := ctx.Err(); err != nil {
 		putJXRTileRow(row)
 		return nil, err
@@ -488,7 +490,7 @@ func putJXRTileRow(r *jxrTileRow) {
 	r.pooled = false
 	if r.bucket >= 0 && r.bucket < len(jxrTileRowPools) && cap(r.top) <= jxrPoolMaxTileWidth && cap(r.storage) <= jxrPoolMaxTileSlots && cap(r.patterns) <= jxrPoolMaxTileSlots+jxrPoolMaxTileChannels {
 		r.top = r.top[:0]
-		r.left, r.corner, r.current = jxrTileNeighbor{}, jxrTileNeighbor{}, jxrTileNeighbor{}
+		r.left, r.zero, r.corner, r.current = jxrTileNeighbor{}, jxrTileNeighbor{}, jxrTileNeighbor{}, jxrTileNeighbor{}
 		r.residual = nil
 		jxrTileRowPools[r.bucket].Put(r)
 	}
@@ -508,9 +510,9 @@ func newJXRTileRow(ctx context.Context, width, channels int, maximum uint64) (*j
 	if work > maximum || work > uint64(^uint(0)>>1) {
 		return nil, fmt.Errorf("%w: JPEG XR prediction row memory", ErrLimit)
 	}
-	row := &jxrTileRow{top: make([]jxrTileNeighbor, width)}
-	storage := make([][7]int64, (width+3)*channels)
+	storage := make([][7]int32, (width+3)*channels)
 	patterns := make([]uint16, (width+4)*channels)
+	row := &jxrTileRow{top: make([]jxrTileNeighbor, width), storage: storage, patterns: patterns}
 	row.residual = patterns[(width+3)*channels : (width+4)*channels : (width+4)*channels]
 	for n := range width + 3 {
 		if n&1023 == 0 {
@@ -522,63 +524,89 @@ func newJXRTileRow(ctx context.Context, width, channels int, maximum uint64) (*j
 		if n < width {
 			cache = &row.top[n]
 		} else if n == width {
-			cache = &row.left
+			cache = &row.zero
 		} else if n == width+1 {
 			cache = &row.corner
 		}
 		cache.low.values = storage[n*channels : (n+1)*channels : (n+1)*channels]
 		cache.pattern = patterns[n*channels : (n+1)*channels : (n+1)*channels]
 	}
+	row.left = row.zero
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
 	return row, nil
 }
 
-// startRow 清空分块首列不使用的工作缓存，不重置上一行的有效数据
+// startRow 清空分块首列不使用的工作缓存并将左邻切回独立清零槽位，不改写上一行数据
 func (r *jxrTileRow) startRow() {
-	for _, cache := range []*jxrTileNeighbor{&r.left, &r.corner, &r.current} {
-		clear(cache.low.values)
-		cache.low.index = 0
-		clear(cache.pattern)
-	}
+	clear(r.zero.low.values)
+	r.zero.low.index = 0
+	clear(r.zero.pattern)
+	r.left = r.zero
+	clear(r.corner.low.values)
+	r.corner.low.index = 0
+	clear(r.corner.pattern)
+	clear(r.current.low.values)
+	r.current.low.index = 0
+	clear(r.current.pattern)
 	clear(r.residual)
 }
 
-// reset 清空频带独立的预测值并保留已分配存储
+// reset 清空频带独立的预测值、归位各槽位切片并保留已分配存储
 func (r *jxrTileRow) reset() {
-	r.startRow()
-	for n := range r.top {
-		clear(r.top[n].low.values)
+	width := len(r.top)
+	channels := len(r.residual)
+	slots := (width + 3) * channels
+	patternSlots := (width + 4) * channels
+	clear(r.storage[:slots])
+	clear(r.patterns[:patternSlots])
+	for n := range width {
+		r.top[n].low.values = r.storage[n*channels : (n+1)*channels : (n+1)*channels]
 		r.top[n].low.index = 0
-		clear(r.top[n].pattern)
+		r.top[n].pattern = r.patterns[n*channels : (n+1)*channels : (n+1)*channels]
 	}
+	r.zero.low.values = r.storage[width*channels : (width+1)*channels : (width+1)*channels]
+	r.zero.low.index = 0
+	r.zero.pattern = r.patterns[width*channels : (width+1)*channels : (width+1)*channels]
+	r.left = r.zero
+	r.corner.low.values = r.storage[(width+1)*channels : (width+2)*channels : (width+2)*channels]
+	r.corner.low.index = 0
+	r.corner.pattern = r.patterns[(width+1)*channels : (width+2)*channels : (width+2)*channels]
+	r.current.low.values = r.storage[(width+2)*channels : (width+3)*channels : (width+3)*channels]
+	r.current.low.index = 0
+	r.current.pattern = r.patterns[(width+2)*channels : (width+3)*channels : (width+3)*channels]
 }
 
-// advance 保存当前宏块和原上方宏块，先复制到独立左缓存以避免源切片别名覆盖
+// advance 通过三槽位循环指针交换零拷贝滚动当前、上方及左上邻居缓存，外部别名源先安全拷贝入当前工作槽
 // 入参: x 当前列, current 当前宏块缓存
 // 返回: error 缓存容量或列序号错误
 func (r *jxrTileRow) advance(x int, current *jxrTileNeighbor) error {
-	count := len(r.left.low.values)
+	count := len(r.current.low.values)
 	if x < 0 || x >= len(r.top) || current == nil || len(current.low.values) != count {
 		return fmt.Errorf("%w: JPEG XR prediction row update", ErrInvalid)
 	}
 	if current.pattern != nil && len(current.pattern) != count {
 		return fmt.Errorf("%w: JPEG XR prediction row pattern storage", ErrInvalid)
 	}
-	copy(r.left.low.values, current.low.values)
-	r.left.low.index = current.low.index
-	if current.pattern == nil {
-		clear(r.left.pattern)
+	if current.pattern == nil || count != 0 && (&current.low.values[0] != &r.current.low.values[0] || &current.pattern[0] != &r.current.pattern[0]) {
+		copy(r.current.low.values, current.low.values)
+		r.current.low.index = current.low.index
+		if current.pattern == nil {
+			clear(r.current.pattern)
+		} else {
+			copy(r.current.pattern, current.pattern)
+		}
 	} else {
-		copy(r.left.pattern, current.pattern)
+		r.current.low.index = current.low.index
 	}
-	copy(r.corner.low.values, r.top[x].low.values)
-	r.corner.low.index = r.top[x].low.index
-	copy(r.corner.pattern, r.top[x].pattern)
-	copy(r.top[x].low.values, r.left.low.values)
-	r.top[x].low.index = r.left.low.index
-	copy(r.top[x].pattern, r.left.pattern)
+	finished := r.current
+	oldTop := r.top[x]
+	recycled := r.corner
+	r.top[x] = finished
+	r.left = finished
+	r.corner = oldTop
+	r.current = recycled
 	return nil
 }
 
@@ -635,7 +663,7 @@ func (c *jxrCoefficients) prepareMacroChecked(ctx context.Context, q *jxrTileQua
 		copy(output.lp[index][1:], values[index*16+1:(index+1)*16])
 	}
 	if output.cache.values == nil {
-		output.cache.values = make([][7]int64, p.channels)
+		output.cache.values = make([][7]int32, p.channels)
 	}
 	storeJXRLowChecked(p, output.dc[:p.channels], output.lp[:p.channels], uint8(lpIndex), &output.cache)
 	output.scanMode = 2

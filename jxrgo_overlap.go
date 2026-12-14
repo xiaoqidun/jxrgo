@@ -166,7 +166,7 @@ func jxrT2x2Post(a, b, c, d int64, check *jxrArithmetic) (int64, int64, int64, i
 	return a, b, c, d
 }
 
-// jxrOverlap4x4Fast 执行无校验的四乘四重叠后滤波快路径
+// jxrOverlap4x4Fast 执行无校验的四乘四重叠后滤波六十四位快路径
 // 入参: v 处于安全范围的十六个输入值，原地替换为滤波结果
 func jxrOverlap4x4Fast(v *[16]int64) {
 	v0, v1, v2, v3 := v[0], v[1], v[2], v[3]
@@ -467,19 +467,6 @@ func (v *jxrComponentView) chromaCornerResidual(left, top, right, bottom int, di
 		}
 	}
 	return nil
-}
-
-// filterChromaPatch 执行子采样色度内部的四点滤波或边缘的两点滤波
-// 入参: ctx Context, x, y 区域起点, width, height 区域尺寸, pre 是否执行预滤波
-// 返回: error 计算容量错误
-func (v *jxrComponentView) filterChromaPatch(ctx context.Context, x, y, width, height int, pre bool) error {
-	if err := ctx.Err(); err != nil {
-		return err
-	}
-	if width*height == 4 {
-		return v.filterChromaPatch2x2(x, y, pre)
-	}
-	return v.filterChromaPatch2(x, y, width, height, pre)
 }
 
 // filterChromaPatch2x2 执行子采样色度内部二乘二区域滤波，复用坐标索引并优先走无校验快路径
@@ -796,6 +783,7 @@ func (v *jxrComponentView) filterRegionBand(left, right, y int, pre bool) error 
 		data := v.data
 		xMask, yMask := int(v.masks&15), int(v.masks>>4)
 		stride := v.stride
+		safeLong := v.wordBits == 0 || v.wordBits == 32
 		topBase := (y>>v.yShift)*v.columns*stride + v.offset + (y&yMask&^3)<<xs + 8
 		botBase := ((y+2)>>v.yShift)*v.columns*stride + v.offset + ((y+2)&yMask&^3)<<xs
 		for x := left + 2; x < right-2; x += 4 {
@@ -806,6 +794,9 @@ func (v *jxrComponentView) filterRegionBand(left, right, y int, pre bool) error 
 			s01 := data[i01 : i01+6]
 			s10 := data[i10 : i10+6]
 			s11 := data[i11 : i11+6]
+			if !pre && jxrOverlap4x4PatchInt32(s00, s01, s10, s11, safeLong) {
+				continue
+			}
 			values := [16]int64{
 				int64(s00[0]), int64(s00[1]), int64(s01[0]), int64(s01[1]),
 				int64(s00[4]), int64(s00[5]), int64(s01[4]), int64(s01[5]),
@@ -878,6 +869,9 @@ func (v *jxrComponentView) filterPatch4x4(x, y int, pre bool) error {
 		s01 := data[i01 : i01+6]
 		s10 := data[i10 : i10+6]
 		s11 := data[i11 : i11+6]
+		if !pre && jxrOverlap4x4PatchInt32(s00, s01, s10, s11, v.wordBits == 0 || v.wordBits == 32) {
+			return nil
+		}
 		values := [16]int64{
 			int64(s00[0]), int64(s00[1]), int64(s01[0]), int64(s01[1]),
 			int64(s00[4]), int64(s00[5]), int64(s01[4]), int64(s01[5]),

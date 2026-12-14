@@ -377,9 +377,11 @@ func getJXRInt32Buf(n int) ([]int32, *jxrInt32Buf) {
 	}
 	if cached := jxrInt32Pools[bucket].Get(); cached != nil {
 		buf := cached.(*jxrInt32Buf)
+		buf.data = buf.data[:n]
+		clear(buf.data)
 		return buf.data[:n:n], buf
 	}
-	buf := &jxrInt32Buf{data: make([]int32, jxrInt32BucketCap(bucket))}
+	buf := &jxrInt32Buf{data: make([]int32, n, jxrInt32BucketCap(bucket))}
 	return buf.data[:n:n], buf
 }
 
@@ -389,8 +391,9 @@ func putJXRInt32Buf(buf *jxrInt32Buf) {
 	if buf == nil {
 		return
 	}
-	bucket := jxrInt32Bucket(len(buf.data))
-	if bucket >= 0 && len(buf.data) == jxrInt32BucketCap(bucket) {
+	bucket := jxrInt32Bucket(cap(buf.data))
+	if bucket >= 0 && cap(buf.data) == jxrInt32BucketCap(bucket) {
+		buf.data = buf.data[:0]
 		jxrInt32Pools[bucket].Put(buf)
 	}
 }
@@ -405,9 +408,11 @@ func getJXRMacroInfoBuf(n int) ([]jxrMacroInfo, *jxrMacroInfoBuf) {
 	}
 	if cached := jxrMacroInfoPools[bucket].Get(); cached != nil {
 		buf := cached.(*jxrMacroInfoBuf)
+		buf.data = buf.data[:n]
+		clear(buf.data)
 		return buf.data[:n:n], buf
 	}
-	buf := &jxrMacroInfoBuf{data: make([]jxrMacroInfo, 1<<(jxrMacroInfoMinShift+bucket))}
+	buf := &jxrMacroInfoBuf{data: make([]jxrMacroInfo, n, 1<<(jxrMacroInfoMinShift+bucket))}
 	return buf.data[:n:n], buf
 }
 
@@ -417,8 +422,9 @@ func putJXRMacroInfoBuf(buf *jxrMacroInfoBuf) {
 	if buf == nil {
 		return
 	}
-	bucket := jxrPow2Bucket(len(buf.data), jxrMacroInfoMinShift, jxrMacroInfoMaxShift)
-	if bucket >= 0 && len(buf.data) == 1<<(jxrMacroInfoMinShift+bucket) {
+	bucket := jxrPow2Bucket(cap(buf.data), jxrMacroInfoMinShift, jxrMacroInfoMaxShift)
+	if bucket >= 0 && cap(buf.data) == 1<<(jxrMacroInfoMinShift+bucket) {
+		buf.data = buf.data[:0]
 		jxrMacroInfoPools[bucket].Put(buf)
 	}
 }
@@ -433,21 +439,18 @@ func newPooledJXRCoefficients(plane *jxrPlane, count int, longWord bool) jxrCoef
 	return jxrCoefficients{plane: *plane, longWord: longWord, low: low, high: high, info: info, lowPool: lowPool, highPool: highPool, infoPool: infoPool}
 }
 
-// release 清零并归还单平面持有的池化系数与宏块状态缓冲，清除本地引用防止重复归还或并发共享
+// release 归还单平面持有的池化系数与宏块状态缓冲，清除本地引用防止重复归还或并发共享
 func (c *jxrCoefficients) release() {
 	if c == nil {
 		return
 	}
 	if c.lowPool != nil {
-		clear(c.low[:cap(c.low)])
 		putJXRInt32Buf(c.lowPool)
 	}
 	if c.highPool != nil {
-		clear(c.high[:cap(c.high)])
 		putJXRInt32Buf(c.highPool)
 	}
 	if c.infoPool != nil {
-		clear(c.info[:cap(c.info)])
 		putJXRMacroInfoBuf(c.infoPool)
 	}
 	c.lowPool, c.highPool, c.infoPool = nil, nil, nil
@@ -1285,17 +1288,15 @@ func readJXRPacket(b *jxrBits, s *jxrStream, band int, q *[2]jxrTileQuant) (jxrP
 // 返回: int 量化集合索引，错误保存在读取器中
 func readJXRQPIndex(b *jxrBits, count int) int {
 	if count < 2 || count > 16 {
-		if b.err == nil {
-			b.err = fmt.Errorf("%w: JPEG XR quantization set count", ErrInvalid)
-		}
+		b.fail(fmt.Errorf("%w: JPEG XR quantization set count", ErrInvalid))
 		return 0
 	}
 	if !b.flag() {
 		return 0
 	}
 	index := int(b.read(uint(jxrQPBits[count]))) + 1
-	if index >= count && b.err == nil {
-		b.err = fmt.Errorf("%w: JPEG XR reserved quantization index", ErrInvalid)
+	if index >= count {
+		b.fail(fmt.Errorf("%w: JPEG XR reserved quantization index", ErrInvalid))
 	}
 	return index
 }

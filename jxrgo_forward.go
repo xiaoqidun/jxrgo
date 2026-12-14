@@ -1504,39 +1504,78 @@ func (c *jxrCoefficients) filterWindow(ctx context.Context, h *jxrHeader, sample
 	var storage [len(jxrModelComponentWeight[0])]jxrComponentView
 	views := c.componentViewsStorage(h, samples, storage[:])
 	for index := range views {
-		v := &views[index]
-		sx, sy := v.blockWidth*v.micro, v.blockHeight*v.micro
-		needed := image.Rect(region.Min.X*sx, region.Min.Y*sy, region.Max.X*sx, region.Max.Y*sy)
-		chroma := !samples && index != 0 && (c.plane.color == 1 || c.plane.color == 2)
-		if h.hardTiles && (len(h.columns) > 2 || len(h.rows) > 2) {
-			for row := 0; row+1 < len(h.rows); row++ {
-				for column := 0; column+1 < len(h.columns); column++ {
-					left, right := int(h.columns[column])*sx, int(h.columns[column+1])*sx
-					top, bottom := int(h.rows[row])*sy, int(h.rows[row+1])*sy
-					part := needed.Intersect(image.Rect(left, top, right, bottom))
-					if part.Empty() {
-						continue
-					}
-					local := *v
-					local.width, local.height = right-left, bottom-top
-					local.offset += (int(h.rows[row])*v.columns + int(h.columns[column])) * v.stride
-					localEdges := [4]bool{column > 0 || edges[0], row > 0 || edges[1], column+2 < len(h.columns) || edges[2], row+2 < len(h.rows) || edges[3]}
-					if err := local.filterComponentWindow(ctx, part.Sub(image.Pt(left, top)), localEdges, chroma, pre); err != nil {
-						return err
-					}
-				}
-			}
-		} else if err := v.filterComponentWindow(ctx, needed, edges, chroma, pre); err != nil {
+		if err := c.filterWindowView(ctx, h, &views[index], index, samples, region, edges, pre, 1); err != nil {
 			return err
 		}
 	}
 	return ctx.Err()
 }
 
-// filterComponentWindow 在同一真实滤波分区内处理所需片，视图可保留原宏块行步幅而裁短水平范围
-// 入参: ctx Context, needed 分量局部所需范围, edges 左上右下真实分区边缘, chroma 是否为子采样低通, pre 是否预滤波
+// filterWindowParallel 在多核大图流式解码条件下按分量或单分量四行条带并发执行窗口重叠滤波，按值接收图像头避免调用方栈逃逸
+// 入参: ctx Context, h 局部布局, samples 样本级而非低通级, region 所需宏块矩形, edges 左上右下真实边缘, pre 是否执行预滤波
+// 返回: error 邻域不足、数值范围或取消错误
+func (c *jxrCoefficients) filterWindowParallel(ctx context.Context, h jxrHeader, samples bool, region image.Rectangle, edges [4]bool, pre bool) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	var storage [len(jxrModelComponentWeight[0])]jxrComponentView
+	views := c.componentViewsStorage(&h, samples, storage[:])
+	if len(views) > 1 {
+		if workers := resolveJXRWorkers(c.workers, len(views)); workers > 1 {
+			if err := runJXRWorkers(ctx, workers, len(views), func(runCtx context.Context, index int) error {
+				return c.filterWindowView(runCtx, &h, &views[index], index, samples, region, edges, pre, 1)
+			}); err != nil {
+				return err
+			}
+			return ctx.Err()
+		}
+	}
+	bandWorkers := 1
+	if len(views) == 1 && c.workers > 1 && samples {
+		bandWorkers = c.workers
+	}
+	for index := range views {
+		if err := c.filterWindowView(ctx, &h, &views[index], index, samples, region, edges, pre, bandWorkers); err != nil {
+			return err
+		}
+	}
+	return ctx.Err()
+}
+
+// filterWindowView 在单个分量视图上按真实硬分块或整区执行所需窗口重叠滤波，避免单核路径产生闭包堆分配
+// 入参: ctx Context, h 局部布局, v 分量视图, index 分量下标, samples 样本级而非低通级, region 所需宏块矩形, edges 左上右下真实边缘, pre 是否预滤波, bandWorkers 条带并发数
 // 返回: error 邻域、数值范围或取消错误
-func (v *jxrComponentView) filterComponentWindow(ctx context.Context, needed image.Rectangle, edges [4]bool, chroma, pre bool) error {
+func (c *jxrCoefficients) filterWindowView(ctx context.Context, h *jxrHeader, v *jxrComponentView, index int, samples bool, region image.Rectangle, edges [4]bool, pre bool, bandWorkers int) error {
+	sx, sy := v.blockWidth*v.micro, v.blockHeight*v.micro
+	needed := image.Rect(region.Min.X*sx, region.Min.Y*sy, region.Max.X*sx, region.Max.Y*sy)
+	chroma := !samples && index != 0 && (c.plane.color == 1 || c.plane.color == 2)
+	if h.hardTiles && (len(h.columns) > 2 || len(h.rows) > 2) {
+		for row := 0; row+1 < len(h.rows); row++ {
+			for column := 0; column+1 < len(h.columns); column++ {
+				left, right := int(h.columns[column])*sx, int(h.columns[column+1])*sx
+				top, bottom := int(h.rows[row])*sy, int(h.rows[row+1])*sy
+				part := needed.Intersect(image.Rect(left, top, right, bottom))
+				if part.Empty() {
+					continue
+				}
+				local := *v
+				local.width, local.height = right-left, bottom-top
+				local.offset += (int(h.rows[row])*v.columns + int(h.columns[column])) * v.stride
+				localEdges := [4]bool{column > 0 || edges[0], row > 0 || edges[1], column+2 < len(h.columns) || edges[2], row+2 < len(h.rows) || edges[3]}
+				if err := local.filterComponentWindow(ctx, part.Sub(image.Pt(left, top)), localEdges, chroma, pre, 1); err != nil {
+					return err
+				}
+			}
+		}
+		return nil
+	}
+	return v.filterComponentWindow(ctx, needed, edges, chroma, pre, bandWorkers)
+}
+
+// filterComponentWindow 在同一真实滤波分区内处理所需片，视图可保留原宏块行步幅而裁短水平范围
+// 入参: ctx Context, needed 分量局部所需范围, edges 左上右下真实分区边缘, chroma 是否为子采样低通, pre 是否预滤波, workers 条带并发数
+// 返回: error 邻域、数值范围或取消错误
+func (v *jxrComponentView) filterComponentWindow(ctx context.Context, needed image.Rectangle, edges [4]bool, chroma, pre bool, workers int) error {
 	margin := 2
 	if chroma {
 		margin = 1
@@ -1564,91 +1603,17 @@ func (v *jxrComponentView) filterComponentWindow(ctx context.Context, needed ima
 	left1 := edges[0] && needed.Min.X <= 1 && needed.Max.X > 1
 	right0 := edges[2] && needed.Min.X <= v.width-2 && needed.Max.X > v.width-2
 	right1 := edges[2] && needed.Min.X <= v.width-1 && needed.Max.X > v.width-1
-	fastSample := v.xShift > 2 && v.micro == 4
-	fastLow444 := v.micro == 1 && v.blockWidth == 4 && v.blockHeight == 4 && v.xShift == 2 && v.yShift == 2
-	data := v.data
-	stride := v.stride
-	xs := v.xShift
-	xMask, yMask := int(v.masks&15), int(v.masks>>4)
-	for y := yStart; y < yEnd; y += 4 {
-		if err := ctx.Err(); err != nil {
-			return err
-		}
-		if fastSample {
-			topBase := (y>>v.yShift)*v.columns*stride + v.offset + (y&yMask&^3)<<xs + 8
-			botBase := ((y+2)>>v.yShift)*v.columns*stride + v.offset + ((y+2)&yMask&^3)<<xs
-			for x := xStart; x < xEnd; x += 4 {
-				x0 := (x>>xs)*stride + (x&xMask&^3)<<2 + 2
-				x1 := ((x+2)>>xs)*stride + ((x+2)&xMask&^3)<<2
-				i00, i01, i10, i11 := topBase+x0, topBase+x1, botBase+x0, botBase+x1
-				s00 := data[i00 : i00+6]
-				s01 := data[i01 : i01+6]
-				s10 := data[i10 : i10+6]
-				s11 := data[i11 : i11+6]
-				values := [16]int64{
-					int64(s00[0]), int64(s00[1]), int64(s01[0]), int64(s01[1]),
-					int64(s00[4]), int64(s00[5]), int64(s01[4]), int64(s01[5]),
-					int64(s10[0]), int64(s10[1]), int64(s11[0]), int64(s11[1]),
-					int64(s10[4]), int64(s10[5]), int64(s11[4]), int64(s11[5]),
-				}
-				if err := v.applyPatch4x4(&values, pre); err != nil {
-					return err
-				}
-				s00[0], s00[1], s00[4], s00[5] = int32(values[0]), int32(values[1]), int32(values[4]), int32(values[5])
-				s01[0], s01[1], s01[4], s01[5] = int32(values[2]), int32(values[3]), int32(values[6]), int32(values[7])
-				s10[0], s10[1], s10[4], s10[5] = int32(values[8]), int32(values[9]), int32(values[12]), int32(values[13])
-				s11[0], s11[1], s11[4], s11[5] = int32(values[10]), int32(values[11]), int32(values[14]), int32(values[15])
-			}
-		} else if fastLow444 {
-			topBase := (y>>2)*v.columns*stride + v.offset + 8
-			botBase := ((y+2)>>2)*v.columns*stride + v.offset
-			for x := xStart; x < xEnd; x += 4 {
-				x0 := (x>>2)*stride + 2
-				x1 := ((x + 2) >> 2) * stride
-				i00, i01, i10, i11 := topBase+x0, topBase+x1, botBase+x0, botBase+x1
-				s00 := data[i00 : i00+6]
-				s01 := data[i01 : i01+6]
-				s10 := data[i10 : i10+6]
-				s11 := data[i11 : i11+6]
-				values := [16]int64{
-					int64(s00[0]), int64(s00[1]), int64(s01[0]), int64(s01[1]),
-					int64(s00[4]), int64(s00[5]), int64(s01[4]), int64(s01[5]),
-					int64(s10[0]), int64(s10[1]), int64(s11[0]), int64(s11[1]),
-					int64(s10[4]), int64(s10[5]), int64(s11[4]), int64(s11[5]),
-				}
-				if err := v.applyPatch4x4(&values, pre); err != nil {
-					return err
-				}
-				s00[0], s00[1], s00[4], s00[5] = int32(values[0]), int32(values[1]), int32(values[4]), int32(values[5])
-				s01[0], s01[1], s01[4], s01[5] = int32(values[2]), int32(values[3]), int32(values[6]), int32(values[7])
-				s10[0], s10[1], s10[4], s10[5] = int32(values[8]), int32(values[9]), int32(values[12]), int32(values[13])
-				s11[0], s11[1], s11[4], s11[5] = int32(values[10]), int32(values[11]), int32(values[14]), int32(values[15])
+	if yStart < yEnd {
+		bands := (yEnd - yStart + 3) / 4
+		if workers > 1 && bands > 1 && xEnd-xStart >= 256 {
+			if err := (*v).filterComponentWindowBandsParallel(ctx, xStart, xEnd, yStart, bands, left0, left1, right0, right1, pre, workers); err != nil {
+				return err
 			}
 		} else {
-			for x := xStart; x < xEnd; x += 4 {
-				if err := v.filterPatch4x4(x, y, pre); err != nil {
+			for y := yStart; y < yEnd; y += 4 {
+				if err := v.filterComponentWindowBand(ctx, xStart, xEnd, y, left0, left1, right0, right1, pre); err != nil {
 					return err
 				}
-			}
-		}
-		if left0 {
-			if err := v.filterPatch4(0, y, 1, 4, pre); err != nil {
-				return err
-			}
-		}
-		if left1 {
-			if err := v.filterPatch4(1, y, 1, 4, pre); err != nil {
-				return err
-			}
-		}
-		if right0 {
-			if err := v.filterPatch4(v.width-2, y, 1, 4, pre); err != nil {
-				return err
-			}
-		}
-		if right1 {
-			if err := v.filterPatch4(v.width-1, y, 1, 4, pre); err != nil {
-				return err
 			}
 		}
 	}
@@ -1687,6 +1652,124 @@ func (v *jxrComponentView) filterComponentWindow(ctx context.Context, needed ima
 		}
 	}
 	return ctx.Err()
+}
+
+// filterComponentWindowBandsParallel 并发处理窗口内的多个四行水平条带，独立成函数避免单核路径视图逃逸
+// 入参: ctx Context, xStart, xEnd 水平范围, yStart 首条带行号, bands 条带数, left0, left1, right0, right1 边缘标志, pre 是否预滤波, workers 并发上限
+// 返回: error 数值范围或取消错误
+func (v jxrComponentView) filterComponentWindowBandsParallel(ctx context.Context, xStart, xEnd, yStart, bands int, left0, left1, right0, right1, pre bool, workers int) error {
+	w := resolveJXRWorkers(workers, bands)
+	if w <= 1 {
+		for band := range bands {
+			if err := v.filterComponentWindowBand(ctx, xStart, xEnd, yStart+band*4, left0, left1, right0, right1, pre); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+	return runJXRWorkers(ctx, w, bands, func(runCtx context.Context, band int) error {
+		return v.filterComponentWindowBand(runCtx, xStart, xEnd, yStart+band*4, left0, left1, right0, right1, pre)
+	})
+}
+
+// filterComponentWindowBand 在单个四行水平条带上执行窗口重叠滤波及左右边缘片，避免单核路径产生闭包堆分配
+// 入参: ctx Context, xStart, xEnd 水平范围, y 条带起始行, left0, left1, right0, right1 左右真实边缘标志, pre 是否预滤波
+// 返回: error 数值范围或取消错误
+func (v *jxrComponentView) filterComponentWindowBand(ctx context.Context, xStart, xEnd, y int, left0, left1, right0, right1, pre bool) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	fastSample := v.xShift > 2 && v.micro == 4
+	fastLow444 := v.micro == 1 && v.blockWidth == 4 && v.blockHeight == 4 && v.xShift == 2 && v.yShift == 2
+	safeLong := v.wordBits == 0 || v.wordBits == 32
+	data := v.data
+	stride := v.stride
+	xs := v.xShift
+	xMask, yMask := int(v.masks&15), int(v.masks>>4)
+	if fastSample {
+		topBase := (y>>v.yShift)*v.columns*stride + v.offset + (y&yMask&^3)<<xs + 8
+		botBase := ((y+2)>>v.yShift)*v.columns*stride + v.offset + ((y+2)&yMask&^3)<<xs
+		for x := xStart; x < xEnd; x += 4 {
+			x0 := (x>>xs)*stride + (x&xMask&^3)<<2 + 2
+			x1 := ((x+2)>>xs)*stride + ((x+2)&xMask&^3)<<2
+			i00, i01, i10, i11 := topBase+x0, topBase+x1, botBase+x0, botBase+x1
+			s00 := data[i00 : i00+6]
+			s01 := data[i01 : i01+6]
+			s10 := data[i10 : i10+6]
+			s11 := data[i11 : i11+6]
+			if !pre && jxrOverlap4x4PatchInt32(s00, s01, s10, s11, safeLong) {
+				continue
+			}
+			values := [16]int64{
+				int64(s00[0]), int64(s00[1]), int64(s01[0]), int64(s01[1]),
+				int64(s00[4]), int64(s00[5]), int64(s01[4]), int64(s01[5]),
+				int64(s10[0]), int64(s10[1]), int64(s11[0]), int64(s11[1]),
+				int64(s10[4]), int64(s10[5]), int64(s11[4]), int64(s11[5]),
+			}
+			if err := v.applyPatch4x4(&values, pre); err != nil {
+				return err
+			}
+			s00[0], s00[1], s00[4], s00[5] = int32(values[0]), int32(values[1]), int32(values[4]), int32(values[5])
+			s01[0], s01[1], s01[4], s01[5] = int32(values[2]), int32(values[3]), int32(values[6]), int32(values[7])
+			s10[0], s10[1], s10[4], s10[5] = int32(values[8]), int32(values[9]), int32(values[12]), int32(values[13])
+			s11[0], s11[1], s11[4], s11[5] = int32(values[10]), int32(values[11]), int32(values[14]), int32(values[15])
+		}
+	} else if fastLow444 {
+		topBase := (y>>2)*v.columns*stride + v.offset + 8
+		botBase := ((y+2)>>2)*v.columns*stride + v.offset
+		for x := xStart; x < xEnd; x += 4 {
+			x0 := (x>>2)*stride + 2
+			x1 := ((x + 2) >> 2) * stride
+			i00, i01, i10, i11 := topBase+x0, topBase+x1, botBase+x0, botBase+x1
+			s00 := data[i00 : i00+6]
+			s01 := data[i01 : i01+6]
+			s10 := data[i10 : i10+6]
+			s11 := data[i11 : i11+6]
+			if !pre && jxrOverlap4x4PatchInt32(s00, s01, s10, s11, safeLong) {
+				continue
+			}
+			values := [16]int64{
+				int64(s00[0]), int64(s00[1]), int64(s01[0]), int64(s01[1]),
+				int64(s00[4]), int64(s00[5]), int64(s01[4]), int64(s01[5]),
+				int64(s10[0]), int64(s10[1]), int64(s11[0]), int64(s11[1]),
+				int64(s10[4]), int64(s10[5]), int64(s11[4]), int64(s11[5]),
+			}
+			if err := v.applyPatch4x4(&values, pre); err != nil {
+				return err
+			}
+			s00[0], s00[1], s00[4], s00[5] = int32(values[0]), int32(values[1]), int32(values[4]), int32(values[5])
+			s01[0], s01[1], s01[4], s01[5] = int32(values[2]), int32(values[3]), int32(values[6]), int32(values[7])
+			s10[0], s10[1], s10[4], s10[5] = int32(values[8]), int32(values[9]), int32(values[12]), int32(values[13])
+			s11[0], s11[1], s11[4], s11[5] = int32(values[10]), int32(values[11]), int32(values[14]), int32(values[15])
+		}
+	} else {
+		for x := xStart; x < xEnd; x += 4 {
+			if err := v.filterPatch4x4(x, y, pre); err != nil {
+				return err
+			}
+		}
+	}
+	if left0 {
+		if err := v.filterPatch4(0, y, 1, 4, pre); err != nil {
+			return err
+		}
+	}
+	if left1 {
+		if err := v.filterPatch4(1, y, 1, 4, pre); err != nil {
+			return err
+		}
+	}
+	if right0 {
+		if err := v.filterPatch4(v.width-2, y, 1, 4, pre); err != nil {
+			return err
+		}
+	}
+	if right1 {
+		if err := v.filterPatch4(v.width-1, y, 1, 4, pre); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // filterChromaWindow 执行所需色度低通预滤波或后滤波片及真实角部残差，人工邻域边缘不参与边缘运算

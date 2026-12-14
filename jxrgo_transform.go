@@ -109,7 +109,7 @@ func jxrT2(a, b int64, check *jxrArithmetic) (int64, int64) {
 	return a, b
 }
 
-// jxrInverse4Fast 执行无校验的四乘四整数逆变换快路径
+// jxrInverse4Fast 执行无校验的四乘四整数逆变换六十四位快路径
 // 入参: values 处于安全范围的十六个变换系数，原地替换为重建值
 func jxrInverse4Fast(values *[16]int64) {
 	v0, v1, v2, v3 := values[0], values[8], values[4], values[6]
@@ -208,15 +208,6 @@ func jxrT2x2Fast(a, b, c, d, round int64) (int64, int64, int64, int64) {
 	return a, b, c, d
 }
 
-// jxrT2Fast 执行无校验的两点整数逆变换快路径
-// 入参: a, b 处于安全范围的输入值
-// 返回: int64 两个变换值
-func jxrT2Fast(a, b int64) (int64, int64) {
-	a -= (b + 1) >> 1
-	b += a
-	return a, b
-}
-
 // inverseFirstContext 执行首级逆变换并恢复缩放色度，按宏块和分量响应取消
 // 入参: ctx Context, h 图像头
 // 返回: []jxrComponentView 首级重建系数视图, error 数值范围或取消错误
@@ -261,49 +252,51 @@ func (c *jxrCoefficients) inverseFirstRange(ctx context.Context, h *jxrHeader, s
 		low := c.lowMacro(at)
 		for i := range channels {
 			src := low[i*16 : i*16+16]
+			block := (*[16]int32)(src)
+			if jxrSafeBlock16Int32(block, longWord) {
+				if i != 0 && color == 1 {
+					a, b, cv, d := jxrT2x2FastInt32(block[0], block[1], block[2], block[3], 0)
+					b, cv = cv, b
+					if scaled {
+						a *= 2
+						b *= 2
+						cv *= 2
+						d *= 2
+					}
+					block[0], block[1], block[2], block[3] = a, b, cv, d
+				} else if i != 0 && color == 2 {
+					v0, v4 := jxrT2FastInt32(block[0], block[4])
+					v0, v1, v2, v3 := jxrT2x2FastInt32(v0, block[1], block[2], block[3], 0)
+					v1, v2 = v2, v1
+					v4, v6, v5, v7 := jxrT2x2FastInt32(v4, block[6], block[5], block[7], 0)
+					v5, v6 = v6, v5
+					if scaled {
+						v0 *= 2
+						v1 *= 2
+						v2 *= 2
+						v3 *= 2
+						v4 *= 2
+						v5 *= 2
+						v6 *= 2
+						v7 *= 2
+					}
+					block[0], block[1], block[2], block[3] = v0, v1, v2, v3
+					block[4], block[5], block[6], block[7] = v4, v5, v6, v7
+				} else {
+					jxrInverse4Int32(block)
+					if i != 0 && scaled {
+						for j := range 16 {
+							block[j] *= 2
+						}
+					}
+				}
+				continue
+			}
 			values := [16]int64{
 				int64(src[0]), int64(src[1]), int64(src[2]), int64(src[3]),
 				int64(src[4]), int64(src[5]), int64(src[6]), int64(src[7]),
 				int64(src[8]), int64(src[9]), int64(src[10]), int64(src[11]),
 				int64(src[12]), int64(src[13]), int64(src[14]), int64(src[15]),
-			}
-			if jxrSafeBlock16(&values, longWord) {
-				if i != 0 && color == 1 {
-					values[0], values[1], values[2], values[3] = jxrT2x2Fast(values[0], values[1], values[2], values[3], 0)
-					values[1], values[2] = values[2], values[1]
-					if scaled {
-						values[0] *= 2
-						values[1] *= 2
-						values[2] *= 2
-						values[3] *= 2
-					}
-					src[0], src[1], src[2], src[3] = int32(values[0]), int32(values[1]), int32(values[2]), int32(values[3])
-				} else if i != 0 && color == 2 {
-					values[0], values[4] = jxrT2Fast(values[0], values[4])
-					values[0], values[1], values[2], values[3] = jxrT2x2Fast(values[0], values[1], values[2], values[3], 0)
-					values[1], values[2] = values[2], values[1]
-					values[4], values[6], values[5], values[7] = jxrT2x2Fast(values[4], values[6], values[5], values[7], 0)
-					values[5], values[6] = values[6], values[5]
-					if scaled {
-						for j := range 8 {
-							values[j] *= 2
-						}
-					}
-					for j := range 8 {
-						src[j] = int32(values[j])
-					}
-				} else {
-					jxrInverse4Fast(&values)
-					if i != 0 && scaled {
-						for j := range 16 {
-							values[j] *= 2
-						}
-					}
-					for j := range 16 {
-						src[j] = int32(values[j])
-					}
-				}
-				continue
 			}
 			if err := checkJXRWords(values[:], longWord); err != nil {
 				return err
@@ -403,42 +396,70 @@ func (c *jxrCoefficients) inverseSecondRangeInto(ctx context.Context, h *jxrHead
 			}
 			lowBase := i * 16
 			highBase := i * 256
-			for block := range blocks {
+			block := 0
+			if jxrUseAVX2 {
+				for ; block+8 <= blocks; block += 8 {
+					from := highBase + block*16
+					if !jxrInverse4Batch8Int32(outHigh[from:from+128], srcHigh[from:from+128], low[lowBase+block:lowBase+block+8], longWord) {
+						if err := jxrInverseSecondBlocksFallback(outHigh[from:], srcHigh[from:], low[lowBase+block:], 8, longWord); err != nil {
+							return err
+						}
+					}
+				}
+			}
+			for ; block+4 <= blocks; block += 4 {
 				from := highBase + block*16
-				src := srcHigh[from : from+16]
-				dst := outHigh[from : from+16]
-				values := [16]int64{
-					int64(low[lowBase+block]), int64(src[1]), int64(src[2]), int64(src[3]),
-					int64(src[4]), int64(src[5]), int64(src[6]), int64(src[7]),
-					int64(src[8]), int64(src[9]), int64(src[10]), int64(src[11]),
-					int64(src[12]), int64(src[13]), int64(src[14]), int64(src[15]),
-				}
-				if jxrSafeBlock16(&values, longWord) {
-					jxrInverse4Fast(&values)
-					dst[0], dst[1], dst[2], dst[3] = int32(values[0]), int32(values[1]), int32(values[2]), int32(values[3])
-					dst[4], dst[5], dst[6], dst[7] = int32(values[4]), int32(values[5]), int32(values[6]), int32(values[7])
-					dst[8], dst[9], dst[10], dst[11] = int32(values[8]), int32(values[9]), int32(values[10]), int32(values[11])
-					dst[12], dst[13], dst[14], dst[15] = int32(values[12]), int32(values[13]), int32(values[14]), int32(values[15])
-					continue
-				}
-				if err := checkJXRWords(values[:], longWord); err != nil {
-					return err
-				}
-				check := newJXRArithmetic(longWord)
-				jxrInverse4(&values, &check)
-				if err := check.error(); err != nil {
-					return err
-				}
-				if err := checkJXRWords(values[:], longWord); err != nil {
-					return err
-				}
-				for j := range 16 {
-					dst[j] = int32(values[j])
+				if !jxrInverse4Batch4Int32(outHigh[from:from+64], srcHigh[from:from+64], low[lowBase+block:lowBase+block+4], longWord) {
+					if err := jxrInverseSecondBlocksFallback(outHigh[from:], srcHigh[from:], low[lowBase+block:], 4, longWord); err != nil {
+						return err
+					}
 				}
 			}
 		}
 	}
 	return ctx.Err()
+}
+
+// jxrInverseSecondBlocksFallback 在批处理触发安全边界回退时逐块执行三十二位快路或六十四位精确范围校验
+// 入参: outHigh 目标连续样本切片, srcHigh 源连续高通切片, dc 连续低通重建切片, count 块数, longWord 是否使用三十二位范围
+// 返回: error 数值范围错误
+func jxrInverseSecondBlocksFallback(outHigh, srcHigh, dc []int32, count int, longWord bool) error {
+	for b := range count {
+		src := srcHigh[b*16 : b*16+16]
+		dst := outHigh[b*16 : b*16+16]
+		v32 := [16]int32{
+			dc[b], src[1], src[2], src[3],
+			src[4], src[5], src[6], src[7],
+			src[8], src[9], src[10], src[11],
+			src[12], src[13], src[14], src[15],
+		}
+		if jxrSafeBlock16Int32(&v32, longWord) {
+			jxrInverse4Int32(&v32)
+			copy(dst, v32[:])
+			continue
+		}
+		values := [16]int64{
+			int64(v32[0]), int64(v32[1]), int64(v32[2]), int64(v32[3]),
+			int64(v32[4]), int64(v32[5]), int64(v32[6]), int64(v32[7]),
+			int64(v32[8]), int64(v32[9]), int64(v32[10]), int64(v32[11]),
+			int64(v32[12]), int64(v32[13]), int64(v32[14]), int64(v32[15]),
+		}
+		if err := checkJXRWords(values[:], longWord); err != nil {
+			return err
+		}
+		check := newJXRArithmetic(longWord)
+		jxrInverse4(&values, &check)
+		if err := check.error(); err != nil {
+			return err
+		}
+		if err := checkJXRWords(values[:], longWord); err != nil {
+			return err
+		}
+		for j := range 16 {
+			dst[j] = int32(values[j])
+		}
+	}
+	return nil
 }
 
 // jxrForward4 执行四乘四可逆整数正变换，输出排列对应解码端的系数顺序

@@ -1,0 +1,208 @@
+// Copyright 2026 肖其顿 (XIAO QI DUN)
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+// http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+//go:build amd64
+
+package jxrgo
+
+// init 在amd64平台通过零依赖CPUID与XGETBV探测OS与CPU的AVX2支持状态
+func init() {
+	jxrUseAVX2 = jxrDetectAVX2()
+}
+
+// jxrDetectAVX2 使用CPUID与XGETBV指令探测当前处理器及操作系统是否完整支持AVX2
+// 返回: bool 支持AVX2时为真
+func jxrDetectAVX2() bool
+
+// jxrInverse4Int32AVX2 使用AVX2指令原地执行单个四乘四块的纯三十二位整数逆变换
+// 入参: v 处于安全范围的十六个三十二位变换系数指针
+//
+//go:noescape
+func jxrInverse4Int32AVX2(v *[16]int32)
+
+// jxrInverse4Batch8Int32AVX2 使用AVX2八路并发校验并执行八个连续四乘四块的整数逆变换
+// 入参: dst 目标样本首元素指针, src 源高通首元素指针, dc 八个低通重建值首元素指针, limit 安全上界偏移
+// 返回: bool 全部八块均在安全范围内并完成写入时为真
+//
+//go:noescape
+func jxrInverse4Batch8Int32AVX2(dst, src, dc *int32, limit uint32) bool
+
+// jxrOverlap4x4Int32AVX2 使用AVX2指令原地执行单个四乘四块的纯三十二位重叠后滤波
+// 入参: v 处于安全范围的十六个三十二位输入值指针
+//
+//go:noescape
+func jxrOverlap4x4Int32AVX2(v *[16]int32)
+
+// jxrOverlap4x4PatchInt32AVX2 使用AVX2指令直接对四个二乘二微块执行安全检测与原地重叠后滤波
+// 入参: s00, s01, s10, s11 四个二乘二微块起始元素指针, limit 安全上界偏移
+// 返回: bool 处于安全范围内并完成原地写入时为真
+//
+//go:noescape
+func jxrOverlap4x4PatchInt32AVX2(s00, s01, s10, s11 *int32, limit uint32) bool
+
+// jxrPackGrayPlanar8AVX2 使用AVX2指令将同宏块相邻两微块共八像素安全打包为单平面无符号十六位样本
+// 入参: src 首微块起始元素指针, dst0 目标平面切片首元素指针, offRound 偏置与舍入之和, high 裁剪上限, scale 右移位数
+// 返回: bool 全部输入处于安全范围内并完成写入时为真
+//
+//go:noescape
+func jxrPackGrayPlanar8AVX2(src *int32, dst0 *uint16, offRound, high int32, scale uint32) bool
+
+// jxrPackRGBPlanar8AVX2 使用AVX2指令将同宏块相邻两微块共八像素执行YCoCg到RGB逆变换并写入三平面
+// 入参: src 首微块分量零起始元素指针, dst0, dst1, dst2 三个目标平面首元素指针, offRound 偏置与舍入之和, high 裁剪上限, scale 右移位数
+// 返回: bool 全部输入处于安全范围内并完成写入时为真
+//
+//go:noescape
+func jxrPackRGBPlanar8AVX2(src *int32, dst0, dst1, dst2 *uint16, offRound, high int32, scale uint32) bool
+
+// jxrPackCMYKPlanar8AVX2 使用AVX2指令将同宏块相邻两微块共八像素执行YUVK到CMYK逆变换并写入四平面
+// 入参: src 首微块分量零起始元素指针, dst0, dst1, dst2, dst3 四个目标平面首元素指针, halfOff 半偏置, round 舍入量, high 裁剪上限, scale 右移位数
+// 返回: bool 全部输入处于安全范围内并完成写入时为真
+//
+//go:noescape
+func jxrPackCMYKPlanar8AVX2(src *int32, dst0, dst1, dst2, dst3 *uint16, halfOff, round, high int32, scale uint32) bool
+
+// jxrInverse4Int32 执行单个四乘四块的纯三十二位逆变换，优先分派至AVX2路径
+// 入参: v 处于安全范围的十六个三十二位变换系数指针
+func jxrInverse4Int32(v *[16]int32) {
+	if jxrUseAVX2 {
+		jxrInverse4Int32AVX2(v)
+		return
+	}
+	jxrInverse4Int32Scalar(v)
+}
+
+// jxrInverse4Batch8Int32 校验并执行八个连续四乘四块的纯三十二位逆变换，优先分派至AVX2路径
+// 入参: dst 长度不少于一百二十八的目标切片, src 长度不少于一百二十八的源高通切片, dc 长度不少于八的低通切片, longWord 是否使用三十二位范围
+// 返回: bool 全部八块均处于安全范围内并完成写入时为真
+func jxrInverse4Batch8Int32(dst, src, dc []int32, longWord bool) bool {
+	_ = dst[127]
+	_ = src[127]
+	_ = dc[7]
+	if jxrUseAVX2 {
+		return jxrInverse4Batch8Int32AVX2(&dst[0], &src[0], &dc[0], jxrSafeLimitInt32(longWord))
+	}
+	return jxrInverse4BatchScalar(dst, src, dc, 8, longWord)
+}
+
+// jxrInverse4Batch4Int32 校验并执行四个连续四乘四块的纯三十二位逆变换
+// 入参: dst 长度不少于六十四的目标切片, src 长度不少于六十四的源高通切片, dc 长度不少于四的低通切片, longWord 是否使用三十二位范围
+// 返回: bool 全部四块均处于安全范围内并完成写入时为真
+func jxrInverse4Batch4Int32(dst, src, dc []int32, longWord bool) bool {
+	_ = dst[63]
+	_ = src[63]
+	_ = dc[3]
+	return jxrInverse4BatchScalar(dst, src, dc, 4, longWord)
+}
+
+// jxrOverlap4x4Int32 执行单个四乘四块的纯三十二位重叠后滤波，优先分派至AVX2路径
+// 入参: v 处于安全范围的十六个三十二位输入值指针
+func jxrOverlap4x4Int32(v *[16]int32) {
+	if jxrUseAVX2 {
+		jxrOverlap4x4Int32AVX2(v)
+		return
+	}
+	jxrOverlap4x4Int32Scalar(v)
+}
+
+// jxrOverlap4x4PatchInt32 对四个二乘二微块执行安全检测与纯三十二位原地重叠后滤波，优先分派至AVX2路径
+// 入参: s00, s01, s10, s11 四个长度不少于六的三十二位子块切片, longWord 是否使用三十二位范围
+// 返回: bool 处于安全范围内并完成原地滤波时为真
+func jxrOverlap4x4PatchInt32(s00, s01, s10, s11 []int32, longWord bool) bool {
+	_ = s00[5]
+	_ = s01[5]
+	_ = s10[5]
+	_ = s11[5]
+	if jxrUseAVX2 {
+		return jxrOverlap4x4PatchInt32AVX2(&s00[0], &s01[0], &s10[0], &s11[0], jxrSafeLimitInt32(longWord))
+	}
+	return jxrOverlap4x4PatchInt32Scalar(s00, s01, s10, s11, longWord)
+}
+
+// jxrPackGrayPlanar8 将同宏块相邻两微块共八像素安全打包为单平面无符号十六位样本，优先分派至AVX2路径
+// 入参: src 首微块起始切片, dst 目标平面切片, offRound 偏置与舍入之和, high 裁剪上限, scale 右移位数
+// 返回: bool 全部输入处于安全范围内并完成写入时为真
+func jxrPackGrayPlanar8(src []int32, dst []uint16, offRound, high int32, scale uint8) bool {
+	_ = src[19]
+	_ = dst[7]
+	if jxrUseAVX2 {
+		return jxrPackGrayPlanar8AVX2(&src[0], &dst[0], offRound, high, uint32(scale))
+	}
+	return jxrPackGrayPlanar8Scalar(src, dst, offRound, high, scale)
+}
+
+// jxrPackRGBPlanar8 将同宏块相邻两微块共八像素执行YCoCg到RGB逆变换并写入三平面，优先分派至AVX2路径
+// 入参: src 首微块分量零起始切片, d0, d1, d2 三个目标平面切片, offRound 偏置与舍入之和, high 裁剪上限, scale 右移位数
+// 返回: bool 全部输入处于安全范围内并完成写入时为真
+func jxrPackRGBPlanar8(src []int32, d0, d1, d2 []uint16, offRound, high int32, scale uint8) bool {
+	_ = src[531]
+	_ = d0[7]
+	_ = d1[7]
+	_ = d2[7]
+	if jxrUseAVX2 {
+		return jxrPackRGBPlanar8AVX2(&src[0], &d0[0], &d1[0], &d2[0], offRound, high, uint32(scale))
+	}
+	return jxrPackRGBPlanar8Scalar(src, d0, d1, d2, offRound, high, scale)
+}
+
+// jxrPackCMYKPlanar8 将同宏块相邻两微块共八像素执行YUVK到CMYK逆变换并写入四平面，优先分派至AVX2路径
+// 入参: src 首微块分量零起始切片, d0, d1, d2, d3 四个目标平面切片, halfOff 半偏置, round 舍入量, high 裁剪上限, scale 右移位数
+// 返回: bool 全部输入处于安全范围内并完成写入时为真
+func jxrPackCMYKPlanar8(src []int32, d0, d1, d2, d3 []uint16, halfOff, round, high int32, scale uint8) bool {
+	_ = src[787]
+	_ = d0[7]
+	_ = d1[7]
+	_ = d2[7]
+	_ = d3[7]
+	if jxrUseAVX2 {
+		return jxrPackCMYKPlanar8AVX2(&src[0], &d0[0], &d1[0], &d2[0], &d3[0], halfOff, round, high, uint32(scale))
+	}
+	return jxrPackCMYKPlanar8Scalar(src, d0, d1, d2, d3, halfOff, round, high, scale)
+}
+
+// jxrPackGrayPlanar4 将单个四像素微块安全打包为单平面无符号十六位样本
+// 入参: src 源样本切片, dst 目标平面切片, offRound 偏置与舍入之和, high 裁剪上限, scale 右移位数
+// 返回: bool 全部输入处于安全范围内并完成写入时为真
+func jxrPackGrayPlanar4(src []int32, dst []uint16, offRound, high int32, scale uint8) bool {
+	_ = src[3]
+	_ = dst[3]
+	return jxrPackGrayPlanar4Scalar(src, dst, offRound, high, scale)
+}
+
+// jxrPackRGBPlanar4 将单个四像素微块执行YCoCg到RGB逆变换并写入三平面
+// 入参: s0, s1, s2 三分量源样本切片, d0, d1, d2 三个目标平面切片, offRound 偏置与舍入之和, high 裁剪上限, scale 右移位数
+// 返回: bool 全部输入处于安全范围内并完成写入时为真
+func jxrPackRGBPlanar4(s0, s1, s2 []int32, d0, d1, d2 []uint16, offRound, high int32, scale uint8) bool {
+	_ = s0[3]
+	_ = s1[3]
+	_ = s2[3]
+	_ = d0[3]
+	_ = d1[3]
+	_ = d2[3]
+	return jxrPackRGBPlanar4Scalar(s0, s1, s2, d0, d1, d2, offRound, high, scale)
+}
+
+// jxrPackCMYKPlanar4 将单个四像素微块执行YUVK到CMYK逆变换并写入四平面
+// 入参: s0, s1, s2, s3 四分量源样本切片, d0, d1, d2, d3 四个目标平面切片, halfOff 半偏置, round 舍入量, high 裁剪上限, scale 右移位数
+// 返回: bool 全部输入处于安全范围内并完成写入时为真
+func jxrPackCMYKPlanar4(s0, s1, s2, s3 []int32, d0, d1, d2, d3 []uint16, halfOff, round, high int32, scale uint8) bool {
+	_ = s0[3]
+	_ = s1[3]
+	_ = s2[3]
+	_ = s3[3]
+	_ = d0[3]
+	_ = d1[3]
+	_ = d2[3]
+	_ = d3[3]
+	return jxrPackCMYKPlanar4Scalar(s0, s1, s2, s3, d0, d1, d2, d3, halfOff, round, high, scale)
+}

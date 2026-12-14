@@ -1,0 +1,409 @@
+// Copyright 2026 肖其顿 (XIAO QI DUN)
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+// http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package jxrgo
+
+// jxrSafeInt32Limit与jxrSafePixelInt32Limit限制纯三十二位逆变换、重叠滤波与像素打包快路径的安全输入上界
+const (
+	jxrSafeInt32Limit      = uint32(1 << 24)
+	jxrSafePixelInt32Limit = uint32(1 << 26)
+)
+
+// jxrUseAVX2与jxrUseNEON保存当前平台是否启用AVX2或NEON向量化加速路径
+var (
+	jxrUseAVX2 bool
+	jxrUseNEON bool
+)
+
+// jxrSafeLimitInt32 返回对应字长模式的纯三十二位零溢出安全上界
+// 入参: longWord 是否使用三十二位范围
+// 返回: uint32 纯三十二位安全偏移上界
+func jxrSafeLimitInt32(longWord bool) uint32 {
+	if longWord {
+		return jxrSafeInt32Limit
+	}
+	return uint32(jxrSafeShortLimit)
+}
+
+// jxrSafeBlock16Int32 用单次位掩码或汇总判断十六个三十二位值是否均处于纯三十二位零溢出快路径安全范围内
+// 入参: v 待检查的十六个三十二位系数, longWord 是否使用三十二位范围
+// 返回: bool 全部值处于安全范围内时为真
+func jxrSafeBlock16Int32(v *[16]int32, longWord bool) bool {
+	offset := jxrSafeLimitInt32(longWord)
+	acc := (uint32(v[0]) + offset) | (uint32(v[1]) + offset) | (uint32(v[2]) + offset) | (uint32(v[3]) + offset) |
+		(uint32(v[4]) + offset) | (uint32(v[5]) + offset) | (uint32(v[6]) + offset) | (uint32(v[7]) + offset) |
+		(uint32(v[8]) + offset) | (uint32(v[9]) + offset) | (uint32(v[10]) + offset) | (uint32(v[11]) + offset) |
+		(uint32(v[12]) + offset) | (uint32(v[13]) + offset) | (uint32(v[14]) + offset) | (uint32(v[15]) + offset)
+	return acc < offset<<1
+}
+
+// jxrT2x2FastInt32 执行纯三十二位无校验带舍入量四点整数变换
+// 入参: a, b, c, d 处于安全范围的三十二位输入值, round 零或一的舍入量
+// 返回: int32 四个变换值
+func jxrT2x2FastInt32(a, b, c, d, round int32) (int32, int32, int32, int32) {
+	a += d
+	b -= c
+	t := (a - b + round) >> 1
+	oldC := c
+	c, d = t-d, t-oldC
+	a -= d
+	b += c
+	return a, b, c, d
+}
+
+// jxrT2FastInt32 执行纯三十二位无校验两点整数逆变换
+// 入参: a, b 处于安全范围的三十二位输入值
+// 返回: int32 两个变换值
+func jxrT2FastInt32(a, b int32) (int32, int32) {
+	a -= (b + 1) >> 1
+	b += a
+	return a, b
+}
+
+// jxrInverse4Int32Scalar 执行纯三十二位标量四乘四整数逆变换，原地替换系数
+// 入参: values 处于安全范围的十六个三十二位变换系数
+func jxrInverse4Int32Scalar(values *[16]int32) {
+	v0, v1, v2, v3 := values[0], values[8], values[4], values[6]
+	v4, v5, v6, v7 := values[2], values[10], values[14], values[12]
+	v8, v9, v10, v11 := values[1], values[11], values[15], values[13]
+	v12, v13, v14, v15 := values[9], values[3], values[7], values[5]
+	v0 += v5
+	v1 -= v4
+	t := (v0 - v1 + 1) >> 1
+	oldC := v4
+	v4, v5 = t-v5, t-oldC
+	v0 -= v5
+	v1 += v4
+	v3 += v7
+	v2 -= v6
+	v7 -= v3 >> 1
+	v6 += (v2 + 1) >> 1
+	v2 -= (3*v3 + 4) >> 3
+	v3 += (3*v2 + 4) >> 3
+	v6 -= (3*v7 + 4) >> 3
+	v7 += (3*v6 + 4) >> 3
+	v6 -= (v3 + 1) >> 1
+	v7 = ((v2 + 1) >> 1) - v7
+	v3 += v6
+	v2 -= v7
+	v12 += v13
+	v8 -= v9
+	v13 -= v12 >> 1
+	v9 += (v8 + 1) >> 1
+	v8 -= (3*v12 + 4) >> 3
+	v12 += (3*v8 + 4) >> 3
+	v9 -= (3*v13 + 4) >> 3
+	v13 += (3*v9 + 4) >> 3
+	v9 -= (v12 + 1) >> 1
+	v13 = ((v8 + 1) >> 1) - v13
+	v12 += v9
+	v8 -= v13
+	v15 += v10
+	v14 -= v11
+	t1, t2 := v15>>1, v14>>1
+	v10 -= t1
+	v11 += t2
+	v10 -= (v11*3 + 3) >> 3
+	v11 += (v10*3 + 3) >> 2
+	v10 -= (v11*3 + 4) >> 3
+	v11 -= t2
+	v10 += t1
+	v14 += v11
+	v15 -= v10
+	v11, v14 = -v11, -v14
+	v0 += v15
+	v3 -= v12
+	t = (v0 - v3) >> 1
+	oldC = v12
+	v12, v15 = t-v15, t-oldC
+	v0 -= v15
+	v3 += v12
+	v5 += v10
+	v6 -= v9
+	t = (v5 - v6) >> 1
+	oldC = v9
+	v9, v10 = t-v10, t-oldC
+	v5 -= v10
+	v6 += v9
+	v1 += v14
+	v2 -= v13
+	t = (v1 - v2) >> 1
+	oldC = v13
+	v13, v14 = t-v14, t-oldC
+	v1 -= v14
+	v2 += v13
+	v4 += v11
+	v7 -= v8
+	t = (v4 - v7) >> 1
+	oldC = v8
+	v8, v11 = t-v11, t-oldC
+	v4 -= v11
+	v7 += v8
+	values[0], values[1], values[2], values[3] = v0, v1, v2, v3
+	values[4], values[5], values[6], values[7] = v4, v5, v6, v7
+	values[8], values[9], values[10], values[11] = v8, v9, v10, v11
+	values[12], values[13], values[14], values[15] = v12, v13, v14, v15
+}
+
+// jxrInverse4BatchScalar 按批校验并执行count个连续四乘四块的纯三十二位标量逆变换，任一块超界时保持目标未改并返回假
+// 入参: dst 目标连续样本切片, src 源连续高通切片, dc 连续低通重建切片, count 批块数, longWord 是否使用三十二位范围
+// 返回: bool 全部块均在安全范围内并完成写入时为真
+func jxrInverse4BatchScalar(dst, src, dc []int32, count int, longWord bool) bool {
+	offset := jxrSafeLimitInt32(longWord)
+	limit2 := offset << 1
+	var acc uint32
+	for b := range count {
+		s := src[b*16 : b*16+16]
+		acc |= (uint32(dc[b]) + offset) | (uint32(s[1]) + offset) | (uint32(s[2]) + offset) | (uint32(s[3]) + offset) |
+			(uint32(s[4]) + offset) | (uint32(s[5]) + offset) | (uint32(s[6]) + offset) | (uint32(s[7]) + offset) |
+			(uint32(s[8]) + offset) | (uint32(s[9]) + offset) | (uint32(s[10]) + offset) | (uint32(s[11]) + offset) |
+			(uint32(s[12]) + offset) | (uint32(s[13]) + offset) | (uint32(s[14]) + offset) | (uint32(s[15]) + offset)
+	}
+	if acc >= limit2 {
+		return false
+	}
+	for b := range count {
+		s := src[b*16 : b*16+16]
+		d := dst[b*16 : b*16+16]
+		var block [16]int32
+		block[0] = dc[b]
+		copy(block[1:], s[1:])
+		jxrInverse4Int32Scalar(&block)
+		copy(d, block[:])
+	}
+	return true
+}
+
+// jxrOverlap4x4Int32Scalar 执行纯三十二位标量四乘四重叠后滤波，原地替换输入
+// 入参: v 处于安全范围的十六个三十二位输入值
+func jxrOverlap4x4Int32Scalar(v *[16]int32) {
+	v0, v1, v2, v3 := v[0], v[1], v[2], v[3]
+	v4, v5, v6, v7 := v[4], v[5], v[6], v[7]
+	v8, v9, v10, v11 := v[8], v[9], v[10], v[11]
+	v12, v13, v14, v15 := v[12], v[13], v[14], v[15]
+	v0 += v15
+	v3 -= v12
+	t := (v0 - v3) >> 1
+	oldC := v12
+	v12, v15 = t-v15, t-oldC
+	v0 -= v15
+	v3 += v12
+	v1 += v14
+	v2 -= v13
+	t = (v1 - v2) >> 1
+	oldC = v13
+	v13, v14 = t-v14, t-oldC
+	v1 -= v14
+	v2 += v13
+	v4 += v11
+	v7 -= v8
+	t = (v4 - v7) >> 1
+	oldC = v8
+	v8, v11 = t-v11, t-oldC
+	v4 -= v11
+	v7 += v8
+	v5 += v10
+	v6 -= v9
+	t = (v5 - v6) >> 1
+	oldC = v9
+	v9, v10 = t-v10, t-oldC
+	v5 -= v10
+	v6 += v9
+	v13 -= (v12 + 1) >> 1
+	v12 += (v13 + 1) >> 1
+	v9 -= (v8 + 1) >> 1
+	v8 += (v9 + 1) >> 1
+	v7 -= (v3 + 1) >> 1
+	v3 += (v7 + 1) >> 1
+	v6 -= (v2 + 1) >> 1
+	v2 += (v6 + 1) >> 1
+	v15 += v10
+	v14 -= v11
+	t1, t2 := v15>>1, v14>>1
+	v10 -= t1
+	v11 += t2
+	v10 -= (v11*3 + 6) >> 3
+	v11 += (v10*3 + 2) >> 2
+	v10 -= (v11*3 + 4) >> 3
+	v11 -= t2
+	v10 += t1
+	v14 += v11
+	v15 -= v10
+	v0 += v15
+	v15 = (v0 >> 1) - v15
+	v0 += (v15 * 3) >> 3
+	v15 += (v0 * 3) >> 4
+	v15 += v0 >> 7
+	v15 -= v0 >> 10
+	v1 += v14
+	v14 = (v1 >> 1) - v14
+	v1 += (v14 * 3) >> 3
+	v14 += (v1 * 3) >> 4
+	v14 += v1 >> 7
+	v14 -= v1 >> 10
+	v4 += v11
+	v11 = (v4 >> 1) - v11
+	v4 += (v11 * 3) >> 3
+	v11 += (v4 * 3) >> 4
+	v11 += v4 >> 7
+	v11 -= v4 >> 10
+	v5 += v10
+	v10 = (v5 >> 1) - v10
+	v5 += (v10 * 3) >> 3
+	v10 += (v5 * 3) >> 4
+	v10 += v5 >> 7
+	v10 -= v5 >> 10
+	v3 -= v12
+	v0 += (v15*3 + 4) >> 3
+	v15 -= v3 >> 1
+	v12 = ((v0 - v3) >> 1) - v12
+	v12, v15 = v15, v12
+	v0 -= v15
+	v3 += v12
+	v2 -= v13
+	v1 += (v14*3 + 4) >> 3
+	v14 -= v2 >> 1
+	v13 = ((v1 - v2) >> 1) - v13
+	v13, v14 = v14, v13
+	v1 -= v14
+	v2 += v13
+	v7 -= v8
+	v4 += (v11*3 + 4) >> 3
+	v11 -= v7 >> 1
+	v8 = ((v4 - v7) >> 1) - v8
+	v8, v11 = v11, v8
+	v4 -= v11
+	v7 += v8
+	v6 -= v9
+	v5 += (v10*3 + 4) >> 3
+	v10 -= v6 >> 1
+	v9 = ((v5 - v6) >> 1) - v9
+	v9, v10 = v10, v9
+	v5 -= v10
+	v6 += v9
+	v[0], v[1], v[2], v[3] = v0, v1, v2, v3
+	v[4], v[5], v[6], v[7] = v4, v5, v6, v7
+	v[8], v[9], v[10], v[11] = v8, v9, v10, v11
+	v[12], v[13], v[14], v[15] = v12, v13, v14, v15
+}
+
+// jxrOverlap4x4PatchInt32Scalar 从四个二乘二微块切片执行安全检测与纯三十二位标量重叠后滤波
+// 入参: s00, s01, s10, s11 四个长度不少于六的三十二位子块切片, longWord 是否使用三十二位范围
+// 返回: bool 处于安全范围内并完成原地滤波时为真
+func jxrOverlap4x4PatchInt32Scalar(s00, s01, s10, s11 []int32, longWord bool) bool {
+	values := [16]int32{
+		s00[0], s00[1], s01[0], s01[1],
+		s00[4], s00[5], s01[4], s01[5],
+		s10[0], s10[1], s11[0], s11[1],
+		s10[4], s10[5], s11[4], s11[5],
+	}
+	if !jxrSafeBlock16Int32(&values, longWord) {
+		return false
+	}
+	jxrOverlap4x4Int32Scalar(&values)
+	s00[0], s00[1], s00[4], s00[5] = values[0], values[1], values[4], values[5]
+	s01[0], s01[1], s01[4], s01[5] = values[2], values[3], values[6], values[7]
+	s10[0], s10[1], s10[4], s10[5] = values[8], values[9], values[12], values[13]
+	s11[0], s11[1], s11[4], s11[5] = values[10], values[11], values[14], values[15]
+	return true
+}
+
+// jxrPackGrayPlanar4Scalar 在纯三十二位安全范围内将单个四像素微块打包为单平面无符号十六位样本
+// 入参: src 长度不少于四的样本切片, dst 长度不少于四的目标切片, offRound 偏置与舍入之和, high 裁剪上限, scale 右移位数
+// 返回: bool 全部输入处于安全范围内并完成写入时为真
+func jxrPackGrayPlanar4Scalar(src []int32, dst []uint16, offRound, high int32, scale uint8) bool {
+	a0, a1, a2, a3 := src[0], src[1], src[2], src[3]
+	if ((uint32(a0) + jxrSafePixelInt32Limit) | (uint32(a1) + jxrSafePixelInt32Limit) | (uint32(a2) + jxrSafePixelInt32Limit) | (uint32(a3) + jxrSafePixelInt32Limit)) >= jxrSafePixelInt32Limit<<1 {
+		return false
+	}
+	dst[0] = uint16(min(high, max(0, (a0+offRound)>>scale)))
+	dst[1] = uint16(min(high, max(0, (a1+offRound)>>scale)))
+	dst[2] = uint16(min(high, max(0, (a2+offRound)>>scale)))
+	dst[3] = uint16(min(high, max(0, (a3+offRound)>>scale)))
+	return true
+}
+
+// jxrPackRGBPlanar4Scalar 在纯三十二位安全范围内将单个四像素微块执行YCoCg到RGB逆变换并写入三平面
+// 入参: s0, s1, s2 长度不少于四的三分量样本切片, d0, d1, d2 长度不少于四的目标切片, offRound 偏置与舍入之和, high 裁剪上限, scale 右移位数
+// 返回: bool 全部输入处于安全范围内并完成写入时为真
+func jxrPackRGBPlanar4Scalar(s0, s1, s2 []int32, d0, d1, d2 []uint16, offRound, high int32, scale uint8) bool {
+	var ov uint32
+	for k := range 4 {
+		ov |= (uint32(s0[k]) + jxrSafePixelInt32Limit) | (uint32(s1[k]) + jxrSafePixelInt32Limit) | (uint32(s2[k]) + jxrSafePixelInt32Limit)
+	}
+	if ov >= jxrSafePixelInt32Limit<<1 {
+		return false
+	}
+	for k := range 4 {
+		v0, v1, v2 := s0[k], s1[k], s2[k]
+		t := -v1
+		g := v0 - (t >> 1)
+		r := t + g - ((v2 + 1) >> 1)
+		b := v2 + r
+		d0[k] = uint16(min(high, max(0, (r+offRound)>>scale)))
+		d1[k] = uint16(min(high, max(0, (g+offRound)>>scale)))
+		d2[k] = uint16(min(high, max(0, (b+offRound)>>scale)))
+	}
+	return true
+}
+
+// jxrPackCMYKPlanar4Scalar 在纯三十二位安全范围内将单个四像素微块执行YUVK到CMYK逆变换并写入四平面
+// 入参: s0, s1, s2, s3 长度不少于四的四分量样本切片, d0, d1, d2, d3 长度不少于四的目标切片, halfOff 半偏置, round 舍入量, high 裁剪上限, scale 右移位数
+// 返回: bool 全部输入处于安全范围内并完成写入时为真
+func jxrPackCMYKPlanar4Scalar(s0, s1, s2, s3 []int32, d0, d1, d2, d3 []uint16, halfOff, round, high int32, scale uint8) bool {
+	var ov uint32
+	for k := range 4 {
+		ov |= (uint32(s0[k]) + jxrSafePixelInt32Limit) | (uint32(s1[k]) + jxrSafePixelInt32Limit) | (uint32(s2[k]) + jxrSafePixelInt32Limit) | (uint32(s3[k]) + jxrSafePixelInt32Limit)
+	}
+	if ov >= jxrSafePixelInt32Limit<<1 {
+		return false
+	}
+	posOff, negOff := halfOff+round, round-halfOff
+	for k := range 4 {
+		v0, v1, v2, v3 := s0[k], s1[k], s2[k], s3[k]
+		kv := v3 + (v0 >> 1)
+		mv := kv - v0 - (v1 >> 1)
+		cv := v1 + mv + (v2 >> 1)
+		yv := cv - v2
+		d0[k] = uint16(min(high, max(0, (cv+posOff)>>scale)))
+		d1[k] = uint16(min(high, max(0, (mv+posOff)>>scale)))
+		d2[k] = uint16(min(high, max(0, (yv+posOff)>>scale)))
+		d3[k] = uint16(min(high, max(0, (kv+negOff)>>scale)))
+	}
+	return true
+}
+
+// jxrPackGrayPlanar8Scalar 在纯三十二位安全范围内将同宏块相邻两微块共八像素打包为单平面样本
+// 入参: src 首微块起始切片，次微块位于偏移十六处, dst 长度不少于八的目标切片, offRound 偏置与舍入之和, high 裁剪上限, scale 右移位数
+// 返回: bool 全部输入处于安全范围内并完成写入时为真
+func jxrPackGrayPlanar8Scalar(src []int32, dst []uint16, offRound, high int32, scale uint8) bool {
+	return jxrPackGrayPlanar4Scalar(src[:4], dst[:4], offRound, high, scale) &&
+		jxrPackGrayPlanar4Scalar(src[16:20], dst[4:8], offRound, high, scale)
+}
+
+// jxrPackRGBPlanar8Scalar 在纯三十二位安全范围内将同宏块相邻两微块共八像素执行YCoCg到RGB逆变换并写入三平面
+// 入参: src 首微块分量零起始切片，分量一二位于偏移二百五十六与五百一十二处, d0, d1, d2 长度不少于八的目标切片, offRound 偏置与舍入之和, high 裁剪上限, scale 右移位数
+// 返回: bool 全部输入处于安全范围内并完成写入时为真
+func jxrPackRGBPlanar8Scalar(src []int32, d0, d1, d2 []uint16, offRound, high int32, scale uint8) bool {
+	return jxrPackRGBPlanar4Scalar(src[0:4], src[256:260], src[512:516], d0[0:4], d1[0:4], d2[0:4], offRound, high, scale) &&
+		jxrPackRGBPlanar4Scalar(src[16:20], src[272:276], src[528:532], d0[4:8], d1[4:8], d2[4:8], offRound, high, scale)
+}
+
+// jxrPackCMYKPlanar8Scalar 在纯三十二位安全范围内将同宏块相邻两微块共八像素执行YUVK到CMYK逆变换并写入四平面
+// 入参: src 首微块分量零起始切片，各分量间隔二百五十六, d0, d1, d2, d3 长度不少于八的目标切片, halfOff 半偏置, round 舍入量, high 裁剪上限, scale 右移位数
+// 返回: bool 全部输入处于安全范围内并完成写入时为真
+func jxrPackCMYKPlanar8Scalar(src []int32, d0, d1, d2, d3 []uint16, halfOff, round, high int32, scale uint8) bool {
+	return jxrPackCMYKPlanar4Scalar(src[0:4], src[256:260], src[512:516], src[768:772], d0[0:4], d1[0:4], d2[0:4], d3[0:4], halfOff, round, high, scale) &&
+		jxrPackCMYKPlanar4Scalar(src[16:20], src[272:276], src[528:532], src[784:788], d0[4:8], d1[4:8], d2[4:8], d3[4:8], halfOff, round, high, scale)
+}

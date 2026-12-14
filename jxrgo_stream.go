@@ -1057,16 +1057,14 @@ func checkJXRPlaneComponents(p *jxrPlane) error {
 // 返回: []uint8 逐分量量化参数，错误保存在读取器中
 func readJXRQuant(b *jxrBits, channels int) []uint8 {
 	if channels < 1 || channels > rasterMaxComponents {
-		if b.err == nil {
-			b.err = fmt.Errorf("%w: JPEG XR quantization component count", ErrInvalid)
-		}
+		b.fail(fmt.Errorf("%w: JPEG XR quantization component count", ErrInvalid))
 		return nil
 	}
 	if b.err != nil {
 		return nil
 	}
 	if err := b.parser.reserve(uint64(channels)); err != nil {
-		b.err = err
+		b.fail(err)
 		return nil
 	}
 	values := make([]uint8, channels)
@@ -1091,9 +1089,7 @@ func readJXRQuant(b *jxrBits, channels int) []uint8 {
 			values[i] = uint8(b.read(8))
 		}
 	default:
-		if b.err == nil {
-			b.err = fmt.Errorf("%w: JPEG XR quantization component mode", ErrUnsupported)
-		}
+		b.fail(fmt.Errorf("%w: JPEG XR quantization component mode", ErrUnsupported))
 	}
 	return values
 }

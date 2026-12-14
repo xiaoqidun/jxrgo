@@ -34,6 +34,7 @@ type jxrRegionRowOutput struct {
 	region    image.Rectangle
 	width     int
 	height    int
+	workers   int
 	transform uint8
 	alphaOnly bool
 	valueBuf  [8]int64
@@ -41,6 +42,7 @@ type jxrRegionRowOutput struct {
 	values    []int64
 	codes     []uint32
 	samples   *jxrUpsampleRows
+	alphaRows *jxrStripAlphaRows
 }
 
 // DecodeRegion 按显示方向逐块重建指定区域为原点归零的独立原生图像，不分配整幅系数图像
@@ -547,14 +549,36 @@ func (output *jxrRegionRowOutput) finish(ctx context.Context) error {
 	return ctx.Err()
 }
 
-// copy 将完整重建行的可见原生码值复制到目标区域，数值检查仍覆盖该块的全部可见样本
+// copy 将完整重建行的可见原生码值复制到目标区域，并在存在独立透明度流时同步推进对应可见行
 // 入参: ctx Context, h 当前样本窗口及目标行偏移, views 主平面样本, alpha 透明度视图, macroY 原块宏块行号
 // 返回: error 输出数值、分量或取消错误
 func (output *jxrRegionRowOutput) copy(ctx context.Context, h *jxrHeader, views []jxrComponentView, alpha *jxrComponentView, macroY int) error {
+	if err := output.copyMain(ctx, h, views, alpha, macroY); err != nil {
+		return err
+	}
+	if output.alphaRows != nil {
+		s := &output.source.primary
+		first, last := max(0, macroY*16-int(s.header.top)), min(int(s.header.height), (macroY+1)*16-int(s.header.top))
+		if first < last {
+			if err := output.alphaRows.copy(ctx, output, first, last); err != nil {
+				return err
+			}
+		}
+	}
+	return ctx.Err()
+}
+
+// copyMain 将完整重建行的主图可见原生码值复制到目标区域，数值检查仍覆盖该块的全部可见样本
+// 入参: ctx Context, h 当前样本窗口及目标行偏移, views 主平面样本, alpha 透明度视图, macroY 原块宏块行号
+// 返回: error 输出数值、分量或取消错误
+func (output *jxrRegionRowOutput) copyMain(ctx context.Context, h *jxrHeader, views []jxrComponentView, alpha *jxrComponentView, macroY int) error {
 	if color := output.source.container.format.color; color == 1 || color == 2 {
 		return output.copyNative(ctx, h, views, alpha, macroY)
 	}
 	if done, err := output.copyUnsignedFast(ctx, h, views, alpha, macroY); err != nil || done {
+		return err
+	}
+	if done, err := output.copyFloat32Fast(ctx, h, views, alpha, macroY); err != nil || done {
 		return err
 	}
 	if done, err := output.copyUpsampledFast(ctx, h, views, alpha, macroY); err != nil || done {
@@ -760,99 +784,353 @@ func (output *jxrRegionRowOutput) copyUnsignedFast(ctx context.Context, h *jxrHe
 	writeStart := max(0, region.Min.X-origin.X)
 	writeEnd := min(rowW, region.Max.X-origin.X)
 	writeLen := writeEnd - writeStart
+	hasAlpha := alpha != nil
+	rowCount := y1 - y0
+	if output.workers > 1 && rowCount >= 4 && rowW >= 256 {
+		return true, output.copyUnsignedFastParallel(ctx, s, spec, layout, aSpec, aLayout, hasAlpha, hLeft, hTop, rowW, macroY, writeStart, writeEnd, writeLen, regionW, p0, p1, p2, p3, pAlpha, y0, rowCount)
+	}
+	for y := y0; y < y1; y++ {
+		if err := output.copyUnsignedFastRow(ctx, s, &spec, layout, &aSpec, aLayout, hasAlpha, hLeft, hTop, rowW, macroY, writeStart, writeEnd, writeLen, regionW, p0, p1, p2, p3, pAlpha, y); err != nil {
+			return true, err
+		}
+	}
+	return true, ctx.Err()
+}
+
+// copyUnsignedFastParallel 在多核大宽度行带路径上并发转换无符号整数像素行，与单核路径分离避免规格结构逃逸
+// 入参: ctx Context, s 主码流, spec 主平面参数, layout 主平面布局, aSpec 透明度参数, aLayout 透明度布局, hasAlpha 是否含透明度, hLeft, hTop 源起点, rowW 源宽, macroY 宏块行号, writeStart, writeEnd, writeLen 可见写区间, regionW 目标行宽, p0, p1, p2, p3, pAlpha 目标平面切片, y0 起始行, rowCount 行数
+// 返回: error 数值范围或取消错误
+func (output *jxrRegionRowOutput) copyUnsignedFastParallel(ctx context.Context, s *jxrStream, spec jxrUnsignedFastSpec, layout jxrUnsignedViewLayout, aSpec jxrUnsignedFastSpec, aLayout jxrUnsignedViewLayout, hasAlpha bool, hLeft, hTop, rowW, macroY, writeStart, writeEnd, writeLen, regionW int, p0, p1, p2, p3, pAlpha []uint16, y0, rowCount int) error {
+	w := resolveJXRWorkers(output.workers, rowCount)
+	if w <= 1 {
+		for idx := range rowCount {
+			if err := output.copyUnsignedFastRow(ctx, s, &spec, layout, &aSpec, aLayout, hasAlpha, hLeft, hTop, rowW, macroY, writeStart, writeEnd, writeLen, regionW, p0, p1, p2, p3, pAlpha, y0+idx); err != nil {
+				return err
+			}
+		}
+		return ctx.Err()
+	}
+	if err := runJXRWorkers(ctx, w, rowCount, func(runCtx context.Context, idx int) error {
+		return output.copyUnsignedFastRow(runCtx, s, &spec, layout, &aSpec, aLayout, hasAlpha, hLeft, hTop, rowW, macroY, writeStart, writeEnd, writeLen, regionW, p0, p1, p2, p3, pAlpha, y0+idx)
+	}); err != nil {
+		return err
+	}
+	return ctx.Err()
+}
+
+// copyUnsignedFastRow 在无旋转无子采样的无符号整数路径上将单行重建样本写入目标平面切片，避免单核路径产生闭包堆分配
+// 入参: ctx Context, s 主码流, spec 主平面快路径参数, layout 主平面视图布局, aSpec 透明度参数, aLayout 透明度布局, hasAlpha 是否含透明度, hLeft, hTop 源起点, rowW 源宽, macroY 宏块行号, writeStart, writeEnd, writeLen 可见写区间, regionW 目标行宽, p0, p1, p2, p3, pAlpha 目标平面切片, y 宏块内行号
+// 返回: error 数值范围或取消错误
+func (output *jxrRegionRowOutput) copyUnsignedFastRow(ctx context.Context, s *jxrStream, spec *jxrUnsignedFastSpec, layout jxrUnsignedViewLayout, aSpec *jxrUnsignedFastSpec, aLayout jxrUnsignedViewLayout, hasAlpha bool, hLeft, hTop, rowW, macroY, writeStart, writeEnd, writeLen, regionW int, p0, p1, p2, p3, pAlpha []uint16, y int) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	origin, region := output.origin, output.region
+	sy := y + hTop
+	py := macroY*16 + y - int(s.header.top) + origin.Y
+	if py < region.Min.Y || py >= region.Max.Y || writeLen <= 0 {
+		for start := 0; start < rowW; start += 1024 {
+			if start > 0 {
+				if err := ctx.Err(); err != nil {
+					return err
+				}
+			}
+			seg := min(1024, rowW-start)
+			if err := jxrCheckUnsignedRow(spec, layout, sy, hLeft+start, seg); err != nil {
+				return err
+			}
+			if hasAlpha {
+				if err := jxrCheckUnsignedRow(aSpec, aLayout, sy, hLeft+start, seg); err != nil {
+					return err
+				}
+			}
+		}
+		return nil
+	}
+	for start := 0; start < writeStart; start += 1024 {
+		if start > 0 {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+		}
+		seg := min(1024, writeStart-start)
+		if err := jxrCheckUnsignedRow(spec, layout, sy, hLeft+start, seg); err != nil {
+			return err
+		}
+		if hasAlpha {
+			if err := jxrCheckUnsignedRow(aSpec, aLayout, sy, hLeft+start, seg); err != nil {
+				return err
+			}
+		}
+	}
+	dstBase := (py-region.Min.Y)*regionW + writeStart + origin.X - region.Min.X
+	for offX := 0; offX < writeLen; offX += 1024 {
+		if offX > 0 || writeStart > 0 {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+		}
+		seg := min(1024, writeLen-offX)
+		xLeft, dOff := hLeft+writeStart+offX, dstBase+offX
+		if !output.alphaOnly {
+			var d1, d2, d3 []uint16
+			if p1 != nil {
+				d1 = p1[dOff:]
+			}
+			if p2 != nil {
+				d2 = p2[dOff:]
+			}
+			if p3 != nil {
+				d3 = p3[dOff:]
+			}
+			if err := jxrWriteUnsignedPlanarRow(spec, layout, sy, xLeft, seg, p0[dOff:], d1, d2, d3); err != nil {
+				return err
+			}
+			if hasAlpha {
+				if err := jxrWriteUnsignedPlanarRow(aSpec, aLayout, sy, xLeft, seg, pAlpha[dOff:], nil, nil, nil); err != nil {
+					return err
+				}
+			}
+		} else if !hasAlpha {
+			if err := jxrWriteUnsignedPlanarRow(spec, layout, sy, xLeft, seg, pAlpha[dOff:], nil, nil, nil); err != nil {
+				return err
+			}
+		} else {
+			if err := jxrCheckUnsignedRow(spec, layout, sy, xLeft, seg); err != nil {
+				return err
+			}
+			if err := jxrWriteUnsignedPlanarRow(aSpec, aLayout, sy, xLeft, seg, pAlpha[dOff:], nil, nil, nil); err != nil {
+				return err
+			}
+		}
+	}
+	for start := writeEnd; start < rowW; start += 1024 {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		seg := min(1024, rowW-start)
+		if err := jxrCheckUnsignedRow(spec, layout, sy, hLeft+start, seg); err != nil {
+			return err
+		}
+		if hasAlpha {
+			if err := jxrCheckUnsignedRow(aSpec, aLayout, sy, hLeft+start, seg); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+// copyFloat32Fast 在无旋转无子采样的三十二位浮点路径上将重建行直接写入目标平面words切片
+// 入参: ctx Context, h 当前样本窗口及行偏移, views 主平面样本, alpha 透明度视图, macroY 原块宏块行号
+// 返回: bool 是否已由浮点快路径完成, error 数值范围或取消错误
+func (output *jxrRegionRowOutput) copyFloat32Fast(ctx context.Context, h *jxrHeader, views []jxrComponentView, alpha *jxrComponentView, macroY int) (bool, error) {
+	if output.transform != 0 || output.alphaOnly {
+		return false, nil
+	}
+	source := output.source
+	s := &source.primary
+	format := &source.container.format
+	if format.number != jxrFloat || h.depth != 7 || s.primary.mantissa > 23 || format.alpha != (alpha != nil) {
+		return false, nil
+	}
+	if !((h.color == 0 && s.primary.color == 0 && s.primary.channels == 1 && format.channels == 1) || (h.color == 7 && s.primary.color == 3 && s.primary.channels == 3 && format.channels == 3)) {
+		return false, nil
+	}
+	y0 := max(0, int(s.header.top)-macroY*16)
+	y1 := min(16, int(s.header.top)+int(s.header.height)-macroY*16)
+	if y0 >= y1 {
+		return true, ctx.Err()
+	}
+	rowW := int(s.header.width)
+	origin, region := output.origin, output.region
+	py0 := macroY*16 + y0 - int(s.header.top) + origin.Y
+	py1 := macroY*16 + y1 - int(s.header.top) + origin.Y
+	if origin.X < region.Min.X || origin.X+rowW > region.Max.X || py0 < region.Min.Y || py1 > region.Max.Y {
+		return false, nil
+	}
+	hLeft, hTop := int(h.left), int(h.top)
+	layout, ok := checkJXRUnsignedViews(views, s.primary.channels, hLeft, hTop+y0, rowW, y1-y0)
+	if !ok {
+		return false, nil
+	}
+	var aLayout jxrUnsignedViewLayout
+	var aMantissa, aBias uint8
+	var aScaled bool
+	if alpha != nil {
+		if s.alpha == nil || s.alpha.color != 0 || s.alpha.channels != 1 || s.alpha.mantissa > 23 {
+			return false, nil
+		}
+		var aOK bool
+		aLayout, aOK = checkJXRUnsignedViews([]jxrComponentView{*alpha}, 1, hLeft, hTop+y0, rowW, y1-y0)
+		if !aOK {
+			return false, nil
+		}
+		aMantissa, aBias, aScaled = s.alpha.mantissa, s.alpha.exponent, s.alpha.scaled
+	}
+	target := output.target
+	regionW, regionPixels := region.Dx(), region.Dx()*region.Dy()
+	needPlanes := format.channels
+	if alpha != nil {
+		needPlanes++
+	}
+	if len(target.planes) < needPlanes {
+		return false, nil
+	}
+	for i := range needPlanes {
+		if len(target.planes[i].words) < regionPixels {
+			return false, nil
+		}
+	}
+	p0 := target.planes[0].words
+	var p1, p2, pAlpha []uint32
+	if format.channels == 3 {
+		p1, p2 = target.planes[1].words, target.planes[2].words
+	}
+	if alpha != nil {
+		pAlpha = target.planes[len(target.planes)-1].words
+	}
+	data, vStride, vCols, vOffset := layout.data, layout.stride, layout.cols, layout.offset
+	aData, aStride, aCols, aOffset := aLayout.data, aLayout.stride, aLayout.cols, aLayout.offset
+	mantissa, bias, scaled := s.primary.mantissa, s.primary.exponent, s.primary.scaled
+	xOff := origin.X - region.Min.X
 	for y := y0; y < y1; y++ {
 		if err := ctx.Err(); err != nil {
 			return true, err
 		}
 		sy := y + hTop
 		py := macroY*16 + y - int(s.header.top) + origin.Y
-		if py < region.Min.Y || py >= region.Max.Y || writeLen <= 0 {
-			for start := 0; start < rowW; start += 1024 {
-				if start > 0 {
-					if err := ctx.Err(); err != nil {
-						return true, err
-					}
-				}
-				seg := min(1024, rowW-start)
-				if err := jxrCheckUnsignedRow(&spec, layout, sy, hLeft+start, seg); err != nil {
-					return true, err
-				}
-				if alpha != nil {
-					if err := jxrCheckUnsignedRow(&aSpec, aLayout, sy, hLeft+start, seg); err != nil {
-						return true, err
-					}
-				}
-			}
-			continue
+		dstBase := (py-region.Min.Y)*regionW + xOff
+		rowBase := (sy>>4)*vCols*vStride + vOffset + (sy&12)<<4 + (sy&3)<<2
+		aRowBase := 0
+		if alpha != nil {
+			aRowBase = (sy>>4)*aCols*aStride + aOffset + (sy&12)<<4 + (sy&3)<<2
 		}
-		for start := 0; start < writeStart; start += 1024 {
+		for start := 0; start < rowW; start += 1024 {
 			if start > 0 {
 				if err := ctx.Err(); err != nil {
 					return true, err
 				}
 			}
-			seg := min(1024, writeStart-start)
-			if err := jxrCheckUnsignedRow(&spec, layout, sy, hLeft+start, seg); err != nil {
-				return true, err
-			}
-			if alpha != nil {
-				if err := jxrCheckUnsignedRow(&aSpec, aLayout, sy, hLeft+start, seg); err != nil {
-					return true, err
+			n := min(1024, rowW-start)
+			dOff := dstBase + start
+			xBase := hLeft + start
+			if h.color == 0 {
+				d0 := p0[dOff : dOff+n]
+				i := 0
+				for ; i < n && (xBase+i)&3 != 0; i++ {
+					sx := xBase + i
+					v := int64(data[rowBase+(sx>>4)*vStride+(sx&12)<<2+(sx&3)])
+					if scaled {
+						v = (v + 3) >> 3
+					}
+					if v == -1<<31 {
+						return true, fmt.Errorf("%w: JPEG XR 32-bit coefficient range", ErrInvalid)
+					}
+					d0[i] = jxrFloat32BitsFast(v, mantissa, bias)
 				}
-			}
-		}
-		dstBase := (py-region.Min.Y)*regionW + writeStart + origin.X - region.Min.X
-		for offX := 0; offX < writeLen; offX += 1024 {
-			if offX > 0 || writeStart > 0 {
-				if err := ctx.Err(); err != nil {
-					return true, err
-				}
-			}
-			seg := min(1024, writeLen-offX)
-			xLeft, dOff := hLeft+writeStart+offX, dstBase+offX
-			if !output.alphaOnly {
-				var d1, d2, d3 []uint16
-				if p1 != nil {
-					d1 = p1[dOff:]
-				}
-				if p2 != nil {
-					d2 = p2[dOff:]
-				}
-				if p3 != nil {
-					d3 = p3[dOff:]
-				}
-				if err := jxrWriteUnsignedPlanarRow(&spec, layout, sy, xLeft, seg, p0[dOff:], d1, d2, d3); err != nil {
-					return true, err
-				}
-				if alpha != nil {
-					if err := jxrWriteUnsignedPlanarRow(&aSpec, aLayout, sy, xLeft, seg, pAlpha[dOff:], nil, nil, nil); err != nil {
-						return true, err
+				for ; i+4 <= n; i += 4 {
+					sx := xBase + i
+					idx := rowBase + (sx>>4)*vStride + (sx&12)<<2
+					src := data[idx : idx+4]
+					for k := range 4 {
+						v := int64(src[k])
+						if scaled {
+							v = (v + 3) >> 3
+						}
+						if v == -1<<31 {
+							return true, fmt.Errorf("%w: JPEG XR 32-bit coefficient range", ErrInvalid)
+						}
+						d0[i+k] = jxrFloat32BitsFast(v, mantissa, bias)
 					}
 				}
-			} else if alpha == nil {
-				if err := jxrWriteUnsignedPlanarRow(&spec, layout, sy, xLeft, seg, pAlpha[dOff:], nil, nil, nil); err != nil {
-					return true, err
+				for ; i < n; i++ {
+					sx := xBase + i
+					v := int64(data[rowBase+(sx>>4)*vStride+(sx&12)<<2+(sx&3)])
+					if scaled {
+						v = (v + 3) >> 3
+					}
+					if v == -1<<31 {
+						return true, fmt.Errorf("%w: JPEG XR 32-bit coefficient range", ErrInvalid)
+					}
+					d0[i] = jxrFloat32BitsFast(v, mantissa, bias)
 				}
 			} else {
-				if err := jxrCheckUnsignedRow(&spec, layout, sy, xLeft, seg); err != nil {
-					return true, err
+				d0, d1, d2 := p0[dOff:dOff+n], p1[dOff:dOff+n], p2[dOff:dOff+n]
+				i := 0
+				for ; i < n && (xBase+i)&3 != 0; i++ {
+					sx := xBase + i
+					idx := rowBase + (sx>>4)*vStride + (sx&12)<<2 + (sx & 3)
+					v0, v1, v2 := int64(data[idx]), int64(data[idx+256]), int64(data[idx+512])
+					t := -v1
+					g := v0 - (t >> 1)
+					r := t + g - ((v2 + 1) >> 1)
+					b := v2 + r
+					if ((uint64(t)+jxrInt32Bias)|(uint64(g)+jxrInt32Bias)|(uint64(r)+jxrInt32Bias)|(uint64(b)+jxrInt32Bias))>>32 != 0 {
+						return true, fmt.Errorf("%w: JPEG XR 32-bit coefficient range", ErrInvalid)
+					}
+					if scaled {
+						r, g, b = (r+3)>>3, (g+3)>>3, (b+3)>>3
+					}
+					if r == -1<<31 || g == -1<<31 || b == -1<<31 {
+						return true, fmt.Errorf("%w: JPEG XR 32-bit coefficient range", ErrInvalid)
+					}
+					d0[i], d1[i], d2[i] = jxrFloat32BitsFast(r, mantissa, bias), jxrFloat32BitsFast(g, mantissa, bias), jxrFloat32BitsFast(b, mantissa, bias)
 				}
-				if err := jxrWriteUnsignedPlanarRow(&aSpec, aLayout, sy, xLeft, seg, pAlpha[dOff:], nil, nil, nil); err != nil {
-					return true, err
+				for ; i+4 <= n; i += 4 {
+					sx := xBase + i
+					idx := rowBase + (sx>>4)*vStride + (sx&12)<<2
+					s0, s1, s2 := data[idx:idx+4], data[idx+256:idx+260], data[idx+512:idx+516]
+					for k := range 4 {
+						v0, v1, v2 := int64(s0[k]), int64(s1[k]), int64(s2[k])
+						t := -v1
+						g := v0 - (t >> 1)
+						r := t + g - ((v2 + 1) >> 1)
+						b := v2 + r
+						if ((uint64(t)+jxrInt32Bias)|(uint64(g)+jxrInt32Bias)|(uint64(r)+jxrInt32Bias)|(uint64(b)+jxrInt32Bias))>>32 != 0 {
+							return true, fmt.Errorf("%w: JPEG XR 32-bit coefficient range", ErrInvalid)
+						}
+						if scaled {
+							r, g, b = (r+3)>>3, (g+3)>>3, (b+3)>>3
+						}
+						if r == -1<<31 || g == -1<<31 || b == -1<<31 {
+							return true, fmt.Errorf("%w: JPEG XR 32-bit coefficient range", ErrInvalid)
+						}
+						d0[i+k], d1[i+k], d2[i+k] = jxrFloat32BitsFast(r, mantissa, bias), jxrFloat32BitsFast(g, mantissa, bias), jxrFloat32BitsFast(b, mantissa, bias)
+					}
 				}
-			}
-		}
-		for start := writeEnd; start < rowW; start += 1024 {
-			if err := ctx.Err(); err != nil {
-				return true, err
-			}
-			seg := min(1024, rowW-start)
-			if err := jxrCheckUnsignedRow(&spec, layout, sy, hLeft+start, seg); err != nil {
-				return true, err
+				for ; i < n; i++ {
+					sx := xBase + i
+					idx := rowBase + (sx>>4)*vStride + (sx&12)<<2 + (sx & 3)
+					v0, v1, v2 := int64(data[idx]), int64(data[idx+256]), int64(data[idx+512])
+					t := -v1
+					g := v0 - (t >> 1)
+					r := t + g - ((v2 + 1) >> 1)
+					b := v2 + r
+					if ((uint64(t)+jxrInt32Bias)|(uint64(g)+jxrInt32Bias)|(uint64(r)+jxrInt32Bias)|(uint64(b)+jxrInt32Bias))>>32 != 0 {
+						return true, fmt.Errorf("%w: JPEG XR 32-bit coefficient range", ErrInvalid)
+					}
+					if scaled {
+						r, g, b = (r+3)>>3, (g+3)>>3, (b+3)>>3
+					}
+					if r == -1<<31 || g == -1<<31 || b == -1<<31 {
+						return true, fmt.Errorf("%w: JPEG XR 32-bit coefficient range", ErrInvalid)
+					}
+					d0[i], d1[i], d2[i] = jxrFloat32BitsFast(r, mantissa, bias), jxrFloat32BitsFast(g, mantissa, bias), jxrFloat32BitsFast(b, mantissa, bias)
+				}
 			}
 			if alpha != nil {
-				if err := jxrCheckUnsignedRow(&aSpec, aLayout, sy, hLeft+start, seg); err != nil {
-					return true, err
+				da := pAlpha[dOff : dOff+n]
+				for i := range n {
+					ax := xBase + i
+					v := int64(aData[aRowBase+(ax>>4)*aStride+(ax&12)<<2+(ax&3)])
+					if aScaled {
+						v = (v + 3) >> 3
+					}
+					if v == -1<<31 {
+						return true, fmt.Errorf("%w: JPEG XR 32-bit coefficient range", ErrInvalid)
+					}
+					da[i] = jxrFloat32BitsFast(v, aMantissa, aBias)
 				}
 			}
 		}

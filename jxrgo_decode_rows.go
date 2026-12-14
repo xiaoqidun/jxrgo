@@ -22,6 +22,9 @@ import (
 	"sync"
 )
 
+// jxrFullParallelMaxCoeffWork 限制整图系数并行路径的最大系数工作容量，超出后改走流式行带并行解码以控制峰值内存
+const jxrFullParallelMaxCoeffWork = uint64(16 << 20)
+
 // jxrSingleRow与jxrTripleRow保存只读单行和三行宏块端点切片，避免逐行切片堆逃逸
 var (
 	jxrSingleRow = [2]uint32{0, 1}
@@ -129,6 +132,7 @@ type jxrReconstructedRows struct {
 	height   int
 	read     int
 	nextRow  int
+	workers  int
 	flushed  bool
 	pooled   bool
 }
@@ -141,6 +145,7 @@ type jxrInverseRows struct {
 	work    jxrCoefficientImage
 	width   int
 	height  int
+	workers int
 	rowEnds [2]uint32
 	pooled  bool
 }
@@ -157,6 +162,7 @@ type jxrTileRows struct {
 	next      int
 	tileRow   int
 	activeRow int
+	workers   int
 	pooled    bool
 }
 
@@ -233,6 +239,11 @@ func (d *Decoder) decodeRows(ctx context.Context, plan jxrStripPlan, work uint64
 		return target, ctx.Err()
 	}
 	if done, err := d.decodeRowsFullParallel(ctx, target, plan); err != nil {
+		return nil, err
+	} else if done {
+		return target, ctx.Err()
+	}
+	if done, err := d.decodeRowsStreamingParallel(ctx, target, plan); err != nil {
 		return nil, err
 	} else if done {
 		return target, ctx.Err()
@@ -386,6 +397,9 @@ func (d *Decoder) decodeRowsFullParallel(ctx context.Context, target *Raster, pl
 			return false, nil
 		}
 		coeffWork += alphaWork
+	}
+	if coeffWork > jxrFullParallelMaxCoeffWork {
+		return false, nil
 	}
 	slack := available - coeffWork
 	state, err := d.source.primary.coefficientsContext(ctx, c.image, jxrSaturatedAdd(slack, d.source.primary.coefficientWork()))
@@ -732,6 +746,238 @@ func (d *Decoder) decodeRowsFullParallel(ctx context.Context, target *Raster, pl
 		return true, err
 	}
 	return true, nil
+}
+
+// decodeRowsStreamingParallel 在整图系数超限或预算受限时以流式行带直写完整目标图像，小图单核零拷贝直写，大图以两至三宏块行带多核并行
+// 入参: ctx Context, target 独占完整原生输出图像, plan 已预检的行带预算布局
+// 返回: bool 是否已由流式直写路径完成, error 解码、数值、资源或取消错误
+func (d *Decoder) decodeRowsStreamingParallel(ctx context.Context, target *Raster, plan jxrStripPlan) (bool, error) {
+	if d.source.container.uncompressed {
+		return false, nil
+	}
+	source := &d.source
+	s := &source.primary
+	h := &s.header
+	if len(h.columns) < 2 || len(h.rows) < 2 {
+		return false, nil
+	}
+	mbCount := uint64(h.columns[len(h.columns)-1]) * uint64(h.rows[len(h.rows)-1])
+	workers := 1
+	if d.workers > 1 && mbCount >= 256 {
+		workers = d.workers
+	}
+	available := plan.remaining + plan.cacheWork
+	d.bindInputContext(ctx)
+	defer d.bindInputContext(nil)
+	reader, err := newJXRStreamRows(ctx, source.container.image, s, available)
+	if err != nil {
+		return true, err
+	}
+	defer releaseJXRRowReader(reader)
+	if tileRows, ok := reader.(*jxrTileRows); ok {
+		tileRows.workers = workers
+	}
+	frame := jxrRowReconstructionStream(s)
+	if workers > 1 && s.header.overlap == 0 && jxrUpsampleRowWork(&frame) == 0 && source.alpha == nil {
+		if done, err := d.decodeRowsStreamingBandParallel(ctx, target, reader, &frame, available, workers); err != nil || done {
+			return true, err
+		}
+	}
+	rows, err := newJXRReconstructedRows(ctx, s, reader, available)
+	if err != nil {
+		return true, err
+	}
+	defer rows.release()
+	rows.workers = workers
+	if rows.pipeline != nil {
+		rows.pipeline.workers = workers
+	}
+	channels := max(3, s.primary.channels, source.container.format.channels)
+	output := jxrRegionRowOutput{source: source, target: target, region: target.Bounds(), width: int(h.width), height: int(h.height), workers: workers, transform: uint8(source.container.transform)}
+	if channels <= len(output.valueBuf) {
+		output.values = output.valueBuf[:channels]
+		output.codes = output.codeBuf[:channels]
+	} else {
+		var pixelPool *jxrPixelScratch
+		output.values, output.codes, pixelPool = getJXRPixelScratch(channels)
+		defer putJXRPixelScratch(pixelPool)
+	}
+	if source.alpha != nil {
+		primary := *source
+		primary.alpha = nil
+		primary.container.format.alpha = false
+		output.source = &primary
+		alphaReader, err := newJXRStreamRows(ctx, source.container.alpha, source.alpha, plan.alphaWork)
+		if err != nil {
+			return true, err
+		}
+		defer releaseJXRRowReader(alphaReader)
+		if tileRows, ok := alphaReader.(*jxrTileRows); ok {
+			tileRows.workers = workers
+		}
+		alphaRows, err := newJXRReconstructedRows(ctx, source.alpha, alphaReader, plan.alphaWork)
+		if err != nil {
+			return true, err
+		}
+		defer alphaRows.release()
+		alphaRows.workers = workers
+		if alphaRows.pipeline != nil {
+			alphaRows.pipeline.workers = workers
+		}
+		output.alphaRows = &jxrStripAlphaRows{source: source.alpha, rows: alphaRows, row: -1, number: source.container.format.number}
+	}
+	if jxrUpsampleRowWork(&frame) != 0 {
+		samples, err := newJXRUpsampleRows(ctx, &frame, available)
+		if err != nil {
+			return true, err
+		}
+		defer samples.release()
+		output.samples = samples
+	}
+	for rows.nextRow < rows.height {
+		row, macroY, err := rows.next(ctx)
+		if err != nil {
+			return true, err
+		}
+		views := row.primary.componentViewsStorage(&row.header, true, rows.views[:16:16])
+		var alpha *jxrComponentView
+		if row.alpha != nil {
+			alphaViews := row.alpha.componentViewsStorage(&row.header, true, rows.views[16:17:17])
+			alpha = &alphaViews[0]
+		}
+		if err := output.accept(ctx, &row.header, views, alpha, macroY); err != nil {
+			return true, err
+		}
+	}
+	if err := output.finish(ctx); err != nil {
+		return true, err
+	}
+	if output.alphaRows != nil {
+		for output.alphaRows.rows.nextRow < output.alphaRows.rows.height {
+			if _, _, err := output.alphaRows.rows.next(ctx); err != nil {
+				return true, err
+			}
+		}
+	}
+	return true, ctx.Err()
+}
+
+// decodeRowsStreamingBandParallel 对无重叠且无独立透明度的图像以两至三宏块行批读并发执行逆变换与目标直写
+// 入参: ctx Context, target 独占完整原生输出图像, reader 连续熵行读取器, frame 全宽重建几何视图, available 可用工作预算, maxWorkers 并发上限
+// 返回: bool 是否已由多行批处理并行路径完成, error 解码、数值或取消错误
+func (d *Decoder) decodeRowsStreamingBandParallel(ctx context.Context, target *Raster, reader jxrCoefficientRows, frame *jxrStream, available uint64, maxWorkers int) (bool, error) {
+	source := &d.source
+	s := &source.primary
+	h := &s.header
+	width, height := int(frame.header.columns[1]), int(frame.header.rows[1])
+	if width < 1 || height < 2 {
+		return false, nil
+	}
+	chTotal, planeCount := uint64(s.primary.channels), uint64(1)
+	if s.alpha != nil {
+		chTotal += uint64(s.alpha.channels)
+		planeCount++
+	}
+	rowStride := chTotal*272*4 + planeCount*6
+	if uint64(width) > ^uint64(0)/rowStride {
+		return false, nil
+	}
+	rowCoeffWork := uint64(width) * rowStride
+	streamBase := jxrStreamingRowWork(s)
+	if streamBase > available {
+		return false, nil
+	}
+	extra := available - streamBase
+	bandRows := min(3, height)
+	for bandRows >= 2 && uint64(bandRows-1)*rowCoeffWork > extra {
+		bandRows--
+	}
+	if bandRows < 2 {
+		return false, nil
+	}
+	rowHeader := frame.header
+	rowHeader.height, rowHeader.top, rowHeader.bottom, rowHeader.rows = 16, 0, 0, jxrSingleRow[:]
+	band := jxrCoefficientImage{header: rowHeader, primary: newPooledJXRCoefficients(&s.primary, width*bandRows, h.longWord)}
+	if s.alpha != nil {
+		alpha := newPooledJXRCoefficients(s.alpha, width*bandRows, h.longWord)
+		band.alpha = &alpha
+	}
+	defer band.release()
+	channels := max(3, s.primary.channels, source.container.format.channels)
+	bounds := target.Bounds()
+	transform := uint8(source.container.transform)
+	for row := 0; row < height; row += bandRows {
+		if err := ctx.Err(); err != nil {
+			return true, err
+		}
+		count := min(bandRows, height-row)
+		for r := range count {
+			if err := reader.readRow(ctx, &band, r*width); err != nil {
+				return true, err
+			}
+		}
+		total := count * width
+		for _, plane := range [2]*jxrCoefficients{&band.primary, band.alpha} {
+			if plane == nil {
+				continue
+			}
+			workers, chunk, tasks := jxrMacroChunkPlan(total, 16, maxWorkers)
+			if workers > 1 {
+				if err := runJXRWorkers(ctx, workers, tasks, func(runCtx context.Context, task int) error {
+					start := task * chunk
+					end := min(start+chunk, total)
+					if err := plane.inverseFirstRange(runCtx, &rowHeader, start, end); err != nil {
+						return err
+					}
+					return plane.inverseSecondRange(runCtx, &rowHeader, start, end)
+				}); err != nil {
+					return true, err
+				}
+			} else {
+				if err := plane.inverseFirstRange(ctx, &rowHeader, 0, total); err != nil {
+					return true, err
+				}
+				if err := plane.inverseSecondRange(ctx, &rowHeader, 0, total); err != nil {
+					return true, err
+				}
+			}
+		}
+		emitBandRow := func(runCtx context.Context, r int, rowWorkers int) error {
+			localOut := jxrRegionRowOutput{source: source, target: target, region: bounds, width: int(h.width), height: int(h.height), workers: rowWorkers, transform: transform}
+			if channels <= len(localOut.valueBuf) {
+				localOut.values = localOut.valueBuf[:channels]
+				localOut.codes = localOut.codeBuf[:channels]
+			} else {
+				var pixelPool *jxrPixelScratch
+				localOut.values, localOut.codes, pixelPool = getJXRPixelScratch(channels)
+				defer putJXRPixelScratch(pixelPool)
+			}
+			var viewBuf [17]jxrComponentView
+			rowPrimary := jxrCoefficientRow(&band.primary, r*width, width)
+			rowViews := rowPrimary.componentViewsStorage(&rowHeader, true, viewBuf[:16:16])
+			var rowAlpha *jxrComponentView
+			if band.alpha != nil {
+				alphaCoeff := jxrCoefficientRow(band.alpha, r*width, width)
+				alphaViews := alphaCoeff.componentViewsStorage(&rowHeader, true, viewBuf[16:17:17])
+				rowAlpha = &alphaViews[0]
+			}
+			return localOut.copy(runCtx, &rowHeader, rowViews, rowAlpha, row+r)
+		}
+		if w := resolveJXRWorkers(maxWorkers, count); w > 1 {
+			if err := runJXRWorkers(ctx, w, count, func(runCtx context.Context, r int) error {
+				return emitBandRow(runCtx, r, 1)
+			}); err != nil {
+				return true, err
+			}
+		} else {
+			for r := range count {
+				if err := emitBandRow(ctx, r, maxWorkers); err != nil {
+					return true, err
+				}
+			}
+		}
+	}
+	return true, ctx.Err()
 }
 
 // copyJXRDecodedStrip 按显示方向及各分量网格复制借用行带，不保留临时样本引用
@@ -1718,13 +1964,21 @@ func (r *jxrReconstructedRows) next(ctx context.Context) (*jxrCoefficientImage, 
 		return nil, 0, err
 	}
 	for _, plane := range [2]*jxrCoefficients{&r.raw.primary, r.raw.alpha} {
-		if plane != nil {
-			if err := plane.inverseFirstRange(ctx, &r.raw.header, 0, len(plane.info)); err != nil {
+		if plane == nil {
+			continue
+		}
+		total := len(plane.info)
+		if r.workers > 1 && total >= 32 {
+			if err := jxrInverseBothParallel(ctx, plane, &r.raw.header, total, r.workers); err != nil {
 				return nil, 0, err
 			}
-			if err := plane.inverseSecondRange(ctx, &r.raw.header, 0, len(plane.info)); err != nil {
-				return nil, 0, err
-			}
+			continue
+		}
+		if err := plane.inverseFirstRange(ctx, &r.raw.header, 0, total); err != nil {
+			return nil, 0, err
+		}
+		if err := plane.inverseSecondRange(ctx, &r.raw.header, 0, total); err != nil {
+			return nil, 0, err
 		}
 	}
 	r.nextRow++
@@ -1837,14 +2091,71 @@ func (r *jxrInverseRows) inverseFirst(ctx context.Context, row int) error {
 	h := r.raw.header
 	h.height, h.rows = 16, jxrSingleRow[:]
 	for _, plane := range [2]*jxrCoefficients{&r.raw.primary, r.raw.alpha} {
-		if plane != nil {
-			view := jxrCoefficientRow(plane, (row%3)*r.width, r.width)
-			if err := view.inverseFirstRange(ctx, &h, 0, len(view.info)); err != nil {
+		if plane == nil {
+			continue
+		}
+		view := jxrCoefficientRow(plane, (row%3)*r.width, r.width)
+		total := len(view.info)
+		if r.workers > 1 && total >= 32 {
+			if err := jxrInverseFirstParallel(ctx, view, h, total, r.workers); err != nil {
 				return err
 			}
+			continue
+		}
+		if err := view.inverseFirstRange(ctx, &h, 0, total); err != nil {
+			return err
 		}
 	}
 	return ctx.Err()
+}
+
+// jxrInverseBothParallel 在无重叠大行宽路径上并发执行两级逆变换，独立成函数避免单核路径逃逸
+// 入参: ctx Context, plane 系数平面, h 局部头, total 宏块总数, maxWorkers 并发上限
+// 返回: error 数值范围或取消错误
+func jxrInverseBothParallel(ctx context.Context, plane *jxrCoefficients, h *jxrHeader, total, maxWorkers int) error {
+	workers, chunk, tasks := jxrMacroChunkPlan(total, 16, maxWorkers)
+	if workers <= 1 {
+		if err := plane.inverseFirstRange(ctx, h, 0, total); err != nil {
+			return err
+		}
+		return plane.inverseSecondRange(ctx, h, 0, total)
+	}
+	return runJXRWorkers(ctx, workers, tasks, func(runCtx context.Context, task int) error {
+		start := task * chunk
+		end := min(start+chunk, total)
+		if err := plane.inverseFirstRange(runCtx, h, start, end); err != nil {
+			return err
+		}
+		return plane.inverseSecondRange(runCtx, h, start, end)
+	})
+}
+
+// jxrInverseFirstParallel 在大行宽路径上并发执行首级逆变换，独立成函数避免单核路径结构逃逸
+// 入参: ctx Context, view 系数行视图, h 局部头, total 宏块总数, maxWorkers 并发上限
+// 返回: error 数值范围或取消错误
+func jxrInverseFirstParallel(ctx context.Context, view jxrCoefficients, h jxrHeader, total, maxWorkers int) error {
+	workers, chunk, tasks := jxrMacroChunkPlan(total, 16, maxWorkers)
+	if workers <= 1 {
+		return view.inverseFirstRange(ctx, &h, 0, total)
+	}
+	return runJXRWorkers(ctx, workers, tasks, func(runCtx context.Context, task int) error {
+		start := task * chunk
+		return view.inverseFirstRange(runCtx, &h, start, min(start+chunk, total))
+	})
+}
+
+// jxrInverseSecondIntoParallel 在大行宽路径上并发执行二级逆变换并写入目标样本行，独立成函数避免单核路径结构逃逸
+// 入参: ctx Context, view 系数行视图, h 局部头, total 宏块总数, dstHigh 目标样本行切片, maxWorkers 并发上限
+// 返回: error 数值范围或取消错误
+func jxrInverseSecondIntoParallel(ctx context.Context, view jxrCoefficients, h jxrHeader, total int, dstHigh []int32, maxWorkers int) error {
+	workers, chunk, tasks := jxrMacroChunkPlan(total, 16, maxWorkers)
+	if workers <= 1 {
+		return view.inverseSecondRangeInto(ctx, &h, 0, total, dstHigh)
+	}
+	return runJXRWorkers(ctx, workers, tasks, func(runCtx context.Context, task int) error {
+		start := task * chunk
+		return view.inverseSecondRangeInto(runCtx, &h, start, min(start+chunk, total), dstHigh)
+	})
 }
 
 // prepareWindow 复制目标行全部数据及跨越上下邻行边界所需的前后两行像素或低通系数到独立工作区，人工上下边缘不会冒充真实图像边缘
@@ -1991,7 +2302,12 @@ func (r *jxrInverseRows) inverseSecond(ctx context.Context, row int) error {
 			continue
 		}
 		if r.header.overlap == 2 {
-			if err := plane.filterWindow(ctx, &h, false, core, edges, false); err != nil {
+			if r.workers > 1 {
+				plane.workers = r.workers
+				if err := plane.filterWindowParallel(ctx, h, false, core, edges, false); err != nil {
+					return err
+				}
+			} else if err := plane.filterWindow(ctx, &h, false, core, edges, false); err != nil {
 				return err
 			}
 		}
@@ -2004,7 +2320,14 @@ func (r *jxrInverseRows) inverseSecond(ctx context.Context, row int) error {
 		target := [2]*jxrCoefficients{&r.samples.primary, r.samples.alpha}[i]
 		stride := r.width * plane.plane.channels * 256
 		dstHigh := target.high[(row%3)*stride : (row%3+1)*stride]
-		if err := view.inverseSecondRangeInto(ctx, &rowHeader, 0, len(view.info), dstHigh); err != nil {
+		total := len(view.info)
+		if r.workers > 1 && total >= 32 {
+			if err := jxrInverseSecondIntoParallel(ctx, view, rowHeader, total, dstHigh, r.workers); err != nil {
+				return err
+			}
+			continue
+		}
+		if err := view.inverseSecondRangeInto(ctx, &rowHeader, 0, total, dstHigh); err != nil {
 			return err
 		}
 	}
@@ -2021,7 +2344,12 @@ func (r *jxrInverseRows) outputRow(ctx context.Context, row int) (*jxrCoefficien
 	}
 	for _, plane := range [2]*jxrCoefficients{&r.work.primary, r.work.alpha} {
 		if plane != nil {
-			if err := plane.filterWindow(ctx, &r.work.header, true, core, edges, false); err != nil {
+			if r.workers > 1 {
+				plane.workers = r.workers
+				if err := plane.filterWindowParallel(ctx, r.work.header, true, core, edges, false); err != nil {
+					return nil, err
+				}
+			} else if err := plane.filterWindow(ctx, &r.work.header, true, core, edges, false); err != nil {
 				return nil, err
 			}
 		}
@@ -2255,13 +2583,37 @@ func (r *jxrTileRows) readRow(ctx context.Context, target *jxrCoefficientImage, 
 		}
 		r.activeRow = r.tileRow
 	}
-	for column := range columns {
-		if err := r.readers[column].readRow(ctx, target, start+int(r.source.header.columns[column])); err != nil {
+	if r.workers > 1 && columns > 1 {
+		if err := r.readRowParallel(ctx, target, start, columns); err != nil {
 			return err
+		}
+	} else {
+		for column := range columns {
+			if err := r.readers[column].readRow(ctx, target, start+int(r.source.header.columns[column])); err != nil {
+				return err
+			}
 		}
 	}
 	r.next++
 	return ctx.Err()
+}
+
+// readRowParallel 在多核且多列分块路径上并发读取当前分块行各列，与单核路径分离避免闭包逃逸
+// 入参: ctx Context, target 目标系数行缓冲, start 目标首宏块下标, columns 分块列数
+// 返回: error 读取或取消错误
+func (r *jxrTileRows) readRowParallel(ctx context.Context, target *jxrCoefficientImage, start, columns int) error {
+	w := resolveJXRWorkers(r.workers, columns)
+	if w <= 1 {
+		for column := range columns {
+			if err := r.readers[column].readRow(ctx, target, start+int(r.source.header.columns[column])); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+	return runJXRWorkers(ctx, w, columns, func(runCtx context.Context, column int) error {
+		return r.readers[column].readRow(runCtx, target, start+int(r.source.header.columns[column]))
+	})
 }
 
 // copy 将最终样本同步交给唯一具体目标，不保存借用的行视图

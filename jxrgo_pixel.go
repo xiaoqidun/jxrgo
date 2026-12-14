@@ -706,39 +706,40 @@ func jxrIntegerInputSample(h *jxrHeader, color uint8, bias int64, precision, shi
 	return value, nil
 }
 
-// jxrFloatBits 将输出缩放后的整数值恢复为浮点位模式，保留符号、非规格化数及非有限数编码
-// 入参: value 输出缩放后的整数值, depth 浮点位深, mantissa 有效尾数位数, bias 码流无符号指数偏置
-// 返回: uint32 浮点位模式, error 参数或数值范围错误
-func jxrFloatBits(value int64, depth, mantissa, bias uint8) (uint32, error) {
-	if value < -1<<31 || value > 1<<31-1 {
-		return 0, fmt.Errorf("%w: JPEG XR 32-bit coefficient range", ErrInvalid)
-	}
+// jxrFloat32BitsFast 将已确认范围的三十二位有符号样本值按标准尾数与指数偏置快速转为IEEE单精度浮点位模式
+// 入参: value 处于三十二位有符号范围内的样本值, mantissa 有效尾数位数，不大于二十三, bias 码流无符号指数偏置
+// 返回: uint32 单精度浮点位模式
+func jxrFloat32BitsFast(value int64, mantissa, bias uint8) uint32 {
 	sign := uint32(0)
 	if value < 0 {
-		sign, value = 1, -value
-	}
-	if depth == 4 {
-		return sign<<15 | uint32(min(value, 32767)), nil
-	}
-	if depth != 7 || mantissa > 23 {
-		return 0, fmt.Errorf("%w: JPEG XR floating-point mantissa", ErrUnsupported)
-	}
-	if value > 1<<31-1 {
-		return 0, fmt.Errorf("%w: JPEG XR 32-bit coefficient range", ErrInvalid)
+		sign, value = 0x80000000, -value
 	}
 	if value == 0 {
-		return sign << 31, nil
+		return sign
 	}
 	unit := int64(1) << mantissa
-	exponent, fraction := value>>mantissa, value&(unit-1)|unit
-	if exponent == 0 {
-		fraction ^= unit
-		exponent = 1
+	if value >= unit {
+		exponent := (value >> mantissa) + (127 - int64(bias))
+		if exponent >= 1 && exponent <= 255 {
+			return sign | uint32(exponent)<<23 | uint32((value&(unit-1))<<(23-mantissa))
+		}
+		if exponent > 255 {
+			return sign | 0x7f7fffff
+		}
+		sig := (value&(unit-1) | unit) << (23 - mantissa)
+		if shift := 1 - exponent; shift >= 24 {
+			return sign
+		} else {
+			return sign | uint32(sig>>uint64(shift))
+		}
 	}
-	exponent += 127 - int64(bias)
-	for fraction < unit && exponent > 1 {
-		exponent--
-		fraction <<= 1
+	exponent := int64(1) + 127 - int64(bias)
+	fraction := value
+	if exponent > 1 {
+		lead := int64(mantissa) - int64(63-bits.LeadingZeros64(uint64(fraction)))
+		shift := min(lead, exponent-1)
+		exponent -= shift
+		fraction <<= uint64(shift)
 	}
 	sig := fraction << (23 - mantissa)
 	if exponent < 1 {
@@ -754,9 +755,32 @@ func jxrFloatBits(value int64, depth, mantissa, bias uint8) (uint32, error) {
 		sig ^= 1 << 23
 	}
 	if exponent > 255 {
-		return sign<<31 | 0x7f7fffff, nil
+		return sign | 0x7f7fffff
 	}
-	return sign<<31 | uint32(exponent)<<23 | uint32(sig), nil
+	return sign | uint32(exponent)<<23 | uint32(sig)
+}
+
+// jxrFloatBits 将输出缩放后的整数值恢复为浮点位模式，保留符号、非规格化数及非有限数编码
+// 入参: value 输出缩放后的整数值, depth 浮点位深, mantissa 有效尾数位数, bias 码流无符号指数偏置
+// 返回: uint32 浮点位模式, error 参数或数值范围错误
+func jxrFloatBits(value int64, depth, mantissa, bias uint8) (uint32, error) {
+	if value < -1<<31 || value > 1<<31-1 {
+		return 0, fmt.Errorf("%w: JPEG XR 32-bit coefficient range", ErrInvalid)
+	}
+	if depth == 4 {
+		sign := uint32(0)
+		if value < 0 {
+			sign, value = 1, -value
+		}
+		return sign<<15 | uint32(min(value, 32767)), nil
+	}
+	if depth != 7 || mantissa > 23 {
+		return 0, fmt.Errorf("%w: JPEG XR floating-point mantissa", ErrUnsupported)
+	}
+	if value == -1<<31 {
+		return 0, fmt.Errorf("%w: JPEG XR 32-bit coefficient range", ErrInvalid)
+	}
+	return jxrFloat32BitsFast(value, mantissa, bias), nil
 }
 
 // float64HalfBits 直接将双精度值舍入为IEEE半精度位模式，保留符号零与非有限数并避免二次舍入
@@ -1357,6 +1381,7 @@ func jxrWriteUnsignedPlanarRow(spec *jxrUnsignedFastSpec, layout jxrUnsignedView
 	data, vStride := layout.data, layout.stride
 	rowBase := (sy>>4)*layout.cols*vStride + layout.offset + (sy&12)<<4 + (sy&3)<<2
 	off, halfOff, round, high, scale := spec.off, spec.halfOff, spec.round, spec.high, spec.scale
+	offRound32, halfOff32, round32, high32 := int32(off+round), int32(halfOff), int32(round), int32(high)
 	switch spec.color {
 	case 0:
 		dst0 = dst0[:width]
@@ -1369,19 +1394,30 @@ func jxrWriteUnsignedPlanarRow(spec *jxrUnsignedFastSpec, layout jxrUnsignedView
 			}
 			dst0[x] = uint16(min(high, max(0, (y0+round)>>scale)))
 		}
-		for ; x+4 <= width; x += 4 {
+		for x+4 <= width {
 			sx := left + x
 			idx := rowBase + (sx>>4)*vStride + (sx&12)<<2
+			if jxrUseAVX2 && sx&7 == 0 && x+8 <= width {
+				if jxrPackGrayPlanar8(data[idx:], dst0[x:x+8], offRound32, high32, scale) {
+					x += 8
+					continue
+				}
+			}
 			s := data[idx : idx+4]
+			d := dst0[x : x+4]
+			if jxrPackGrayPlanar4(s, d, offRound32, high32, scale) {
+				x += 4
+				continue
+			}
 			y0, y1, y2, y3 := int64(s[0])+off, int64(s[1])+off, int64(s[2])+off, int64(s[3])+off
 			if ((uint64(y0)+jxrInt32Bias)|(uint64(y1)+jxrInt32Bias)|(uint64(y2)+jxrInt32Bias)|(uint64(y3)+jxrInt32Bias))>>32 != 0 {
 				return fmt.Errorf("%w: JPEG XR 32-bit coefficient range", ErrInvalid)
 			}
-			d := dst0[x : x+4]
 			d[0] = uint16(min(high, max(0, (y0+round)>>scale)))
 			d[1] = uint16(min(high, max(0, (y1+round)>>scale)))
 			d[2] = uint16(min(high, max(0, (y2+round)>>scale)))
 			d[3] = uint16(min(high, max(0, (y3+round)>>scale)))
+			x += 4
 		}
 		for ; x < width; x++ {
 			sx := left + x
@@ -1405,10 +1441,25 @@ func jxrWriteUnsignedPlanarRow(spec *jxrUnsignedFastSpec, layout jxrUnsignedView
 				v := uint16(min(high, max(0, (y0+round)>>scale)))
 				dst0[x], dst1[x], dst2[x] = v, v, v
 			}
-			for ; x+4 <= width; x += 4 {
+			for x+4 <= width {
 				sx := left + x
 				idx := rowBase + (sx>>4)*vStride + (sx&12)<<2
+				if jxrUseAVX2 && sx&7 == 0 && x+8 <= width {
+					if jxrPackGrayPlanar8(data[idx:], dst0[x:x+8], offRound32, high32, scale) {
+						copy(dst1[x:x+8], dst0[x:x+8])
+						copy(dst2[x:x+8], dst0[x:x+8])
+						x += 8
+						continue
+					}
+				}
 				s := data[idx : idx+4]
+				d0, d1, d2 := dst0[x:x+4], dst1[x:x+4], dst2[x:x+4]
+				if jxrPackGrayPlanar4(s, d0, offRound32, high32, scale) {
+					d1[0], d1[1], d1[2], d1[3] = d0[0], d0[1], d0[2], d0[3]
+					d2[0], d2[1], d2[2], d2[3] = d0[0], d0[1], d0[2], d0[3]
+					x += 4
+					continue
+				}
 				y0, y1, y2, y3 := int64(s[0])+off, int64(s[1])+off, int64(s[2])+off, int64(s[3])+off
 				if ((uint64(y0)+jxrInt32Bias)|(uint64(y1)+jxrInt32Bias)|(uint64(y2)+jxrInt32Bias)|(uint64(y3)+jxrInt32Bias))>>32 != 0 {
 					return fmt.Errorf("%w: JPEG XR 32-bit coefficient range", ErrInvalid)
@@ -1417,10 +1468,10 @@ func jxrWriteUnsignedPlanarRow(spec *jxrUnsignedFastSpec, layout jxrUnsignedView
 				c1 := uint16(min(high, max(0, (y1+round)>>scale)))
 				c2 := uint16(min(high, max(0, (y2+round)>>scale)))
 				c3 := uint16(min(high, max(0, (y3+round)>>scale)))
-				d0, d1, d2 := dst0[x:x+4], dst1[x:x+4], dst2[x:x+4]
 				d0[0], d0[1], d0[2], d0[3] = c0, c1, c2, c3
 				d1[0], d1[1], d1[2], d1[3] = c0, c1, c2, c3
 				d2[0], d2[1], d2[2], d2[3] = c0, c1, c2, c3
+				x += 4
 			}
 			for ; x < width; x++ {
 				sx := left + x
@@ -1451,11 +1502,21 @@ func jxrWriteUnsignedPlanarRow(spec *jxrUnsignedFastSpec, layout jxrUnsignedView
 			dst1[x] = uint16(min(high, max(0, (g0+round)>>scale)))
 			dst2[x] = uint16(min(high, max(0, (b0+round)>>scale)))
 		}
-		for ; x+4 <= width; x += 4 {
+		for x+4 <= width {
 			sx := left + x
 			idx := rowBase + (sx>>4)*vStride + (sx&12)<<2
+			if jxrUseAVX2 && sx&7 == 0 && x+8 <= width {
+				if jxrPackRGBPlanar8(data[idx:], dst0[x:x+8], dst1[x:x+8], dst2[x:x+8], offRound32, high32, scale) {
+					x += 8
+					continue
+				}
+			}
 			s0, s1, s2 := data[idx:idx+4], data[idx+256:idx+260], data[idx+512:idx+516]
 			d0, d1, d2 := dst0[x:x+4], dst1[x:x+4], dst2[x:x+4]
+			if jxrPackRGBPlanar4(s0, s1, s2, d0, d1, d2, offRound32, high32, scale) {
+				x += 4
+				continue
+			}
 			var ov uint64
 			for k := range 4 {
 				v0, v1, v2 := int64(s0[k]), int64(s1[k]), int64(s2[k])
@@ -1472,6 +1533,7 @@ func jxrWriteUnsignedPlanarRow(spec *jxrUnsignedFastSpec, layout jxrUnsignedView
 			if ov>>32 != 0 {
 				return fmt.Errorf("%w: JPEG XR 32-bit coefficient range", ErrInvalid)
 			}
+			x += 4
 		}
 		for ; x < width; x++ {
 			sx := left + x
@@ -1504,21 +1566,37 @@ func jxrWriteUnsignedPlanarRow(spec *jxrUnsignedFastSpec, layout jxrUnsignedView
 				}
 				dst0[x], dst1[x], dst2[x] = uint16(min(high, max(0, (y0+round)>>scale))), z, z
 			}
-			for ; x+4 <= width; x += 4 {
+			for x+4 <= width {
 				sx := left + x
 				idx := rowBase + (sx>>4)*vStride + (sx&12)<<2
+				if jxrUseAVX2 && sx&7 == 0 && x+8 <= width {
+					if jxrPackGrayPlanar8(data[idx:], dst0[x:x+8], offRound32, high32, scale) {
+						d1, d2 := dst1[x:x+8], dst2[x:x+8]
+						d1[0], d1[1], d1[2], d1[3], d1[4], d1[5], d1[6], d1[7] = z, z, z, z, z, z, z, z
+						d2[0], d2[1], d2[2], d2[3], d2[4], d2[5], d2[6], d2[7] = z, z, z, z, z, z, z, z
+						x += 8
+						continue
+					}
+				}
 				s := data[idx : idx+4]
+				d0, d1, d2 := dst0[x:x+4], dst1[x:x+4], dst2[x:x+4]
+				if jxrPackGrayPlanar4(s, d0, offRound32, high32, scale) {
+					d1[0], d1[1], d1[2], d1[3] = z, z, z, z
+					d2[0], d2[1], d2[2], d2[3] = z, z, z, z
+					x += 4
+					continue
+				}
 				y0, y1, y2, y3 := int64(s[0])+off, int64(s[1])+off, int64(s[2])+off, int64(s[3])+off
 				if ((uint64(y0)+jxrInt32Bias)|(uint64(y1)+jxrInt32Bias)|(uint64(y2)+jxrInt32Bias)|(uint64(y3)+jxrInt32Bias))>>32 != 0 {
 					return fmt.Errorf("%w: JPEG XR 32-bit coefficient range", ErrInvalid)
 				}
-				d0, d1, d2 := dst0[x:x+4], dst1[x:x+4], dst2[x:x+4]
 				d0[0] = uint16(min(high, max(0, (y0+round)>>scale)))
 				d0[1] = uint16(min(high, max(0, (y1+round)>>scale)))
 				d0[2] = uint16(min(high, max(0, (y2+round)>>scale)))
 				d0[3] = uint16(min(high, max(0, (y3+round)>>scale)))
 				d1[0], d1[1], d1[2], d1[3] = z, z, z, z
 				d2[0], d2[1], d2[2], d2[3] = z, z, z, z
+				x += 4
 			}
 			for ; x < width; x++ {
 				sx := left + x
@@ -1542,11 +1620,25 @@ func jxrWriteUnsignedPlanarRow(spec *jxrUnsignedFastSpec, layout jxrUnsignedView
 			dst1[x] = uint16(min(high, max(0, (u0+round)>>scale)))
 			dst2[x] = uint16(min(high, max(0, (w0+round)>>scale)))
 		}
-		for ; x+4 <= width; x += 4 {
+		for x+4 <= width {
 			sx := left + x
 			idx := rowBase + (sx>>4)*vStride + (sx&12)<<2
+			if jxrUseAVX2 && sx&7 == 0 && x+8 <= width {
+				if jxrPackGrayPlanar8(data[idx:], dst0[x:x+8], offRound32, high32, scale) &&
+					jxrPackGrayPlanar8(data[idx+256:], dst1[x:x+8], offRound32, high32, scale) &&
+					jxrPackGrayPlanar8(data[idx+512:], dst2[x:x+8], offRound32, high32, scale) {
+					x += 8
+					continue
+				}
+			}
 			s0, s1, s2 := data[idx:idx+4], data[idx+256:idx+260], data[idx+512:idx+516]
 			d0, d1, d2 := dst0[x:x+4], dst1[x:x+4], dst2[x:x+4]
+			if jxrPackGrayPlanar4(s0, d0, offRound32, high32, scale) &&
+				jxrPackGrayPlanar4(s1, d1, offRound32, high32, scale) &&
+				jxrPackGrayPlanar4(s2, d2, offRound32, high32, scale) {
+				x += 4
+				continue
+			}
 			var ov uint64
 			for k := range 4 {
 				y0, u0, w0 := int64(s0[k])+off, int64(s1[k])+off, int64(s2[k])+off
@@ -1558,6 +1650,7 @@ func jxrWriteUnsignedPlanarRow(spec *jxrUnsignedFastSpec, layout jxrUnsignedView
 			if ov>>32 != 0 {
 				return fmt.Errorf("%w: JPEG XR 32-bit coefficient range", ErrInvalid)
 			}
+			x += 4
 		}
 		for ; x < width; x++ {
 			sx := left + x
@@ -1592,11 +1685,21 @@ func jxrWriteUnsignedPlanarRow(spec *jxrUnsignedFastSpec, layout jxrUnsignedView
 			dst2[x] = uint16(min(high, max(0, (y0+round)>>scale)))
 			dst3[x] = uint16(min(high, max(0, (k0+round)>>scale)))
 		}
-		for ; x+4 <= width; x += 4 {
+		for x+4 <= width {
 			sx := left + x
 			idx := rowBase + (sx>>4)*vStride + (sx&12)<<2
+			if jxrUseAVX2 && sx&7 == 0 && x+8 <= width {
+				if jxrPackCMYKPlanar8(data[idx:], dst0[x:x+8], dst1[x:x+8], dst2[x:x+8], dst3[x:x+8], halfOff32, round32, high32, scale) {
+					x += 8
+					continue
+				}
+			}
 			s0, s1, s2, s3 := data[idx:idx+4], data[idx+256:idx+260], data[idx+512:idx+516], data[idx+768:idx+772]
 			d0, d1, d2, d3 := dst0[x:x+4], dst1[x:x+4], dst2[x:x+4], dst3[x:x+4]
+			if jxrPackCMYKPlanar4(s0, s1, s2, s3, d0, d1, d2, d3, halfOff32, round32, high32, scale) {
+				x += 4
+				continue
+			}
 			var ov uint64
 			for k := range 4 {
 				v0, v1, v2, v3 := int64(s0[k]), int64(s1[k]), int64(s2[k]), int64(s3[k])
@@ -1614,6 +1717,7 @@ func jxrWriteUnsignedPlanarRow(spec *jxrUnsignedFastSpec, layout jxrUnsignedView
 			if ov>>32 != 0 {
 				return fmt.Errorf("%w: JPEG XR 32-bit coefficient range", ErrInvalid)
 			}
+			x += 4
 		}
 		for ; x < width; x++ {
 			sx := left + x
@@ -1649,11 +1753,27 @@ func jxrWriteUnsignedPlanarRow(spec *jxrUnsignedFastSpec, layout jxrUnsignedView
 			dst2[x] = uint16(min(high, max(0, (y0+round)>>scale)))
 			dst3[x] = uint16(min(high, max(0, (k0+round)>>scale)))
 		}
-		for ; x+4 <= width; x += 4 {
+		for x+4 <= width {
 			sx := left + x
 			idx := rowBase + (sx>>4)*vStride + (sx&12)<<2
+			if jxrUseAVX2 && sx&7 == 0 && x+8 <= width {
+				if jxrPackGrayPlanar8(data[idx+256:], dst0[x:x+8], offRound32, high32, scale) &&
+					jxrPackGrayPlanar8(data[idx+512:], dst1[x:x+8], offRound32, high32, scale) &&
+					jxrPackGrayPlanar8(data[idx+768:], dst2[x:x+8], offRound32, high32, scale) &&
+					jxrPackGrayPlanar8(data[idx:], dst3[x:x+8], offRound32, high32, scale) {
+					x += 8
+					continue
+				}
+			}
 			s0, s1, s2, s3 := data[idx:idx+4], data[idx+256:idx+260], data[idx+512:idx+516], data[idx+768:idx+772]
 			d0, d1, d2, d3 := dst0[x:x+4], dst1[x:x+4], dst2[x:x+4], dst3[x:x+4]
+			if jxrPackGrayPlanar4(s1, d0, offRound32, high32, scale) &&
+				jxrPackGrayPlanar4(s2, d1, offRound32, high32, scale) &&
+				jxrPackGrayPlanar4(s3, d2, offRound32, high32, scale) &&
+				jxrPackGrayPlanar4(s0, d3, offRound32, high32, scale) {
+				x += 4
+				continue
+			}
 			var ov uint64
 			for k := range 4 {
 				c0, m0, y0, k0 := int64(s1[k])+off, int64(s2[k])+off, int64(s3[k])+off, int64(s0[k])+off
@@ -1666,6 +1786,7 @@ func jxrWriteUnsignedPlanarRow(spec *jxrUnsignedFastSpec, layout jxrUnsignedView
 			if ov>>32 != 0 {
 				return fmt.Errorf("%w: JPEG XR 32-bit coefficient range", ErrInvalid)
 			}
+			x += 4
 		}
 		for ; x < width; x++ {
 			sx := left + x

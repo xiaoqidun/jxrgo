@@ -210,7 +210,7 @@ func (c *jxrDC) readChecked(b *jxrBits, p *jxrPlane, adapt bool, values []int64)
 func (c *jxrDC) readResidualChecked(b *jxrBits, p *jxrPlane, values []int64) [2]int {
 	var mean [2]int
 	if len(values) < p.channels || c.model.bits[0] > 15 || c.model.bits[1] > 15 || c.luma.table > 1 || c.chroma.table > 1 {
-		b.err = fmt.Errorf("%w: JPEG XR DC input storage or state", ErrInvalid)
+		b.fail(fmt.Errorf("%w: JPEG XR DC input storage or state", ErrInvalid))
 		return mean
 	}
 	clear(values[:p.channels])
@@ -623,7 +623,7 @@ func (c *jxrLP) readChecked(b *jxrBits, p *jxrPlane, reset, adapt bool, values [
 func (c *jxrLP) readResidualChecked(b *jxrBits, p *jxrPlane, reset bool, values [][16]int64, flags []bool) [2]int {
 	var mean [2]int
 	if len(values) < p.channels || len(flags) < p.channels || c.model.bits[0] > 15 || c.model.bits[1] > 15 || c.countZero < -8 || c.countZero > 7 || c.countMax < -8 || c.countMax > 7 {
-		b.err = fmt.Errorf("%w: JPEG XR lowpass input storage or state", ErrInvalid)
+		b.fail(fmt.Errorf("%w: JPEG XR lowpass input storage or state", ErrInvalid))
 		return mean
 	}
 	clear(values[:p.channels])
@@ -982,7 +982,7 @@ func readJXRFlexBlock(b *jxrBits, blockValues []int32, width, trim uint8, remain
 			if avail < need {
 				b.cache, b.avail, b.bit = cache, avail, cacheEnd-avail
 				if ov>>32 != 0 {
-					b.err = fmt.Errorf("%w: JPEG XR 32-bit coefficient range", ErrInvalid)
+					b.fail(fmt.Errorf("%w: JPEG XR 32-bit coefficient range", ErrInvalid))
 					return
 				}
 				if !b.refill() {
@@ -995,9 +995,7 @@ func readJXRFlexBlock(b *jxrBits, blockValues []int32, width, trim uint8, remain
 						}
 						combined := value<<width + ref<<trim
 						if combined < jxrLongWordMin || combined > jxrLongWordMax {
-							if b.err == nil {
-								b.err = fmt.Errorf("%w: JPEG XR 32-bit coefficient range", ErrInvalid)
-							}
+							b.fail(fmt.Errorf("%w: JPEG XR 32-bit coefficient range", ErrInvalid))
 							return
 						}
 						blockValues[at] = int32(combined)
@@ -1026,7 +1024,7 @@ func readJXRFlexBlock(b *jxrBits, blockValues []int32, width, trim uint8, remain
 		}
 		b.cache, b.avail, b.bit = cache, avail, cacheEnd-avail
 		if ov>>32 != 0 {
-			b.err = fmt.Errorf("%w: JPEG XR 32-bit coefficient range", ErrInvalid)
+			b.fail(fmt.Errorf("%w: JPEG XR 32-bit coefficient range", ErrInvalid))
 		}
 		return
 	}
@@ -1039,9 +1037,7 @@ func readJXRFlexBlock(b *jxrBits, blockValues []int32, width, trim uint8, remain
 		}
 		combined := value<<width + ref<<trim
 		if combined < jxrLongWordMin || combined > jxrLongWordMax {
-			if b.err == nil {
-				b.err = fmt.Errorf("%w: JPEG XR 32-bit coefficient range", ErrInvalid)
-			}
+			b.fail(fmt.Errorf("%w: JPEG XR 32-bit coefficient range", ErrInvalid))
 			return
 		}
 		blockValues[at] = int32(combined)
@@ -1150,23 +1146,11 @@ func (c *jxrHP) readChecked(b *jxrBits, p *jxrPlane, pattern []uint16, control j
 			}
 			blockValues := values[chBase+mapped*16 : chBase+mapped*16+16]
 			if pat>>block&1 != 0 {
-				runs, count := c.block.read(b, i != 0, 1)
+				count := c.block.readInto(b, i != 0, scan, shift, blockValues)
 				if b.err != nil {
 					return bits
 				}
 				mean[group] += count
-				position := 1
-				for _, run := range runs[:count] {
-					position += int(run.run)
-					at := scan.place(position)
-					shifted := run.value << shift
-					if shifted < jxrLongWordMin || shifted > jxrLongWordMax {
-						b.err = fmt.Errorf("%w: JPEG XR 32-bit coefficient range", ErrInvalid)
-						return bits
-					}
-					blockValues[at] = int32(shifted)
-					position++
-				}
 				if readFlex {
 					readJXRFlexBlock(b, blockValues, width, trim, remaining)
 					if b.err != nil {
@@ -1465,7 +1449,10 @@ func (c *jxrCBP) readChecked(b *jxrBits, p *jxrPlane, values []uint16) {
 				}
 				value -= 6
 			}
-			index := jxrCBPRefineOffset[value] + uint8(b.read(uint(jxrCBPRefineBits[value])))
+			index := jxrCBPRefineOffset[value]
+			if refBits := jxrCBPRefineBits[value]; refBits != 0 {
+				index += uint8(b.read(uint(refBits)))
+			}
 			pattern |= jxrCBPRefineValue[index]
 			switch p.color {
 			case 3:
@@ -1473,7 +1460,22 @@ func (c *jxrCBP) readChecked(b *jxrBits, p *jxrPlane, values []uint16) {
 				for k := range 2 {
 					if pattern>>(k+4)&1 != 0 {
 						count := uint8(0)
-						if !b.flag() {
+						if b.ensure(3) {
+							cache := b.cache
+							lz := uint(bits.LeadingZeros64(cache))
+							if lz < 2 {
+								count = uint8(lz)
+								used := lz + 1
+								b.cache = cache << used
+								b.avail -= uint64(used)
+								b.bit += uint64(used)
+							} else {
+								count = 2 + uint8((cache>>61)&1)
+								b.cache = cache << 3
+								b.avail -= 3
+								b.bit += 3
+							}
+						} else if !b.flag() {
 							count = 1
 							if !b.flag() {
 								count = 2 + uint8(b.read(1))
@@ -1584,6 +1586,20 @@ func refineJXRCBP(b *jxrBits, count uint8) uint8 {
 	case 1:
 		return 1 << b.read(2)
 	case 2:
+		if b.ensure(3) {
+			cache := b.cache
+			prefix := cache >> 62
+			if prefix < 2 {
+				b.cache = cache << 2
+				b.avail -= 2
+				b.bit += 2
+				return 3 + uint8(prefix)*2
+			}
+			b.cache = cache << 3
+			b.avail -= 3
+			b.bit += 3
+			return [4]uint8{6, 9, 10, 12}[(cache>>61)&3]
+		}
 		prefix := b.read(2)
 		if prefix < 2 {
 			return 3 + uint8(prefix)*2
@@ -1821,9 +1837,7 @@ func newJXRBlock() jxrBlock {
 func (c *jxrBlock) read(b *jxrBits, chroma bool, start int) ([15]jxrRunValue, int) {
 	var values [15]jxrRunValue
 	if start < 1 || start > 15 {
-		if b.err == nil {
-			b.err = fmt.Errorf("%w: JPEG XR block scan start", ErrInvalid)
-		}
+		b.fail(fmt.Errorf("%w: JPEG XR block scan start", ErrInvalid))
 		return values, 0
 	}
 	group := 0
@@ -1850,7 +1864,7 @@ func (c *jxrBlock) read(b *jxrBits, chroma bool, start int) ([15]jxrRunValue, in
 	location, count := start+int(run)+1, 1
 	for b.err == nil && next != 0 {
 		if location >= 16 || count >= len(values) {
-			b.err = fmt.Errorf("%w: JPEG XR block coefficient count", ErrInvalid)
+			b.fail(fmt.Errorf("%w: JPEG XR block coefficient count", ErrInvalid))
 			break
 		}
 		run = 0
@@ -1898,8 +1912,8 @@ func (c *jxrBlock) read(b *jxrBits, chroma bool, start int) ([15]jxrRunValue, in
 			if b.flag() {
 				index = 1
 			}
-		} else if b.err == nil {
-			b.err = fmt.Errorf("%w: JPEG XR block coefficient position", ErrInvalid)
+		} else {
+			b.fail(fmt.Errorf("%w: JPEG XR block coefficient position", ErrInvalid))
 		}
 		next = index >> 1
 		context &= next
@@ -1915,6 +1929,433 @@ func (c *jxrBlock) read(b *jxrBits, chroma bool, start int) ([15]jxrRunValue, in
 		count++
 	}
 	return values, count
+}
+
+// readJXRAbsoluteEscape 读取前缀逃逸后的变长幅值
+// 入参: b 码流读取器
+// 返回: int64 系数绝对值，错误保存在读取器中
+func readJXRAbsoluteEscape(b *jxrBits) int64 {
+	width := b.read(4) + 4
+	if width == 19 {
+		width += b.read(2)
+		if width == 22 {
+			width += b.read(3)
+		}
+	}
+	return 2 + (int64(1) << width) + int64(b.read(uint(width)))
+}
+
+// readInto 融合块级变长解码与自适应扫描放置，直接将结果原地写入高通块系数切片
+// 入参: b 码流读取器, chroma 是否使用色度编码状态, scan 自适应扫描表, shift 空间模式右移对齐位数, dst 长度为十六的目标块切片
+// 返回: int 非零系数数量，错误保存在读取器中
+func (c *jxrBlock) readInto(b *jxrBits, chroma bool, scan *jxrScan, shift uint8, dst []int32) int {
+	_ = dst[15]
+	if b.avail < 24 && !b.refill() {
+		return c.readIntoSlow(b, chroma, scan, shift, dst)
+	}
+	cache, avail, cacheEnd := b.cache, b.avail, b.cacheEnd
+	group := 0
+	if chroma {
+		group = 1
+	}
+	fVLC := &c.first[group]
+	fc := jxrFirstCode[fVLC.table][cache>>56]
+	if fc.bits == 0 {
+		b.cache, b.avail, b.bit = cache, avail, cacheEnd-avail
+		b.fail(fmt.Errorf("%w: JPEG XR variable-length code", ErrInvalid))
+		return 0
+	}
+	first := fc.value
+	cache <<= fc.bits
+	avail -= uint64(fc.bits)
+	fVLC.discriminant[0] += jxrFirstDelta[fVLC.delta[0]][first]
+	fVLC.discriminant[1] += jxrFirstDelta[fVLC.delta[1]][first]
+	sign := int64(cache) >> 63
+	cache <<= 1
+	avail--
+	runZero, next := first&1, first>>2
+	context := runZero & next
+	value := int64(1)
+	escaped := false
+	if first&2 != 0 {
+		lvl := &c.level[context]
+		lz := uint(bits.LeadingZeros64(cache))
+		var absIdx uint8
+		var used uint
+		if lvl.table == 0 {
+			switch lz {
+			case 0:
+				absIdx = 1 + uint8((cache>>62)&1)
+				used = 2
+			case 1:
+				used = 2
+			case 2:
+				absIdx = 3
+				used = 3
+			case 3:
+				absIdx = 4
+				used = 4
+			default:
+				absIdx = 5 + uint8((cache>>59)&1)
+				used = 5
+			}
+		} else if lz < 5 {
+			absIdx = uint8(lz)
+			used = lz + 1
+		} else {
+			absIdx = 5 + uint8((cache>>58)&1)
+			used = 6
+		}
+		if absIdx == 0 {
+			lvl.discriminant++
+		} else if absIdx > 1 {
+			lvl.discriminant--
+		}
+		if absIdx < 6 {
+			value = jxrLevelBase[absIdx]
+			if extra := uint(jxrLevelBits[absIdx]); extra != 0 {
+				value += int64((cache << used) >> (64 - extra))
+				used += extra
+			}
+			cache <<= used
+			avail -= uint64(used)
+		} else {
+			cache <<= used
+			avail -= uint64(used)
+			b.cache, b.avail, b.bit = cache, avail, cacheEnd-avail
+			value = readJXRAbsoluteEscape(b)
+			if b.err != nil {
+				return 0
+			}
+			if b.avail >= 24 || b.refill() {
+				cache, avail, cacheEnd = b.cache, b.avail, b.cacheEnd
+			} else {
+				escaped = true
+			}
+		}
+	}
+	value = (value ^ sign) - sign
+	if escaped {
+		run := uint8(0)
+		if runZero == 0 {
+			run = readJXRRun(b, 14)
+			if b.err != nil {
+				return 0
+			}
+		}
+		shifted := value << shift
+		if (uint64(shifted)+jxrInt32Bias)>>32 != 0 {
+			b.fail(fmt.Errorf("%w: JPEG XR 32-bit coefficient range", ErrInvalid))
+			return 0
+		}
+		dst[scan.place(1+int(run))] = int32(shifted)
+		if next != 0 {
+			return c.readIntoTail(b, group, scan, shift, dst, 2+int(run), 1, context, next)
+		}
+		return 1
+	}
+	run := uint8(0)
+	if runZero == 0 {
+		lz := uint(bits.LeadingZeros64(cache))
+		var rIdx int
+		var rUsed uint
+		if lz < 3 {
+			rIdx = int(lz)
+			rUsed = lz + 1
+		} else {
+			rIdx = 3 + int((cache>>60)&1)
+			rUsed = 4
+		}
+		run = jxrRunBase[rIdx]
+		if extra := uint(jxrRunBits[rIdx]); extra != 0 {
+			run += uint8((cache << rUsed) >> (64 - extra))
+			rUsed += extra
+		}
+		cache <<= rUsed
+		avail -= uint64(rUsed)
+	}
+	shifted := value << shift
+	if (uint64(shifted)+jxrInt32Bias)>>32 != 0 {
+		b.cache, b.avail, b.bit = cache, avail, cacheEnd-avail
+		b.fail(fmt.Errorf("%w: JPEG XR 32-bit coefficient range", ErrInvalid))
+		return 0
+	}
+	dst[scan.place(1+int(run))] = int32(shifted)
+	indexTables := &c.index[group]
+	location, count := 2+int(run), 1
+	for next != 0 {
+		if location >= 16 || count >= 15 {
+			b.cache, b.avail, b.bit = cache, avail, cacheEnd-avail
+			b.fail(fmt.Errorf("%w: JPEG XR block coefficient count", ErrInvalid))
+			return count
+		}
+		if avail < 24 {
+			b.cache, b.avail, b.bit = cache, avail, cacheEnd-avail
+			if !b.refill() {
+				return c.readIntoTail(b, group, scan, shift, dst, location, count, context, next)
+			}
+			cache, avail, cacheEnd = b.cache, b.avail, b.cacheEnd
+		}
+		run = 0
+		if next&1 == 0 {
+			maximum := 15 - location
+			if maximum < 1 {
+				b.cache, b.avail, b.bit = cache, avail, cacheEnd-avail
+				b.fail(fmt.Errorf("%w: JPEG XR run range", ErrInvalid))
+				return count
+			}
+			if maximum == 1 {
+				run = 1
+			} else if maximum < 5 {
+				lz := uint(bits.LeadingZeros64(cache))
+				limit := uint(maximum - 1)
+				if lz < limit {
+					used := lz + 1
+					cache <<= used
+					avail -= uint64(used)
+					run = uint8(used)
+				} else {
+					cache <<= limit
+					avail -= uint64(limit)
+					run = uint8(maximum)
+				}
+			} else {
+				lz := uint(bits.LeadingZeros64(cache))
+				var rIdx int
+				var rUsed uint
+				if lz < 3 {
+					rIdx = int(lz)
+					rUsed = lz + 1
+				} else {
+					rIdx = 3 + int((cache>>60)&1)
+					rUsed = 4
+				}
+				rIdx += 5 * int(jxrRunBin[maximum])
+				run = jxrRunBase[rIdx]
+				if extra := uint(jxrRunBits[rIdx]); extra != 0 {
+					run += uint8((cache << rUsed) >> (64 - extra))
+					rUsed += extra
+				}
+				cache <<= rUsed
+				avail -= uint64(rUsed)
+				if int(run) > maximum {
+					b.cache, b.avail, b.bit = cache, avail, cacheEnd-avail
+					b.fail(fmt.Errorf("%w: JPEG XR run exceeds block", ErrInvalid))
+					return count
+				}
+			}
+		}
+		location += int(run) + 1
+		index := uint8(0)
+		if location < 15 {
+			iVLC := &indexTables[context]
+			ic := jxrIndexCode[iVLC.table][cache>>56]
+			if ic.bits == 0 {
+				b.cache, b.avail, b.bit = cache, avail, cacheEnd-avail
+				b.fail(fmt.Errorf("%w: JPEG XR variable-length code", ErrInvalid))
+				return count
+			}
+			index = ic.value
+			cache <<= ic.bits
+			avail -= uint64(ic.bits)
+			iVLC.discriminant[0] += jxrIndexDelta[iVLC.delta[0]][index]
+			iVLC.discriminant[1] += jxrIndexDelta[iVLC.delta[1]][index]
+		} else if location == 15 {
+			ones := uint(bits.LeadingZeros64(^cache))
+			switch ones {
+			case 0:
+				cache <<= 1
+				avail--
+			case 1:
+				index = 2
+				cache <<= 2
+				avail -= 2
+			case 2:
+				index = 1
+				cache <<= 3
+				avail -= 3
+			default:
+				index = 3
+				cache <<= 3
+				avail -= 3
+			}
+		} else if location == 16 {
+			if int64(cache) < 0 {
+				index = 1
+			}
+			cache <<= 1
+			avail--
+		} else {
+			b.cache, b.avail, b.bit = cache, avail, cacheEnd-avail
+			b.fail(fmt.Errorf("%w: JPEG XR block coefficient position", ErrInvalid))
+			return count
+		}
+		next = index >> 1
+		context &= next
+		sign = int64(cache) >> 63
+		cache <<= 1
+		avail--
+		value = 1
+		escaped = false
+		if index&1 != 0 {
+			lvl := &c.level[context]
+			lz := uint(bits.LeadingZeros64(cache))
+			var absIdx uint8
+			var used uint
+			if lvl.table == 0 {
+				switch lz {
+				case 0:
+					absIdx = 1 + uint8((cache>>62)&1)
+					used = 2
+				case 1:
+					used = 2
+				case 2:
+					absIdx = 3
+					used = 3
+				case 3:
+					absIdx = 4
+					used = 4
+				default:
+					absIdx = 5 + uint8((cache>>59)&1)
+					used = 5
+				}
+			} else if lz < 5 {
+				absIdx = uint8(lz)
+				used = lz + 1
+			} else {
+				absIdx = 5 + uint8((cache>>58)&1)
+				used = 6
+			}
+			if absIdx == 0 {
+				lvl.discriminant++
+			} else if absIdx > 1 {
+				lvl.discriminant--
+			}
+			if absIdx < 6 {
+				value = jxrLevelBase[absIdx]
+				if extra := uint(jxrLevelBits[absIdx]); extra != 0 {
+					value += int64((cache << used) >> (64 - extra))
+					used += extra
+				}
+				cache <<= used
+				avail -= uint64(used)
+			} else {
+				cache <<= used
+				avail -= uint64(used)
+				b.cache, b.avail, b.bit = cache, avail, cacheEnd-avail
+				value = readJXRAbsoluteEscape(b)
+				if b.err != nil {
+					return count
+				}
+				if b.avail >= 24 || b.refill() {
+					cache, avail, cacheEnd = b.cache, b.avail, b.cacheEnd
+				} else {
+					escaped = true
+				}
+			}
+		}
+		value = (value ^ sign) - sign
+		shifted = value << shift
+		if (uint64(shifted)+jxrInt32Bias)>>32 != 0 {
+			if !escaped {
+				b.cache, b.avail, b.bit = cache, avail, cacheEnd-avail
+			}
+			b.fail(fmt.Errorf("%w: JPEG XR 32-bit coefficient range", ErrInvalid))
+			return count
+		}
+		dst[scan.place(location-1)] = int32(shifted)
+		count++
+		if escaped {
+			if next != 0 {
+				return c.readIntoTail(b, group, scan, shift, dst, location, count, context, next)
+			}
+			return count
+		}
+	}
+	b.cache, b.avail, b.bit = cache, avail, cacheEnd-avail
+	return count
+}
+
+// readIntoSlow 在流末尾无法填充完整缓存时通过逐位读取解码并原地放置块系数
+// 入参: b 码流读取器, chroma 是否使用色度编码状态, scan 自适应扫描表, shift 空间模式右移对齐位数, dst 目标块切片
+// 返回: int 非零系数数量，错误保存在读取器中
+func (c *jxrBlock) readIntoSlow(b *jxrBits, chroma bool, scan *jxrScan, shift uint8, dst []int32) int {
+	runs, count := c.read(b, chroma, 1)
+	if b.err != nil {
+		return count
+	}
+	position := 1
+	for _, run := range runs[:count] {
+		position += int(run.run)
+		at := scan.place(position)
+		shifted := run.value << shift
+		if (uint64(shifted)+jxrInt32Bias)>>32 != 0 {
+			b.fail(fmt.Errorf("%w: JPEG XR 32-bit coefficient range", ErrInvalid))
+			return count
+		}
+		dst[at] = int32(shifted)
+		position++
+	}
+	return count
+}
+
+// readIntoTail 在寄存器快路耗尽且无法继续批量填充时以逐位读取完成块内剩余非零系数
+// 入参: b 码流读取器, group 亮色组下标, scan 自适应扫描表, shift 对齐移位, dst 目标块切片, location 当前扫描游标, count 已解数量, context 上下文标志, next 后续系数标志
+// 返回: int 总非零系数数量，错误保存在读取器中
+func (c *jxrBlock) readIntoTail(b *jxrBits, group int, scan *jxrScan, shift uint8, dst []int32, location, count int, context, next uint8) int {
+	indexTables := &c.index[group]
+	for b.err == nil && next != 0 {
+		if location >= 16 || count >= 15 {
+			b.fail(fmt.Errorf("%w: JPEG XR block coefficient count", ErrInvalid))
+			break
+		}
+		run := uint8(0)
+		if next&1 == 0 {
+			run = readJXRRun(b, 15-location)
+		}
+		location += int(run) + 1
+		index := uint8(0)
+		if location < 15 {
+			index = indexTables[context].index(b)
+		} else if location == 15 {
+			if b.flag() {
+				index = 2
+				if b.flag() {
+					index = 1
+					if b.flag() {
+						index = 3
+					}
+				}
+			}
+		} else if location == 16 {
+			if b.flag() {
+				index = 1
+			}
+		} else {
+			b.fail(fmt.Errorf("%w: JPEG XR block coefficient position", ErrInvalid))
+		}
+		next = index >> 1
+		context &= next
+		sign := b.flag()
+		value := int64(1)
+		if index&1 != 0 {
+			value = c.level[context].absolute(b)
+		}
+		if sign {
+			value = -value
+		}
+		if b.err != nil {
+			return count
+		}
+		shifted := value << shift
+		if (uint64(shifted)+jxrInt32Bias)>>32 != 0 {
+			b.fail(fmt.Errorf("%w: JPEG XR 32-bit coefficient range", ErrInvalid))
+			return count
+		}
+		dst[scan.place(location-1)] = int32(shifted)
+		count++
+	}
+	return count
 }
 
 // adapt 更新一个频带的全部编码表，亮度和色度状态保持独立
@@ -1934,9 +2375,7 @@ func (c *jxrBlock) adapt() {
 // 返回: uint8 游程，错误保存在读取器中
 func readJXRRun(b *jxrBits, maximum int) uint8 {
 	if maximum < 1 || maximum > 14 {
-		if b.err == nil {
-			b.err = fmt.Errorf("%w: JPEG XR run range", ErrInvalid)
-		}
+		b.fail(fmt.Errorf("%w: JPEG XR run range", ErrInvalid))
 		return 0
 	}
 	if maximum == 1 {
@@ -1996,8 +2435,8 @@ func readJXRRun(b *jxrBits, maximum int) uint8 {
 			run += uint8(b.read(uint(extra)))
 		}
 	}
-	if int(run) > maximum && b.err == nil {
-		b.err = fmt.Errorf("%w: JPEG XR run exceeds block", ErrInvalid)
+	if int(run) > maximum {
+		b.fail(fmt.Errorf("%w: JPEG XR run exceeds block", ErrInvalid))
 	}
 	return run
 }
