@@ -1689,58 +1689,92 @@ func (v *jxrComponentView) filterComponentWindowBand(ctx context.Context, xStart
 	if fastSample {
 		topBase := (y>>v.yShift)*v.columns*stride + v.offset + (y&yMask&^3)<<xs + 8
 		botBase := ((y+2)>>v.yShift)*v.columns*stride + v.offset + ((y+2)&yMask&^3)<<xs
-		for x := xStart; x < xEnd; x += 4 {
-			x0 := (x>>xs)*stride + (x&xMask&^3)<<2 + 2
-			x1 := ((x+2)>>xs)*stride + ((x+2)&xMask&^3)<<2
-			i00, i01, i10, i11 := topBase+x0, topBase+x1, botBase+x0, botBase+x1
-			s00 := data[i00 : i00+6]
-			s01 := data[i01 : i01+6]
-			s10 := data[i10 : i10+6]
-			s11 := data[i11 : i11+6]
-			if !pre && jxrOverlap4x4PatchInt32(s00, s01, s10, s11, safeLong) {
-				continue
+		if !pre && xStart < xEnd && xStart&3 == 2 {
+			count := (xEnd - xStart + 3) / 4
+			blocksPerMB := 1 << (xs - 2)
+			for pos := 0; pos < count; {
+				x := xStart + pos*4
+				firstMB := x >> xs
+				startSub := (x & xMask) >> 2
+				done := jxrOverlap4x4BandInt32(data[topBase+firstMB*stride:], data[botBase+firstMB*stride:], stride, startSub, blocksPerMB, count-pos, safeLong)
+				pos += done
+				if pos < count {
+					if err := v.filterPatch4x4(xStart+pos*4, y, false); err != nil {
+						return err
+					}
+					pos++
+				}
 			}
-			values := [16]int64{
-				int64(s00[0]), int64(s00[1]), int64(s01[0]), int64(s01[1]),
-				int64(s00[4]), int64(s00[5]), int64(s01[4]), int64(s01[5]),
-				int64(s10[0]), int64(s10[1]), int64(s11[0]), int64(s11[1]),
-				int64(s10[4]), int64(s10[5]), int64(s11[4]), int64(s11[5]),
+		} else {
+			for x := xStart; x < xEnd; x += 4 {
+				x0 := (x>>xs)*stride + (x&xMask&^3)<<2 + 2
+				x1 := ((x+2)>>xs)*stride + ((x+2)&xMask&^3)<<2
+				i00, i01, i10, i11 := topBase+x0, topBase+x1, botBase+x0, botBase+x1
+				s00 := data[i00 : i00+6]
+				s01 := data[i01 : i01+6]
+				s10 := data[i10 : i10+6]
+				s11 := data[i11 : i11+6]
+				if !pre && jxrOverlap4x4PatchInt32(s00, s01, s10, s11, safeLong) {
+					continue
+				}
+				values := [16]int64{
+					int64(s00[0]), int64(s00[1]), int64(s01[0]), int64(s01[1]),
+					int64(s00[4]), int64(s00[5]), int64(s01[4]), int64(s01[5]),
+					int64(s10[0]), int64(s10[1]), int64(s11[0]), int64(s11[1]),
+					int64(s10[4]), int64(s10[5]), int64(s11[4]), int64(s11[5]),
+				}
+				if err := v.applyPatch4x4(&values, pre); err != nil {
+					return err
+				}
+				s00[0], s00[1], s00[4], s00[5] = int32(values[0]), int32(values[1]), int32(values[4]), int32(values[5])
+				s01[0], s01[1], s01[4], s01[5] = int32(values[2]), int32(values[3]), int32(values[6]), int32(values[7])
+				s10[0], s10[1], s10[4], s10[5] = int32(values[8]), int32(values[9]), int32(values[12]), int32(values[13])
+				s11[0], s11[1], s11[4], s11[5] = int32(values[10]), int32(values[11]), int32(values[14]), int32(values[15])
 			}
-			if err := v.applyPatch4x4(&values, pre); err != nil {
-				return err
-			}
-			s00[0], s00[1], s00[4], s00[5] = int32(values[0]), int32(values[1]), int32(values[4]), int32(values[5])
-			s01[0], s01[1], s01[4], s01[5] = int32(values[2]), int32(values[3]), int32(values[6]), int32(values[7])
-			s10[0], s10[1], s10[4], s10[5] = int32(values[8]), int32(values[9]), int32(values[12]), int32(values[13])
-			s11[0], s11[1], s11[4], s11[5] = int32(values[10]), int32(values[11]), int32(values[14]), int32(values[15])
 		}
 	} else if fastLow444 {
 		topBase := (y>>2)*v.columns*stride + v.offset + 8
 		botBase := ((y+2)>>2)*v.columns*stride + v.offset
-		for x := xStart; x < xEnd; x += 4 {
-			x0 := (x>>2)*stride + 2
-			x1 := ((x + 2) >> 2) * stride
-			i00, i01, i10, i11 := topBase+x0, topBase+x1, botBase+x0, botBase+x1
-			s00 := data[i00 : i00+6]
-			s01 := data[i01 : i01+6]
-			s10 := data[i10 : i10+6]
-			s11 := data[i11 : i11+6]
-			if !pre && jxrOverlap4x4PatchInt32(s00, s01, s10, s11, safeLong) {
-				continue
+		if !pre && xStart < xEnd && xStart&3 == 2 {
+			count := (xEnd - xStart + 3) / 4
+			for pos := 0; pos < count; {
+				x := xStart + pos*4
+				firstMB := x >> 2
+				done := jxrOverlap4x4BandInt32(data[topBase+firstMB*stride:], data[botBase+firstMB*stride:], stride, 0, 1, count-pos, safeLong)
+				pos += done
+				if pos < count {
+					if err := v.filterPatch4x4(xStart+pos*4, y, false); err != nil {
+						return err
+					}
+					pos++
+				}
 			}
-			values := [16]int64{
-				int64(s00[0]), int64(s00[1]), int64(s01[0]), int64(s01[1]),
-				int64(s00[4]), int64(s00[5]), int64(s01[4]), int64(s01[5]),
-				int64(s10[0]), int64(s10[1]), int64(s11[0]), int64(s11[1]),
-				int64(s10[4]), int64(s10[5]), int64(s11[4]), int64(s11[5]),
+		} else {
+			for x := xStart; x < xEnd; x += 4 {
+				x0 := (x>>2)*stride + 2
+				x1 := ((x + 2) >> 2) * stride
+				i00, i01, i10, i11 := topBase+x0, topBase+x1, botBase+x0, botBase+x1
+				s00 := data[i00 : i00+6]
+				s01 := data[i01 : i01+6]
+				s10 := data[i10 : i10+6]
+				s11 := data[i11 : i11+6]
+				if !pre && jxrOverlap4x4PatchInt32(s00, s01, s10, s11, safeLong) {
+					continue
+				}
+				values := [16]int64{
+					int64(s00[0]), int64(s00[1]), int64(s01[0]), int64(s01[1]),
+					int64(s00[4]), int64(s00[5]), int64(s01[4]), int64(s01[5]),
+					int64(s10[0]), int64(s10[1]), int64(s11[0]), int64(s11[1]),
+					int64(s10[4]), int64(s10[5]), int64(s11[4]), int64(s11[5]),
+				}
+				if err := v.applyPatch4x4(&values, pre); err != nil {
+					return err
+				}
+				s00[0], s00[1], s00[4], s00[5] = int32(values[0]), int32(values[1]), int32(values[4]), int32(values[5])
+				s01[0], s01[1], s01[4], s01[5] = int32(values[2]), int32(values[3]), int32(values[6]), int32(values[7])
+				s10[0], s10[1], s10[4], s10[5] = int32(values[8]), int32(values[9]), int32(values[12]), int32(values[13])
+				s11[0], s11[1], s11[4], s11[5] = int32(values[10]), int32(values[11]), int32(values[14]), int32(values[15])
 			}
-			if err := v.applyPatch4x4(&values, pre); err != nil {
-				return err
-			}
-			s00[0], s00[1], s00[4], s00[5] = int32(values[0]), int32(values[1]), int32(values[4]), int32(values[5])
-			s01[0], s01[1], s01[4], s01[5] = int32(values[2]), int32(values[3]), int32(values[6]), int32(values[7])
-			s10[0], s10[1], s10[4], s10[5] = int32(values[8]), int32(values[9]), int32(values[12]), int32(values[13])
-			s11[0], s11[1], s11[4], s11[5] = int32(values[10]), int32(values[11]), int32(values[14]), int32(values[15])
 		}
 	} else {
 		for x := xStart; x < xEnd; x += 4 {
@@ -1803,23 +1837,24 @@ func (v *jxrComponentView) filterChromaWindow(ctx context.Context, needed image.
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		if fastChroma {
+		if fastChroma && xStart < xEnd && xStart&1 == 1 {
 			topBase := (y>>v.yShift)*v.columns*stride + v.offset + (y&yMask)<<1
 			botBase := ((y+1)>>v.yShift)*v.columns*stride + v.offset + ((y+1)&yMask)<<1
-			for x := xStart; x < xEnd; x += 2 {
-				x0 := (x>>1)*stride + 1
-				x1 := ((x + 1) >> 1) * stride
-				i00, i01, i10, i11 := topBase+x0, topBase+x1, botBase+x0, botBase+x1
-				a, b, c, d := int64(data[i00]), int64(data[i01]), int64(data[i10]), int64(data[i11])
-				if jxrSafeValues4(a, b, c, d, safeLong) {
-					if pre {
-						a, b, c, d = jxrPrefilter2x2Fast(a, b, c, d)
-					} else {
-						a, b, c, d = jxrOverlap2x2Fast(a, b, c, d)
+			count := (xEnd - xStart + 1) / 2
+			for pos := 0; pos < count; {
+				mbOff := ((xStart + pos*2) >> 1) * stride
+				var done int
+				if pre {
+					done = jxrPrefilter2x2BandInt32Scalar(data[topBase+mbOff:], data[botBase+mbOff:], stride, count-pos, safeLong)
+				} else {
+					done = jxrOverlap2x2BandInt32(data[topBase+mbOff:], data[botBase+mbOff:], stride, count-pos, safeLong)
+				}
+				pos += done
+				if pos < count {
+					if err := v.filterChromaPatch2x2(xStart+pos*2, y, pre); err != nil {
+						return err
 					}
-					data[i00], data[i01], data[i10], data[i11] = int32(a), int32(b), int32(c), int32(d)
-				} else if err := v.filterChromaPatch2x2(x, y, pre); err != nil {
-					return err
+					pos++
 				}
 			}
 		} else {

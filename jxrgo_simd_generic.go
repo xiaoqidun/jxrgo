@@ -49,6 +49,20 @@ func jxrOverlap4x4PatchInt32(s00, s01, s10, s11 []int32, longWord bool) bool {
 	return jxrOverlap4x4PatchInt32Scalar(s00, s01, s10, s11, longWord)
 }
 
+// jxrOverlap4x4BandInt32 在无SIMD回退平台扫描整行四乘四重叠后滤波条带
+// 入参: topBase 上半行首宏块切片, botBase 下半行首宏块切片, stride 宏块步长, startSub 起始子块号, blocksPerMB 每宏块子块数, count 总块数, longWord 是否使用三十二位范围
+// 返回: int 已完成的重叠块数
+func jxrOverlap4x4BandInt32(topBase, botBase []int32, stride, startSub, blocksPerMB, count int, longWord bool) int {
+	return jxrOverlap4x4BandInt32Scalar(topBase, botBase, stride, startSub, blocksPerMB, count, longWord)
+}
+
+// jxrOverlap2x2BandInt32 在无SIMD回退平台扫描整行子采样色度二乘二重叠后滤波条带
+// 入参: top 上行首宏块切片, bot 下行首宏块切片, stride 宏块步长, count 总块数, longWord 是否使用三十二位范围
+// 返回: int 已完成的色度重叠块数
+func jxrOverlap2x2BandInt32(top, bot []int32, stride, count int, longWord bool) int {
+	return jxrOverlap2x2BandInt32Scalar(top, bot, stride, count, longWord)
+}
+
 // jxrPackGrayPlanar8 在无SIMD回退平台将同宏块相邻两微块共八像素安全打包为单平面无符号十六位样本
 // 入参: src 首微块起始切片, dst 目标平面切片, offRound 偏置与舍入之和, high 裁剪上限, scale 右移位数
 // 返回: bool 全部输入处于安全范围内并完成写入时为真

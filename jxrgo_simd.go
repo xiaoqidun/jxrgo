@@ -319,6 +319,107 @@ func jxrOverlap4x4PatchInt32Scalar(s00, s01, s10, s11 []int32, longWord bool) bo
 	return true
 }
 
+// jxrOverlap4x4BandInt32Scalar 标量扫描整行四乘四重叠后滤波条带，遇超界块立即停止并返回已完成块数
+// 入参: topBase 上半行首宏块起始切片, botBase 下半行首宏块起始切片, stride 宏块步长, startSub 起始子块下标, blocksPerMB 每宏块子块数, count 总块数, longWord 是否使用三十二位范围
+// 返回: int 已完成的重叠块数
+func jxrOverlap4x4BandInt32Scalar(topBase, botBase []int32, stride, startSub, blocksPerMB, count int, longWord bool) int {
+	mb, sub := 0, startSub
+	for done := range count {
+		off0 := mb*stride + sub*16 + 2
+		off1 := off0 + 14
+		nextSub := sub + 1
+		nextMB := mb
+		if nextSub == blocksPerMB {
+			nextSub = 0
+			nextMB = mb + 1
+			off1 = nextMB * stride
+		}
+		if !jxrOverlap4x4PatchInt32Scalar(topBase[off0:off0+6], topBase[off1:off1+6], botBase[off0:off0+6], botBase[off1:off1+6], longWord) {
+			return done
+		}
+		mb, sub = nextMB, nextSub
+	}
+	return count
+}
+
+// jxrOverlap2x2Int32Scalar 执行纯三十二位无校验子采样色度二乘二重叠后滤波
+// 入参: a, b, c, d 处于安全范围的四个三十二位输入值
+// 返回: int32 四个后滤波结果
+func jxrOverlap2x2Int32Scalar(a, b, c, d int32) (int32, int32, int32, int32) {
+	a += d
+	b += c
+	d -= (a + 1) >> 1
+	c -= (b + 1) >> 1
+	b += (a + 2) >> 2
+	a += (b + 1) >> 1
+	a += b >> 5
+	a += b >> 9
+	a += b >> 13
+	b += (a + 2) >> 2
+	d += (a + 1) >> 1
+	c += (b + 1) >> 1
+	a -= d
+	b -= c
+	return a, b, c, d
+}
+
+// jxrPrefilter2x2Int32Scalar 执行纯三十二位无校验子采样色度二乘二重叠预滤波
+// 入参: a, b, c, d 处于安全范围的四个三十二位输入值
+// 返回: int32 四个预滤波结果
+func jxrPrefilter2x2Int32Scalar(a, b, c, d int32) (int32, int32, int32, int32) {
+	a += d
+	b += c
+	d -= (a + 1) >> 1
+	c -= (b + 1) >> 1
+	b -= (a + 2) >> 2
+	a -= b >> 13
+	a -= b >> 9
+	a -= b >> 5
+	a -= (b + 1) >> 1
+	b -= (a + 2) >> 2
+	d += (a + 1) >> 1
+	c += (b + 1) >> 1
+	a -= d
+	b -= c
+	return a, b, c, d
+}
+
+// jxrOverlap2x2BandInt32Scalar 标量扫描整行子采样色度二乘二重叠后滤波条带，遇超界块立即停止并返回已完成块数
+// 入参: top 上行首宏块切片, bot 下行首宏块切片, stride 宏块步长, count 总块数, longWord 是否使用三十二位范围
+// 返回: int 已完成的二乘二色度块数
+func jxrOverlap2x2BandInt32Scalar(top, bot []int32, stride, count int, longWord bool) int {
+	offset := jxrSafeLimitInt32(longWord)
+	limit2 := offset << 1
+	for done := range count {
+		i0 := done*stride + 1
+		i1 := (done + 1) * stride
+		a, b, c, d := top[i0], top[i1], bot[i0], bot[i1]
+		if ((uint32(a) + offset) | (uint32(b) + offset) | (uint32(c) + offset) | (uint32(d) + offset)) >= limit2 {
+			return done
+		}
+		top[i0], top[i1], bot[i0], bot[i1] = jxrOverlap2x2Int32Scalar(a, b, c, d)
+	}
+	return count
+}
+
+// jxrPrefilter2x2BandInt32Scalar 标量扫描整行子采样色度二乘二重叠预滤波条带，遇超界块立即停止并返回已完成块数
+// 入参: top 上行首宏块切片, bot 下行首宏块切片, stride 宏块步长, count 总块数, longWord 是否使用三十二位范围
+// 返回: int 已完成的二乘二色度块数
+func jxrPrefilter2x2BandInt32Scalar(top, bot []int32, stride, count int, longWord bool) int {
+	offset := jxrSafeLimitInt32(longWord)
+	limit2 := offset << 1
+	for done := range count {
+		i0 := done*stride + 1
+		i1 := (done + 1) * stride
+		a, b, c, d := top[i0], top[i1], bot[i0], bot[i1]
+		if ((uint32(a) + offset) | (uint32(b) + offset) | (uint32(c) + offset) | (uint32(d) + offset)) >= limit2 {
+			return done
+		}
+		top[i0], top[i1], bot[i0], bot[i1] = jxrPrefilter2x2Int32Scalar(a, b, c, d)
+	}
+	return count
+}
+
 // jxrPackGrayPlanar4Scalar 在纯三十二位安全范围内将单个四像素微块打包为单平面无符号十六位样本
 // 入参: src 长度不少于四的样本切片, dst 长度不少于四的目标切片, offRound 偏置与舍入之和, high 裁剪上限, scale 右移位数
 // 返回: bool 全部输入处于安全范围内并完成写入时为真

@@ -53,8 +53,14 @@ const (
 // jxrICCMinFloat32 保存ICC单精度规格化最小正数，用于对数公式段定义域保护
 const jxrICCMinFloat32 = 1.1754943508222875e-38
 
-// jxrICCD50White 保存ICC.1规范头文件定义的D50 PCS照明体三刺激值
-var jxrICCD50White = [3]float64{63190.0 / 65536.0, 1.0, 54061.0 / 65536.0}
+// jxrICCMatrixFast8Work 保存三通道八位矩阵曲线预乘查找表的内存预算字节数
+const jxrICCMatrixFast8Work = uint64(24576)
+
+// jxrICCD50White 等变量保存ICC.1规范D50白点及线性转八位sRGB精确阶跃阈值与位索引底表
+var (
+	jxrICCD50White                     = [3]float64{63190.0 / 65536.0, 1.0, 54061.0 / 65536.0}
+	srgbLinear8Thresh, srgbLinear8Base = jxrInitSRGBLinear8Table()
+)
 
 // jxrICCTag 保存ICC目录中标签的签名及其有效负载范围
 type jxrICCTag struct {
@@ -79,6 +85,20 @@ type jxrICCTransform struct {
 	yccPre       *jxrYCCDecoder
 	lut          *jxrICCLUT
 	floating     *jxrICCFloatTransform
+	fast8        *jxrICCMatrixFast8
+}
+
+// jxrICCMatrixFast8 保存三通道八位矩阵曲线ICC的预乘列查找表及数学零误差解耦与恒等标记
+type jxrICCMatrixFast8 struct {
+	rCol        [256][3]float64
+	gCol        [256][3]float64
+	bCol        [256][3]float64
+	lut8        [3][256]byte
+	lut16       [3][256]uint16
+	decoupled8  bool
+	identity8   bool
+	decoupled16 bool
+	identity16  bool
 }
 
 // jxrDisplayMapping 保存已选择的内建显示转换及其源数值解释
@@ -327,8 +347,8 @@ func jxrReadICCTransform(ctx context.Context, profile []byte, info Info, maximum
 			return jxrICCTransform{}, err
 		}
 	}
+	rem := available
 	if !result.extended {
-		rem := available
 		for col := range 3 {
 			precision := info.Components[col].Precision
 			shared := false
@@ -359,7 +379,446 @@ func jxrReadICCTransform(ctx context.Context, profile []byte, info Info, maximum
 			result.xyzMatrix[row][col] = colorants[col][row] * pcsScale[row]
 		}
 	}
+	if !result.extended && !result.directOutput && result.yccPre == nil &&
+		info.Components[0].Format == SampleUnsigned && info.Components[0].Precision == 8 && !info.Components[0].Inverted &&
+		info.Components[1].Format == SampleUnsigned && info.Components[1].Precision == 8 && !info.Components[1].Inverted &&
+		info.Components[2].Format == SampleUnsigned && info.Components[2].Precision == 8 && !info.Components[2].Inverted &&
+		rem > jxrICCDisplayWork && jxrICCMatrixFast8Work <= rem-jxrICCDisplayWork {
+		result.fast8 = buildJXRICCMatrixFast8(&result)
+	}
 	return result, ctx.Err()
+}
+
+// jxrInitSRGBLinear8Table 校准线性光到八位sRGB的全部二百五十五个精确跳变阈值并构建十六进制位索引桶底表
+// 返回: [256]float64 单调跳变阈值表, [1664]byte 位索引桶底值表
+func jxrInitSRGBLinear8Table() ([256]float64, [1664]byte) {
+	var thresh [256]float64
+	const linearLimit = 0.0031308 * 12.92
+	for k := range 255 {
+		s := (float64(k) + 0.5) / 255.0
+		var t float64
+		if s <= linearLimit {
+			t = s / 12.92
+		} else {
+			t = math.Pow((s+0.055)/1.055, 2.4)
+		}
+		for displayByte(displayLinear(t)) <= byte(k) {
+			t = math.Nextafter(t, 2)
+		}
+		for {
+			prev := math.Nextafter(t, 0)
+			if displayByte(displayLinear(prev)) <= byte(k) {
+				break
+			}
+			t = prev
+		}
+		thresh[k] = t
+	}
+	thresh[255] = 2.0
+	var base [1664]byte
+	for idx := range len(base) {
+		vLo := math.Float64frombits(uint64(idx+(1010<<7)) << 45)
+		base[idx] = displayByte(displayLinear(vLo))
+	}
+	return thresh, base
+}
+
+// srgbEncodeLinear8 通过IEEE-754浮点位索引与精确单调阈值校准将线性光零误差编码为八位sRGB字节
+// 入参: v 线性光分量值
+// 返回: byte 八位sRGB字节
+func srgbEncodeLinear8(v float64) byte {
+	if !(v >= 1.0/8192.0) {
+		return 0
+	}
+	if v >= 1 {
+		return 255
+	}
+	q := srgbLinear8Base[(math.Float64bits(v)>>45)-(1010<<7)]
+	if v >= srgbLinear8Thresh[q] {
+		q++
+	}
+	return q
+}
+
+// buildJXRICCMatrixFast8 构建三通道八位矩阵曲线ICC的预乘列查找表，并利用区间单调极值在常数时间内严格证明解耦与恒等性
+// 入参: transform 已完成曲线与矩阵构造的三通道ICC转换指针
+// 返回: *jxrICCMatrixFast8 预计算快路径表，含非有限值时返回nil
+func buildJXRICCMatrixFast8(transform *jxrICCTransform) *jxrICCMatrixFast8 {
+	f := &jxrICCMatrixFast8{}
+	var minCol, maxCol [3][3]float64
+	m := &transform.matrix
+	for v := range 256 {
+		x := float64(v) / 255.0
+		t0 := transform.curves[0].value(x)
+		t1 := transform.curves[1].value(x)
+		t2 := transform.curves[2].value(x)
+		for row := range 3 {
+			c0 := m[row][0] * t0
+			c1 := m[row][1] * t1
+			c2 := m[row][2] * t2
+			if !geometryFinite(c0) || !geometryFinite(c1) || !geometryFinite(c2) {
+				return nil
+			}
+			f.rCol[v][row], f.gCol[v][row], f.bCol[v][row] = c0, c1, c2
+			if v == 0 {
+				minCol[row][0], maxCol[row][0] = c0, c0
+				minCol[row][1], maxCol[row][1] = c1, c1
+				minCol[row][2], maxCol[row][2] = c2, c2
+			} else {
+				minCol[row][0], maxCol[row][0] = min(minCol[row][0], c0), max(maxCol[row][0], c0)
+				minCol[row][1], maxCol[row][1] = min(minCol[row][1], c1), max(maxCol[row][1], c1)
+				minCol[row][2], maxCol[row][2] = min(minCol[row][2], c2), max(maxCol[row][2], c2)
+			}
+		}
+	}
+	dec8, id8 := true, true
+	dec16, id16 := true, true
+	for v := range 256 {
+		lo0 := (f.rCol[v][0] + minCol[0][1]) + minCol[0][2]
+		hi0 := (f.rCol[v][0] + maxCol[0][1]) + maxCol[0][2]
+		lo1 := (minCol[1][0] + f.gCol[v][1]) + minCol[1][2]
+		hi1 := (maxCol[1][0] + f.gCol[v][1]) + maxCol[1][2]
+		lo2 := (minCol[2][0] + minCol[2][1]) + f.bCol[v][2]
+		hi2 := (maxCol[2][0] + maxCol[2][1]) + f.bCol[v][2]
+		los := [3]float64{lo0, lo1, lo2}
+		his := [3]float64{hi0, hi1, hi2}
+		bv := byte(v)
+		wv := uint16(v) * 257
+		for row := range 3 {
+			if dec8 {
+				qLo8, qHi8 := srgbEncodeLinear8(los[row]), srgbEncodeLinear8(his[row])
+				if qLo8 != qHi8 {
+					dec8, id8 = false, false
+				} else {
+					f.lut8[row][v] = qLo8
+					if qLo8 != bv {
+						id8 = false
+					}
+				}
+			}
+			if dec16 {
+				qLo16, qHi16 := displayLinearWord(los[row]), displayLinearWord(his[row])
+				if qLo16 != qHi16 {
+					dec16, id16 = false, false
+				} else {
+					f.lut16[row][v] = qLo16
+					if qLo16 != wv {
+						id16 = false
+					}
+				}
+			}
+		}
+	}
+	f.decoupled8, f.identity8 = dec8, dec8 && id8
+	f.decoupled16, f.identity16 = dec16, dec16 && id16
+	return f
+}
+
+// convertRowNRGBA8 使用零误差预乘列矩阵或解耦表将整行八位无符号RGB批量转换为八位非预乘NRGBA字节
+// 入参: r0, g0, b0 源三通道行切片, a0 可选八位透明度行切片, step 像素步长, width 行宽, dst 目标八位RGBA字节切片
+// 返回: bool 是否已由八位矩阵曲线快路径完成转换
+func (transform *jxrICCTransform) convertRowNRGBA8(r0, g0, b0, a0 []uint16, step, width int, dst []byte) bool {
+	f := transform.fast8
+	if f == nil {
+		return false
+	}
+	if width <= 0 {
+		return true
+	}
+	dst = dst[:width*4]
+	_ = dst[width*4-1]
+	last := (width - 1) * step
+	_ = r0[last]
+	_ = g0[last]
+	_ = b0[last]
+	if a0 != nil {
+		_ = a0[last]
+	}
+	if f.identity8 {
+		if step == 1 {
+			if a0 == nil {
+				for x := range width {
+					di := x * 4
+					dst[di], dst[di+1], dst[di+2], dst[di+3] = byte(r0[x]), byte(g0[x]), byte(b0[x]), 0xff
+				}
+				return true
+			}
+			for x := range width {
+				di := x * 4
+				dst[di], dst[di+1], dst[di+2], dst[di+3] = byte(r0[x]), byte(g0[x]), byte(b0[x]), byte(a0[x])
+			}
+			return true
+		}
+		if a0 == nil {
+			for x, si := 0, 0; x < width; x, si = x+1, si+step {
+				di := x * 4
+				dst[di], dst[di+1], dst[di+2], dst[di+3] = byte(r0[si]), byte(g0[si]), byte(b0[si]), 0xff
+			}
+			return true
+		}
+		for x, si := 0, 0; x < width; x, si = x+1, si+step {
+			di := x * 4
+			dst[di], dst[di+1], dst[di+2], dst[di+3] = byte(r0[si]), byte(g0[si]), byte(b0[si]), byte(a0[si])
+		}
+		return true
+	}
+	if f.decoupled8 {
+		l0, l1, l2 := &f.lut8[0], &f.lut8[1], &f.lut8[2]
+		if step == 1 {
+			if a0 == nil {
+				for x := range width {
+					di := x * 4
+					dst[di], dst[di+1], dst[di+2], dst[di+3] = l0[byte(r0[x])], l1[byte(g0[x])], l2[byte(b0[x])], 0xff
+				}
+				return true
+			}
+			for x := range width {
+				di := x * 4
+				dst[di], dst[di+1], dst[di+2], dst[di+3] = l0[byte(r0[x])], l1[byte(g0[x])], l2[byte(b0[x])], byte(a0[x])
+			}
+			return true
+		}
+		if a0 == nil {
+			for x, si := 0, 0; x < width; x, si = x+1, si+step {
+				di := x * 4
+				dst[di], dst[di+1], dst[di+2], dst[di+3] = l0[byte(r0[si])], l1[byte(g0[si])], l2[byte(b0[si])], 0xff
+			}
+			return true
+		}
+		for x, si := 0, 0; x < width; x, si = x+1, si+step {
+			di := x * 4
+			dst[di], dst[di+1], dst[di+2], dst[di+3] = l0[byte(r0[si])], l1[byte(g0[si])], l2[byte(b0[si])], byte(a0[si])
+		}
+		return true
+	}
+	rCol, gCol, bCol := &f.rCol, &f.gCol, &f.bCol
+	if step == 1 {
+		if a0 == nil {
+			for x := range width {
+				rc, gc, bc := &rCol[byte(r0[x])], &gCol[byte(g0[x])], &bCol[byte(b0[x])]
+				di := x * 4
+				dst[di] = srgbEncodeLinear8((rc[0] + gc[0]) + bc[0])
+				dst[di+1] = srgbEncodeLinear8((rc[1] + gc[1]) + bc[1])
+				dst[di+2] = srgbEncodeLinear8((rc[2] + gc[2]) + bc[2])
+				dst[di+3] = 0xff
+			}
+			return true
+		}
+		for x := range width {
+			rc, gc, bc := &rCol[byte(r0[x])], &gCol[byte(g0[x])], &bCol[byte(b0[x])]
+			di := x * 4
+			dst[di] = srgbEncodeLinear8((rc[0] + gc[0]) + bc[0])
+			dst[di+1] = srgbEncodeLinear8((rc[1] + gc[1]) + bc[1])
+			dst[di+2] = srgbEncodeLinear8((rc[2] + gc[2]) + bc[2])
+			dst[di+3] = byte(a0[x])
+		}
+		return true
+	}
+	if a0 == nil {
+		for x, si := 0, 0; x < width; x, si = x+1, si+step {
+			rc, gc, bc := &rCol[byte(r0[si])], &gCol[byte(g0[si])], &bCol[byte(b0[si])]
+			di := x * 4
+			dst[di] = srgbEncodeLinear8((rc[0] + gc[0]) + bc[0])
+			dst[di+1] = srgbEncodeLinear8((rc[1] + gc[1]) + bc[1])
+			dst[di+2] = srgbEncodeLinear8((rc[2] + gc[2]) + bc[2])
+			dst[di+3] = 0xff
+		}
+		return true
+	}
+	for x, si := 0, 0; x < width; x, si = x+1, si+step {
+		rc, gc, bc := &rCol[byte(r0[si])], &gCol[byte(g0[si])], &bCol[byte(b0[si])]
+		di := x * 4
+		dst[di] = srgbEncodeLinear8((rc[0] + gc[0]) + bc[0])
+		dst[di+1] = srgbEncodeLinear8((rc[1] + gc[1]) + bc[1])
+		dst[di+2] = srgbEncodeLinear8((rc[2] + gc[2]) + bc[2])
+		dst[di+3] = byte(a0[si])
+	}
+	return true
+}
+
+// convertRowNRGBA64 使用零误差预乘列矩阵或解耦表将整行八位无符号RGB批量转换为大端十六位非预乘NRGBA64字节
+// 入参: r0, g0, b0 源三通道行切片, a0 可选八位透明度行切片, step 像素步长, width 行宽, dst 目标十六位大端RGBA字节切片
+// 返回: bool 是否已由八位矩阵曲线快路径完成转换
+func (transform *jxrICCTransform) convertRowNRGBA64(r0, g0, b0, a0 []uint16, step, width int, dst []byte) bool {
+	f := transform.fast8
+	if f == nil {
+		return false
+	}
+	if width <= 0 {
+		return true
+	}
+	dst = dst[:width*8]
+	_ = dst[width*8-1]
+	last := (width - 1) * step
+	_ = r0[last]
+	_ = g0[last]
+	_ = b0[last]
+	if a0 != nil {
+		_ = a0[last]
+	}
+	if f.identity16 {
+		if step == 1 {
+			if a0 == nil {
+				for x := range width {
+					rv, gv, bv := uint64(byte(r0[x]))*0x0101, uint64(byte(g0[x]))*0x0101, uint64(byte(b0[x]))*0x0101
+					binary.BigEndian.PutUint64(dst[x*8:], rv<<48|gv<<32|bv<<16|0xffff)
+				}
+				return true
+			}
+			for x := range width {
+				rv, gv, bv, av := uint64(byte(r0[x]))*0x0101, uint64(byte(g0[x]))*0x0101, uint64(byte(b0[x]))*0x0101, uint64(byte(a0[x]))*0x0101
+				binary.BigEndian.PutUint64(dst[x*8:], rv<<48|gv<<32|bv<<16|av)
+			}
+			return true
+		}
+		if a0 == nil {
+			for x, si := 0, 0; x < width; x, si = x+1, si+step {
+				rv, gv, bv := uint64(byte(r0[si]))*0x0101, uint64(byte(g0[si]))*0x0101, uint64(byte(b0[si]))*0x0101
+				binary.BigEndian.PutUint64(dst[x*8:], rv<<48|gv<<32|bv<<16|0xffff)
+			}
+			return true
+		}
+		for x, si := 0, 0; x < width; x, si = x+1, si+step {
+			rv, gv, bv, av := uint64(byte(r0[si]))*0x0101, uint64(byte(g0[si]))*0x0101, uint64(byte(b0[si]))*0x0101, uint64(byte(a0[si]))*0x0101
+			binary.BigEndian.PutUint64(dst[x*8:], rv<<48|gv<<32|bv<<16|av)
+		}
+		return true
+	}
+	if f.decoupled16 {
+		l0, l1, l2 := &f.lut16[0], &f.lut16[1], &f.lut16[2]
+		if step == 1 {
+			if a0 == nil {
+				for x := range width {
+					rv, gv, bv := uint64(l0[byte(r0[x])]), uint64(l1[byte(g0[x])]), uint64(l2[byte(b0[x])])
+					binary.BigEndian.PutUint64(dst[x*8:], rv<<48|gv<<32|bv<<16|0xffff)
+				}
+				return true
+			}
+			for x := range width {
+				rv, gv, bv, av := uint64(l0[byte(r0[x])]), uint64(l1[byte(g0[x])]), uint64(l2[byte(b0[x])]), uint64(byte(a0[x]))*0x0101
+				binary.BigEndian.PutUint64(dst[x*8:], rv<<48|gv<<32|bv<<16|av)
+			}
+			return true
+		}
+		if a0 == nil {
+			for x, si := 0, 0; x < width; x, si = x+1, si+step {
+				rv, gv, bv := uint64(l0[byte(r0[si])]), uint64(l1[byte(g0[si])]), uint64(l2[byte(b0[si])])
+				binary.BigEndian.PutUint64(dst[x*8:], rv<<48|gv<<32|bv<<16|0xffff)
+			}
+			return true
+		}
+		for x, si := 0, 0; x < width; x, si = x+1, si+step {
+			rv, gv, bv, av := uint64(l0[byte(r0[si])]), uint64(l1[byte(g0[si])]), uint64(l2[byte(b0[si])]), uint64(byte(a0[si]))*0x0101
+			binary.BigEndian.PutUint64(dst[x*8:], rv<<48|gv<<32|bv<<16|av)
+		}
+		return true
+	}
+	rCol, gCol, bCol := &f.rCol, &f.gCol, &f.bCol
+	if step == 1 {
+		if a0 == nil {
+			for x := range width {
+				rc, gc, bc := &rCol[byte(r0[x])], &gCol[byte(g0[x])], &bCol[byte(b0[x])]
+				rv := uint64(displayLinearWord((rc[0] + gc[0]) + bc[0]))
+				gv := uint64(displayLinearWord((rc[1] + gc[1]) + bc[1]))
+				bv := uint64(displayLinearWord((rc[2] + gc[2]) + bc[2]))
+				binary.BigEndian.PutUint64(dst[x*8:], rv<<48|gv<<32|bv<<16|0xffff)
+			}
+			return true
+		}
+		for x := range width {
+			rc, gc, bc := &rCol[byte(r0[x])], &gCol[byte(g0[x])], &bCol[byte(b0[x])]
+			rv := uint64(displayLinearWord((rc[0] + gc[0]) + bc[0]))
+			gv := uint64(displayLinearWord((rc[1] + gc[1]) + bc[1]))
+			bv := uint64(displayLinearWord((rc[2] + gc[2]) + bc[2]))
+			av := uint64(byte(a0[x])) * 0x0101
+			binary.BigEndian.PutUint64(dst[x*8:], rv<<48|gv<<32|bv<<16|av)
+		}
+		return true
+	}
+	if a0 == nil {
+		for x, si := 0, 0; x < width; x, si = x+1, si+step {
+			rc, gc, bc := &rCol[byte(r0[si])], &gCol[byte(g0[si])], &bCol[byte(b0[si])]
+			rv := uint64(displayLinearWord((rc[0] + gc[0]) + bc[0]))
+			gv := uint64(displayLinearWord((rc[1] + gc[1]) + bc[1]))
+			bv := uint64(displayLinearWord((rc[2] + gc[2]) + bc[2]))
+			binary.BigEndian.PutUint64(dst[x*8:], rv<<48|gv<<32|bv<<16|0xffff)
+		}
+		return true
+	}
+	for x, si := 0, 0; x < width; x, si = x+1, si+step {
+		rc, gc, bc := &rCol[byte(r0[si])], &gCol[byte(g0[si])], &bCol[byte(b0[si])]
+		rv := uint64(displayLinearWord((rc[0] + gc[0]) + bc[0]))
+		gv := uint64(displayLinearWord((rc[1] + gc[1]) + bc[1]))
+		bv := uint64(displayLinearWord((rc[2] + gc[2]) + bc[2]))
+		av := uint64(byte(a0[si])) * 0x0101
+		binary.BigEndian.PutUint64(dst[x*8:], rv<<48|gv<<32|bv<<16|av)
+	}
+	return true
+}
+
+// convertRowLinear 使用预乘列矩阵将整行八位无符号RGB批量转换为未裁剪D65线性scRGB浮点切片
+// 入参: r0, g0, b0 源三通道行切片, a0 可选八位透明度行切片, step 像素步长, width 行宽, dst 目标线性浮点切片
+// 返回: bool 是否已由八位矩阵曲线快路径完成转换
+func (transform *jxrICCTransform) convertRowLinear(r0, g0, b0, a0 []uint16, step, width int, dst []float64) bool {
+	f := transform.fast8
+	if f == nil {
+		return false
+	}
+	if width <= 0 {
+		return true
+	}
+	dst = dst[:width*4]
+	_ = dst[width*4-1]
+	last := (width - 1) * step
+	_ = r0[last]
+	_ = g0[last]
+	_ = b0[last]
+	if a0 != nil {
+		_ = a0[last]
+	}
+	rCol, gCol, bCol := &f.rCol, &f.gCol, &f.bCol
+	if step == 1 {
+		if a0 == nil {
+			for x := range width {
+				rc, gc, bc := &rCol[byte(r0[x])], &gCol[byte(g0[x])], &bCol[byte(b0[x])]
+				di := x * 4
+				dst[di] = (rc[0] + gc[0]) + bc[0]
+				dst[di+1] = (rc[1] + gc[1]) + bc[1]
+				dst[di+2] = (rc[2] + gc[2]) + bc[2]
+				dst[di+3] = 1
+			}
+			return true
+		}
+		for x := range width {
+			rc, gc, bc := &rCol[byte(r0[x])], &gCol[byte(g0[x])], &bCol[byte(b0[x])]
+			di := x * 4
+			dst[di] = (rc[0] + gc[0]) + bc[0]
+			dst[di+1] = (rc[1] + gc[1]) + bc[1]
+			dst[di+2] = (rc[2] + gc[2]) + bc[2]
+			dst[di+3] = jxrByteToFloat64[byte(a0[x])]
+		}
+		return true
+	}
+	if a0 == nil {
+		for x, si := 0, 0; x < width; x, si = x+1, si+step {
+			rc, gc, bc := &rCol[byte(r0[si])], &gCol[byte(g0[si])], &bCol[byte(b0[si])]
+			di := x * 4
+			dst[di] = (rc[0] + gc[0]) + bc[0]
+			dst[di+1] = (rc[1] + gc[1]) + bc[1]
+			dst[di+2] = (rc[2] + gc[2]) + bc[2]
+			dst[di+3] = 1
+		}
+		return true
+	}
+	for x, si := 0, 0; x < width; x, si = x+1, si+step {
+		rc, gc, bc := &rCol[byte(r0[si])], &gCol[byte(g0[si])], &bCol[byte(b0[si])]
+		di := x * 4
+		dst[di] = (rc[0] + gc[0]) + bc[0]
+		dst[di+1] = (rc[1] + gc[1]) + bc[1]
+		dst[di+2] = (rc[2] + gc[2]) + bc[2]
+		dst[di+3] = jxrByteToFloat64[byte(a0[si])]
+	}
+	return true
 }
 
 // jxrICCTargetSpec 按配置类与PCS签名确定输出通道数和目标空间类别

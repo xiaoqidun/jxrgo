@@ -30,13 +30,17 @@ const (
 	jxrMacroInfoMinShift    = 6
 	jxrMacroInfoMaxShift    = 16
 	jxrMacroInfoBuckets     = jxrMacroInfoMaxShift - jxrMacroInfoMinShift + 1
+	jxrHighDirtyMinShift    = 6
+	jxrHighDirtyMaxShift    = 16
+	jxrHighDirtyBuckets     = jxrHighDirtyMaxShift - jxrHighDirtyMinShift + 1
 	jxrPoolMaxMacroChannels = 16
 )
 
-// jxrInt32Pools、jxrMacroInfoPools与jxrDecodedMacroPool按上限分桶复用解码侧系数及宏块工作区缓冲
+// jxrInt32Pools、jxrMacroInfoPools、jxrHighDirtyPools与jxrDecodedMacroPool按上限分桶复用解码侧系数及宏块工作区缓冲
 var (
 	jxrInt32Pools       [jxrPoolBuckets]sync.Pool
 	jxrMacroInfoPools   [jxrMacroInfoBuckets]sync.Pool
+	jxrHighDirtyPools   [jxrHighDirtyBuckets]sync.Pool
 	jxrDecodedMacroPool sync.Pool
 )
 
@@ -65,17 +69,25 @@ type jxrMacroInfoBuf struct {
 	data []jxrMacroInfo
 }
 
+// jxrHighDirtyBuf 包装池化高通脏位图切片以避免接口装箱分配
+type jxrHighDirtyBuf struct {
+	data []uint16
+}
+
 // jxrCoefficients 保存单平面逐宏块的低通、高通系数及跨包状态
 type jxrCoefficients struct {
-	plane    jxrPlane
-	longWord bool
-	workers  int
-	low      []int32
-	high     []int32
-	info     []jxrMacroInfo
-	lowPool  *jxrInt32Buf
-	highPool *jxrInt32Buf
-	infoPool *jxrMacroInfoBuf
+	plane         jxrPlane
+	longWord      bool
+	highOnce      bool
+	workers       int
+	low           []int32
+	high          []int32
+	info          []jxrMacroInfo
+	highDirty     []uint16
+	lowPool       *jxrInt32Buf
+	highPool      *jxrInt32Buf
+	infoPool      *jxrMacroInfoBuf
+	highDirtyPool *jxrHighDirtyBuf
 }
 
 // jxrCoefficientImage 保存有界双平面系数，不将系数解析视为像素重建
@@ -287,9 +299,11 @@ func (s *jxrStream) coefficientsContext(ctx context.Context, data []byte, maxWor
 	count := uint64(s.header.columns[len(s.header.columns)-1]) * uint64(s.header.rows[len(s.header.rows)-1])
 	img := &jxrCoefficientImage{header: s.header, primary: newPooledJXRCoefficients(&s.primary, int(count), s.header.longWord)}
 	img.primary.workers = s.workers
+	img.primary.highOnce = true
 	if s.alpha != nil {
 		alpha := newPooledJXRCoefficients(s.alpha, int(count), s.header.longWord)
 		alpha.workers = s.workers
+		alpha.highOnce = true
 		img.alpha = &alpha
 	}
 	tiles := (len(s.header.columns) - 1) * (len(s.header.rows) - 1)
@@ -439,6 +453,93 @@ func newPooledJXRCoefficients(plane *jxrPlane, count int, longWord bool) jxrCoef
 	return jxrCoefficients{plane: *plane, longWord: longWord, low: low, high: high, info: info, lowPool: lowPool, highPool: highPool, infoPool: infoPool}
 }
 
+// getJXRHighDirtyBuf 从有界分桶池取出已清零的高通物理块脏位图切片，超限时直接分配
+// 入参: n 所需十六位位图数量
+// 返回: []uint16 已清零脏位图切片, *jxrHighDirtyBuf 归还句柄，非池化时为nil
+func getJXRHighDirtyBuf(n int) ([]uint16, *jxrHighDirtyBuf) {
+	bucket := jxrPow2Bucket(n, jxrHighDirtyMinShift, jxrHighDirtyMaxShift)
+	if bucket < 0 {
+		return make([]uint16, n), nil
+	}
+	if cached := jxrHighDirtyPools[bucket].Get(); cached != nil {
+		buf := cached.(*jxrHighDirtyBuf)
+		buf.data = buf.data[:n]
+		clear(buf.data)
+		return buf.data[:n:n], buf
+	}
+	buf := &jxrHighDirtyBuf{data: make([]uint16, n, 1<<(jxrHighDirtyMinShift+bucket))}
+	return buf.data[:n:n], buf
+}
+
+// putJXRHighDirtyBuf 将合法容量的高通脏位图切片归还至对应分桶池
+// 入参: buf 池化缓冲句柄
+func putJXRHighDirtyBuf(buf *jxrHighDirtyBuf) {
+	if buf == nil {
+		return
+	}
+	bucket := jxrPow2Bucket(cap(buf.data), jxrHighDirtyMinShift, jxrHighDirtyMaxShift)
+	if bucket >= 0 && cap(buf.data) == 1<<(jxrHighDirtyMinShift+bucket) {
+		buf.data = buf.data[:0]
+		jxrHighDirtyPools[bucket].Put(buf)
+	}
+}
+
+// enableHighDirty 为反复复用的只读高通系数缓冲启用按物理块粒度的脏位图按需清零
+func (c *jxrCoefficients) enableHighDirty() {
+	if c == nil || c.highDirty != nil || len(c.info) == 0 || c.plane.channels < 1 {
+		return
+	}
+	c.highDirty, c.highDirtyPool = getJXRHighDirtyBuf(len(c.info) * c.plane.channels)
+}
+
+// clearHighDirtyMacro 按脏位图仅清零当前宏块非零高通物理块并重置位图，跳过无系数块
+// 入参: at 宏块下标
+func (c *jxrCoefficients) clearHighDirtyMacro(at int) {
+	if c.highDirty == nil {
+		clear(c.highMacro(at))
+		return
+	}
+	chCount := c.plane.channels
+	dirty := c.highDirty[at*chCount : (at+1)*chCount]
+	values := c.highMacro(at)
+	for i := range chCount {
+		mask := dirty[i]
+		if mask == 0 {
+			continue
+		}
+		base := i * 256
+		for m := mask; m != 0; m &= m - 1 {
+			block := bits.TrailingZeros16(m)
+			clear(values[base+block*16 : base+block*16+16])
+		}
+		dirty[i] = 0
+	}
+}
+
+// markHighDirtyBlocks 在频率精细位包写入非零精细位时将对应通道的全部有效物理块标脏
+// 入参: at 宏块下标, widthPair 当前宏块亮色模型位数, trim 包截断位数
+func (c *jxrCoefficients) markHighDirtyBlocks(at int, widthPair [2]uint8, trim uint8) {
+	if c.highDirty == nil {
+		return
+	}
+	chCount := c.plane.channels
+	dirty := c.highDirty[at*chCount : (at+1)*chCount]
+	for i := range chCount {
+		group, blocks := 0, 16
+		if i != 0 {
+			group = 1
+			if c.plane.color == 1 {
+				blocks = 4
+			} else if c.plane.color == 2 {
+				blocks = 8
+			}
+		}
+		if widthPair[group] > trim {
+			dirty[i] |= uint16(1<<blocks - 1)
+		}
+	}
+}
+
 // release 归还单平面持有的池化系数与宏块状态缓冲，清除本地引用防止重复归还或并发共享
 func (c *jxrCoefficients) release() {
 	if c == nil {
@@ -453,8 +554,11 @@ func (c *jxrCoefficients) release() {
 	if c.infoPool != nil {
 		putJXRMacroInfoBuf(c.infoPool)
 	}
-	c.lowPool, c.highPool, c.infoPool = nil, nil, nil
-	c.low, c.high, c.info = nil, nil, nil
+	if c.highDirtyPool != nil {
+		putJXRHighDirtyBuf(c.highDirtyPool)
+	}
+	c.lowPool, c.highPool, c.infoPool, c.highDirtyPool = nil, nil, nil, nil
+	c.low, c.high, c.info, c.highDirty = nil, nil, nil, nil
 }
 
 // release 归还双平面系数图像持有的池化系数缓冲
@@ -494,11 +598,12 @@ func jxrEmptyFlexPacket(s *jxrStream, data []byte, index int) bool {
 // 入参: data 独立码流, s 已校验的码流头, index 包编号
 // 返回: jxrBits 包起点读取器
 func jxrPacketReader(data []byte, s *jxrStream, index int) jxrBits {
-	var safeEnd uint64
+	var safeEnd, dataLimit uint64
 	if s.input == nil && uint64(len(data)) >= 8 && uint64(len(data)) <= ^uint64(0)/8 {
 		safeEnd = uint64(len(data))
+		dataLimit = safeEnd - 7
 	}
-	return jxrBits{data: data, bit: (s.dataStart + s.packets[index]) * 8, safeEnd: safeEnd, input: s.input}
+	return jxrBits{data: data, bit: (s.dataStart + s.packets[index]) * 8, dataLimit: dataLimit, safeEnd: safeEnd, input: s.input}
 }
 
 // lowMacro 取得当前宏块的逐分量低通视图
@@ -562,7 +667,11 @@ func (c *jxrCoefficients) finishHighComponents(at int, q *jxrTileQuant, low [][1
 		return fmt.Errorf("%w: JPEG XR highpass direction storage", ErrInvalid)
 	}
 	values := c.highMacro(at)
-	if err := dequantJXRHigh32Checked(&c.plane, values, q, int(c.info[at].hpIndex), c.longWord); err != nil {
+	var dirty []uint16
+	if c.highDirty != nil {
+		dirty = c.highDirty[at*c.plane.channels : (at+1)*c.plane.channels]
+	}
+	if err := dequantJXRHigh32Dirty(&c.plane, values, q, int(c.info[at].hpIndex), c.longWord, dirty); err != nil {
 		return err
 	}
 	mode := c.info[at].scanMode
@@ -581,7 +690,7 @@ func (c *jxrCoefficients) finishHighComponents(at int, q *jxrTileQuant, low [][1
 			return err
 		}
 	}
-	if err := applyJXRHighPrediction32Checked(&c.plane, values, mode, false); err != nil {
+	if err := applyJXRHighPrediction32Dirty(&c.plane, values, mode, false, dirty); err != nil {
 		return err
 	}
 	if !c.longWord && mode != 2 {
@@ -949,7 +1058,7 @@ func (img *jxrCoefficientImage) readFrequency(ctx context.Context, data []byte, 
 						info.hpIndex = uint8(readJXRQPIndex(&bits[2], q[i].hpCount))
 					}
 					current := &r.current
-					if err := p.readHP(&bits[2], &hp[i], m, false, 0, r.residual, current.pattern); err != nil {
+					if err := p.readHP(&bits[2], &hp[i], m, false, 0, r.residual, current.pattern, p.highOnce); err != nil {
 						return err
 					}
 					if count == 4 && p.plane.bands == 0 {
@@ -1060,17 +1169,21 @@ func (c *jxrCoefficients) readLP(b *jxrBits, decoder *jxrLP, q *jxrTileQuant, m 
 	return c.storeLowComponents(m.at, values)
 }
 
-// readHP 重建高通块标志并读取高通系数，保留供频率精细位包使用的模型位数
-// 入参: b 码流读取器, decoder 分块高通状态, m 宏块状态, spatial 是否为空间模式, trim 精细位截断量, residual, pattern 逐分量残差及重建标志缓冲
+// readHP 重建高通块标志并按脏位图按需清零读取高通系数，保留供频率精细位包使用的模型位数
+// 入参: b 码流读取器, decoder 分块高通状态, m 宏块状态, spatial 是否为空间模式, trim 精细位截断量, residual, pattern 逐分量残差及重建标志缓冲, clean 目标块是否已清零
 // 返回: error 数据或缓冲错误
-func (c *jxrCoefficients) readHP(b *jxrBits, decoder *jxrHP, m jxrMacroContext, spatial bool, trim uint8, residual, pattern []uint16) error {
+func (c *jxrCoefficients) readHP(b *jxrBits, decoder *jxrHP, m jxrMacroContext, spatial bool, trim uint8, residual, pattern []uint16, clean bool) error {
 	decoder.cbp.readChecked(b, &c.plane, residual)
 	if b.err != nil {
 		return b.err
 	}
 	decoder.cbp.predictChecked(&c.plane, residual, m.left.pattern, m.top.pattern, m.firstColumn, m.firstRow, pattern)
 	info := &c.info[m.at]
-	control := jxrHPControl{vertical: info.scanMode == 1, reset: m.reset, adapt: m.adapt, spatial: spatial, trim: trim}
+	var dirty []uint16
+	if c.highDirty != nil {
+		dirty = c.highDirty[m.at*c.plane.channels : (m.at+1)*c.plane.channels]
+	}
+	control := jxrHPControl{vertical: info.scanMode == 1, reset: m.reset, adapt: m.adapt, spatial: spatial, clean: clean || c.highOnce, trim: trim, dirty: dirty}
 	info.bits = decoder.readChecked(b, &c.plane, pattern, control, c.highMacro(m.at))
 	return b.err
 }

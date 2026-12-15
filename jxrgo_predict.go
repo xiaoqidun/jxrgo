@@ -17,6 +17,7 @@ package jxrgo
 import (
 	"context"
 	"fmt"
+	"math/bits"
 	"sync"
 )
 
@@ -238,10 +239,10 @@ func jxrHighpassModeChecked(p *jxrPlane, values [][16]int64) (uint8, error) {
 	return 2, nil
 }
 
-// dequantJXRHigh32Checked 对三十二位高通系数缓冲执行反量化缩放，保留六十四位中间算术与字长保护
-// 入参: p 已校验图像平面, values 分量步长为256的三十二位高通系数缓冲, q 已校验分块量化参数, index 当前量化集合索引, longWord 是否使用三十二位范围
+// dequantJXRHigh32Dirty 按可选物理块脏位图对三十二位高通系数缓冲执行反量化缩放，跳过已知全零块
+// 入参: p 已校验图像平面, values 分量步长为256的三十二位高通系数缓冲, q 已校验分块量化参数, index 当前量化集合索引, longWord 是否使用三十二位范围, dirty 可选逐分量非零物理块位图
 // 返回: error 动态索引或数值范围错误
-func dequantJXRHigh32Checked(p *jxrPlane, values []int32, q *jxrTileQuant, index int, longWord bool) error {
+func dequantJXRHigh32Dirty(p *jxrPlane, values []int32, q *jxrTileQuant, index int, longWord bool, dirty []uint16) error {
 	if index < 0 || index >= q.hpCount {
 		return fmt.Errorf("%w: JPEG XR highpass quantization index", ErrInvalid)
 	}
@@ -257,12 +258,20 @@ func dequantJXRHigh32Checked(p *jxrPlane, values []int32, q *jxrTileQuant, index
 		if factor < 1 {
 			return fmt.Errorf("%w: JPEG XR dequantized coefficient range", ErrInvalid)
 		}
+		mask := uint16(1<<blocks - 1)
+		if dirty != nil {
+			mask &= dirty[i]
+			if mask == 0 {
+				continue
+			}
+		}
 		base := i * 256
 		if factor == 1 {
 			if longWord {
 				continue
 			}
-			for block := range blocks {
+			for m := mask; m != 0; m &= m - 1 {
+				block := bits.TrailingZeros16(m)
 				s := values[base+block*16 : base+block*16+16]
 				var ov uint32
 				for j := 1; j < 16; j++ {
@@ -275,7 +284,8 @@ func dequantJXRHigh32Checked(p *jxrPlane, values []int32, q *jxrTileQuant, index
 			continue
 		}
 		minV, maxV := low/factor, high/factor
-		for block := range blocks {
+		for m := mask; m != 0; m &= m - 1 {
+			block := bits.TrailingZeros16(m)
 			s := values[base+block*16 : base+block*16+16]
 			for j := 1; j < 16; j++ {
 				v := int64(s[j])
@@ -292,14 +302,17 @@ func dequantJXRHigh32Checked(p *jxrPlane, values []int32, q *jxrTileQuant, index
 	return nil
 }
 
-// applyJXRHighPrediction32Checked 在平面与系数范围已校验前提下对三十二位高通缓冲执行预测，保留六十四位中间算术防溢出
-// 入参: p 已校验平面格式, values 三十二位系数缓冲, mode 预测方向, residual 是否移除预测
+// applyJXRHighPrediction32Dirty 在平面与系数范围已校验前提下执行三十二位高通预测并同步维护物理块脏位图
+// 入参: p 已校验平面格式, values 三十二位系数缓冲, mode 预测方向, residual 是否移除预测, dirty 可选逐分量非零物理块位图
 // 返回: error 数值范围错误
-func applyJXRHighPrediction32Checked(p *jxrPlane, values []int32, mode uint8, residual bool) error {
+func applyJXRHighPrediction32Dirty(p *jxrPlane, values []int32, mode uint8, residual bool, dirty []uint16) error {
 	if mode == 2 {
 		return nil
 	}
 	for i := range p.channels {
+		if dirty != nil && dirty[i] == 0 {
+			continue
+		}
 		width, height := 4, 4
 		if i != 0 && (p.color == 1 || p.color == 2) {
 			width = 2
@@ -332,6 +345,9 @@ func applyJXRHighPrediction32Checked(p *jxrPlane, values []int32, mode uint8, re
 					return fmt.Errorf("%w: JPEG XR 32-bit coefficient range", ErrInvalid)
 				}
 				values[at] = int32(value)
+				if dirty != nil && value != 0 {
+					dirty[i] |= uint16(1) << block
+				}
 			}
 		}
 	}

@@ -76,6 +76,7 @@ type jxrBits struct {
 	cache       uint64
 	cacheEnd    uint64
 	avail       uint64
+	dataLimit   uint64
 	safeEnd     uint64
 	end         uint64
 	base        uint64
@@ -156,7 +157,7 @@ func (b *jxrBits) fail(err error) {
 	b.avail = 0
 }
 
-// refill 仅在余量不足三十二位时于安全上界内批量加载六十四位至缓冲寄存器
+// refill 仅在余量不足三十二位时于安全上界内批量加载六十四位至缓冲寄存器，优先走内存切片快路径
 // 返回: bool 是否具备至少三十二位有效数据
 func (b *jxrBits) refill() bool {
 	if b.err != nil {
@@ -168,48 +169,23 @@ func (b *jxrBits) refill() bool {
 	}
 	at := b.bit
 	start := at >> 3
-	if r := b.input; r != nil {
-		if r.ctx != nil && b.refillCount&63 == 0 {
-			if err := r.ctx.Err(); err != nil {
-				b.fail(err)
-				return false
-			}
+	if b.input == nil {
+		if start < b.dataLimit {
+			shift := uint(at & 7)
+			b.cache = binary.BigEndian.Uint64(b.data[start:start+8]) << shift
+			b.avail = uint64(64 - shift)
+			b.cacheEnd = at + b.avail
+			return true
 		}
-		b.refillCount++
-		limit := b.safeEnd
-		if limit == 0 {
-			limit = r.size
-			if b.end != 0 && b.end < limit {
-				limit = b.end
-			}
-			if limit > ^uint64(0)/8 || limit < 8 || r.base > math.MaxInt64 {
-				b.avail = 0
-				return false
-			}
-			b.safeEnd = limit
-		}
-		if start > limit-8 {
-			b.avail = 0
-			return false
-		}
-		var buf []byte
-		if start >= r.start && start-r.start <= uint64(r.count) && uint64(r.count)-(start-r.start) >= 8 {
-			off := start - r.start
-			buf = r.buffer[off : off+8]
-		} else {
-			var err error
-			buf, err = r.boundedBytes(start, 8, b.end)
-			if err != nil {
-				b.fail(err)
-				return false
-			}
-		}
-		shift := uint(at & 7)
-		b.cache = binary.BigEndian.Uint64(buf) << shift
-		b.avail = uint64(64 - shift)
-		b.cacheEnd = at + b.avail
-		return true
+		return b.refillSliceInit(at, start)
 	}
+	return b.refillInput(at, start)
+}
+
+// refillSliceInit 延迟初始化内存切片的安全读取上界并在满足八字节余量时填充位缓冲寄存器
+// 入参: at 当前位偏移, start 当前字节偏移
+// 返回: bool 是否完成六十四位加载
+func (b *jxrBits) refillSliceInit(at, start uint64) bool {
 	limit := b.safeEnd
 	if limit == 0 {
 		limit = uint64(len(b.data))
@@ -222,7 +198,10 @@ func (b *jxrBits) refill() bool {
 		}
 		b.safeEnd = limit
 	}
-	if start <= limit-8 {
+	if limit >= 8 {
+		b.dataLimit = limit - 7
+	}
+	if start < b.dataLimit {
 		shift := uint(at & 7)
 		b.cache = binary.BigEndian.Uint64(b.data[start:start+8]) << shift
 		b.avail = uint64(64 - shift)
@@ -231,6 +210,58 @@ func (b *jxrBits) refill() bool {
 	}
 	b.avail = 0
 	return false
+}
+
+// refillInput 在随机读取窗上检查取消并按安全上界填充六十四位缓冲寄存器
+// 入参: at 当前位偏移, start 当前字节偏移
+// 返回: bool 是否完成六十四位加载
+func (b *jxrBits) refillInput(at, start uint64) bool {
+	r := b.input
+	if r.ctx != nil && b.refillCount&63 == 0 {
+		if err := r.ctx.Err(); err != nil {
+			b.fail(err)
+			return false
+		}
+	}
+	b.refillCount++
+	if start >= b.dataLimit {
+		limit := b.safeEnd
+		if limit == 0 {
+			limit = r.size
+			if b.end != 0 && b.end < limit {
+				limit = b.end
+			}
+			if limit > ^uint64(0)/8 || limit < 8 || r.base > math.MaxInt64 {
+				b.avail = 0
+				return false
+			}
+			b.safeEnd = limit
+		}
+		if limit >= 8 {
+			b.dataLimit = limit - 7
+		}
+		if start >= b.dataLimit {
+			b.avail = 0
+			return false
+		}
+	}
+	var buf []byte
+	if start >= r.start && start-r.start <= uint64(r.count) && uint64(r.count)-(start-r.start) >= 8 {
+		off := start - r.start
+		buf = r.buffer[off : off+8]
+	} else {
+		var err error
+		buf, err = r.boundedBytes(start, 8, b.end)
+		if err != nil {
+			b.fail(err)
+			return false
+		}
+	}
+	shift := uint(at & 7)
+	b.cache = binary.BigEndian.Uint64(buf) << shift
+	b.avail = uint64(64 - shift)
+	b.cacheEnd = at + b.avail
+	return true
 }
 
 // ensure 保证位缓冲寄存器至少保存指定数量的连续位

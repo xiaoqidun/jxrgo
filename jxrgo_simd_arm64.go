@@ -47,6 +47,20 @@ func jxrOverlap4x4Int32NEON(v *[16]int32)
 //go:noescape
 func jxrOverlap4x4PatchInt32NEON(s00, s01, s10, s11 *int32, limit uint32) bool
 
+// jxrOverlap4x4BandInt32NEON 使用ARM64 NEON单次调用扫完一整行条带的全部安全四乘四重叠后滤波块，遇超界块立即停止返回已完成块数
+// 入参: topBase 上半行首宏块基址指针, botBase 下半行首宏块基址指针, strideBytes 宏块字节步长, startSub 起始子块号, blocksPerMB 每宏块子块数, count 总块数, limit 安全上界偏移
+// 返回: int 已成功完成的重叠块数
+//
+//go:noescape
+func jxrOverlap4x4BandInt32NEON(topBase, botBase *int32, strideBytes, startSub, blocksPerMB, count int, limit uint32) int
+
+// jxrOverlap2x2BandInt32NEON 使用ARM64 NEON四路向量化扫描整行子采样色度二乘二重叠后滤波条带，遇超界块立即停止返回已完成块数
+// 入参: top 上行首宏块指针, bot 下行首宏块指针, strideBytes 宏块字节步长, count 总块数, limit 安全上界偏移
+// 返回: int 已成功完成的色度重叠块数
+//
+//go:noescape
+func jxrOverlap2x2BandInt32NEON(top, bot *int32, strideBytes, count int, limit uint32) int
+
 // jxrPackGrayPlanar4NEON 使用ARM64 NEON指令将单个四像素微块安全打包为单平面无符号十六位样本
 // 入参: src 源样本首元素指针, dst 目标平面首元素指针, offRound 偏置与舍入之和, high 裁剪上限, scale 右移位数
 // 返回: bool 全部输入处于安全范围内并完成写入时为真
@@ -123,6 +137,39 @@ func jxrOverlap4x4PatchInt32(s00, s01, s10, s11 []int32, longWord bool) bool {
 	_ = s10[5]
 	_ = s11[5]
 	return jxrOverlap4x4PatchInt32NEON(&s00[0], &s01[0], &s10[0], &s11[0], jxrSafeLimitInt32(longWord))
+}
+
+// jxrOverlap4x4BandInt32 校验首末边界后单次调用ARM64 NEON扫完整行四乘四重叠后滤波条带
+// 入参: topBase 上半行首宏块切片, botBase 下半行首宏块切片, stride 宏块步长, startSub 起始子块号, blocksPerMB 每宏块子块数, count 总块数, longWord 是否使用三十二位范围
+// 返回: int 已完成的重叠块数
+func jxrOverlap4x4BandInt32(topBase, botBase []int32, stride, startSub, blocksPerMB, count int, longWord bool) int {
+	if count <= 0 {
+		return 0
+	}
+	endPos := startSub + count - 1
+	lastMB := endPos / blocksPerMB
+	lastSub := endPos % blocksPerMB
+	lastOff0 := lastMB*stride + lastSub*16 + 2
+	lastOff1 := lastOff0 + 14
+	if lastSub+1 == blocksPerMB {
+		lastOff1 = (lastMB + 1) * stride
+	}
+	maxOff := max(lastOff0, lastOff1) + 5
+	_ = topBase[maxOff]
+	_ = botBase[maxOff]
+	return jxrOverlap4x4BandInt32NEON(&topBase[0], &botBase[0], stride*4, startSub, blocksPerMB, count, jxrSafeLimitInt32(longWord))
+}
+
+// jxrOverlap2x2BandInt32 校验首末边界后调用ARM64 NEON扫完整行子采样色度二乘二重叠后滤波条带
+// 入参: top 上行首宏块切片, bot 下行首宏块切片, stride 宏块步长, count 总块数, longWord 是否使用三十二位范围
+// 返回: int 已完成的色度重叠块数
+func jxrOverlap2x2BandInt32(top, bot []int32, stride, count int, longWord bool) int {
+	if count <= 0 || stride < 2 {
+		return 0
+	}
+	_ = top[count*stride]
+	_ = bot[count*stride]
+	return jxrOverlap2x2BandInt32NEON(&top[0], &bot[0], stride*4, count, jxrSafeLimitInt32(longWord))
 }
 
 // jxrPackGrayPlanar8 将同宏块相邻两微块共八像素安全打包为单平面无符号十六位样本

@@ -121,6 +121,17 @@ var jxrLastIndexWriteCode = jxrMakeWriteVLC(jxrMakeVLC([]string{"0", "110", "10"
 // jxrRunCombinedCode 保存按最大游程与游程值直接索引的合并游程编码表
 var jxrRunCombinedCode = jxrMakeRunWriteTable()
 
+// jxrAbsCodeTable 保存双表六位前缀索引的系数绝对值解码表
+var jxrAbsCodeTable = jxrMakeAbsCodeTable()
+
+// jxrAbsCode 保存绝对值六位前缀查表项的基值、位长、细化位数及判别增量
+type jxrAbsCode struct {
+	base  uint8
+	used  uint8
+	extra uint8
+	delta int8
+}
+
 // jxrPairVLC 保存双编码表选择及累积判别值
 type jxrPairVLC struct {
 	table        uint8
@@ -143,13 +154,15 @@ type jxrLP struct {
 	countMax  int
 }
 
-// jxrHPControl 保存宏块高通的扫描方向、状态调整及空间模式控制
+// jxrHPControl 保存宏块高通的扫描方向、状态调整、空间模式及按需清零控制
 type jxrHPControl struct {
 	vertical bool
 	reset    bool
 	adapt    bool
 	spatial  bool
+	clean    bool
 	trim     uint8
+	dirty    []uint16
 }
 
 // jxrHP 保存高通频带的独立编码、归一化、双向扫描及块标志状态
@@ -180,6 +193,39 @@ type jxrBlock struct {
 	first [2]jxrMultiVLC
 	index [2][2]jxrMultiVLC
 	level [2]jxrPairVLC
+}
+
+// jxrMakeAbsCodeTable 展开双组绝对值六位前缀查找表，覆盖全部非逃逸及逃逸符号
+// 返回: [2][64]jxrAbsCode 双表六十四项绝对值前缀查表
+func jxrMakeAbsCodeTable() [2][64]jxrAbsCode {
+	var table [2][64]jxrAbsCode
+	codes := [2][7]string{
+		{"01", "10", "11", "001", "0001", "00000", "00001"},
+		{"1", "01", "001", "0001", "00001", "000000", "000001"},
+	}
+	for t := range 2 {
+		for sym, code := range codes[t] {
+			prefix := 0
+			for _, bit := range code {
+				prefix = prefix<<1 | int(bit-'0')
+			}
+			entry := jxrAbsCode{used: uint8(len(code))}
+			if sym == 0 {
+				entry.delta = 1
+			} else if sym > 1 {
+				entry.delta = -1
+			}
+			if sym < 6 {
+				entry.base = uint8(jxrLevelBase[sym])
+				entry.extra = jxrLevelBits[sym]
+			}
+			span := 1 << (6 - len(code))
+			for at := prefix * span; at < (prefix+1)*span; at++ {
+				table[t][at] = entry
+			}
+		}
+	}
+	return table
 }
 
 // newJXRDC 初始化分块DC系数的熵编解码状态
@@ -323,44 +369,14 @@ func readJXRDCValue(b *jxrBits, level *jxrPairVLC, bits uint8, present bool) int
 // 入参: b 码流读取器
 // 返回: int64 系数绝对值，错误保存在读取器中
 func (v *jxrPairVLC) absolute(b *jxrBits) int64 {
-	var index uint8
 	if b.ensure(8) {
 		cache := b.cache
-		lz := uint(bits.LeadingZeros64(cache))
-		var used uint
-		if v.table == 0 {
-			switch lz {
-			case 0:
-				index = 1 + uint8((cache>>62)&1)
-				used = 2
-			case 1:
-				used = 2
-			case 2:
-				index = 3
-				used = 3
-			case 3:
-				index = 4
-				used = 4
-			default:
-				index = 5 + uint8((cache>>59)&1)
-				used = 5
-			}
-		} else if lz < 5 {
-			index = uint8(lz)
-			used = lz + 1
-		} else {
-			index = 5 + uint8((cache>>58)&1)
-			used = 6
-		}
-		if index == 0 {
-			v.discriminant++
-		} else if index > 1 {
-			v.discriminant--
-		}
-		if index < 6 {
-			extra := uint(jxrLevelBits[index])
-			val := jxrLevelBase[index]
-			if extra != 0 {
+		ac := jxrAbsCodeTable[v.table&1][cache>>58]
+		v.discriminant += int(ac.delta)
+		used := uint(ac.used)
+		if ac.base != 0 {
+			val := int64(ac.base)
+			if extra := uint(ac.extra); extra != 0 {
 				val += int64((cache << used) >> (64 - extra))
 				used += extra
 			}
@@ -373,6 +389,7 @@ func (v *jxrPairVLC) absolute(b *jxrBits) int64 {
 		b.avail -= uint64(used)
 		b.bit += uint64(used)
 	} else {
+		var index uint8
 		if v.table == 0 {
 			if b.flag() {
 				index = 1 + uint8(b.read(1))
@@ -1046,8 +1063,10 @@ func readJXRFlexBlock(b *jxrBits, blockValues []int32, width, trim uint8, remain
 
 // readJXRFlexZeroBlock 读取无变长非零系数的四乘四高通块精细位并写入带符号三十二位系数
 // 入参: b 码流读取器, blockValues 长度为十六且已清零的块系数切片, trim 截断位数, remaining 实际读取位数
-func readJXRFlexZeroBlock(b *jxrBits, blockValues []int32, trim uint8, remaining uint) {
+// 返回: bool 块内是否写入任意非零精细位系数
+func readJXRFlexZeroBlock(b *jxrBits, blockValues []int32, trim uint8, remaining uint) bool {
 	_ = blockValues[15]
+	wrote := false
 	need := uint64(remaining + 1)
 	if b.ensure(need) {
 		cache, avail, cacheEnd := b.cache, b.avail, b.cacheEnd
@@ -1060,12 +1079,15 @@ func readJXRFlexZeroBlock(b *jxrBits, blockValues []int32, trim uint8, remaining
 					for ; n < 16; n++ {
 						at := jxrLPTranspose[0][n]
 						ref := int64(b.read(remaining))
-						if ref != 0 && b.flag() {
-							ref = -ref
+						if ref != 0 {
+							if b.flag() {
+								ref = -ref
+							}
+							blockValues[at] = int32(ref << trim)
+							wrote = true
 						}
-						blockValues[at] = int32(ref << trim)
 					}
-					return
+					return wrote
 				}
 				cache, avail, cacheEnd = b.cache, b.avail, b.cacheEnd
 			}
@@ -1078,10 +1100,11 @@ func readJXRFlexZeroBlock(b *jxrBits, blockValues []int32, trim uint8, remaining
 				cache <<= 1
 				avail--
 				blockValues[jxrLPTranspose[0][n]] = int32(ref << trim)
+				wrote = true
 			}
 		}
 		b.cache, b.avail, b.bit = cache, avail, cacheEnd-avail
-		return
+		return wrote
 	}
 	for n := 1; n < 16; n++ {
 		ref := int64(b.read(remaining))
@@ -1090,11 +1113,13 @@ func readJXRFlexZeroBlock(b *jxrBits, blockValues []int32, trim uint8, remaining
 				ref = -ref
 			}
 			blockValues[jxrLPTranspose[0][n]] = int32(ref << trim)
+			wrote = true
 		}
 	}
+	return wrote
 }
 
-// readChecked 在平面、块标志与系数缓冲布局已校验前提下读取宏块高通系数并更新模型
+// readChecked 在平面、块标志与系数缓冲布局已校验前提下按脏位图按需清零并读取宏块高通系数
 // 入参: b 码流读取器, p 已校验图像平面, pattern 已校验逐分量块标志, control 宏块读取控制, values 系数缓冲
 // 返回: [2]uint8 亮度及其他分量的细化位数，错误保存在读取器中
 func (c *jxrHP) readChecked(b *jxrBits, p *jxrPlane, pattern []uint16, control jxrHPControl, values []int32) [2]uint8 {
@@ -1102,7 +1127,10 @@ func (c *jxrHP) readChecked(b *jxrBits, p *jxrPlane, pattern []uint16, control j
 	if b.err != nil {
 		return bits
 	}
-	clear(values[:p.channels*256])
+	dirty := control.dirty
+	if !control.clean && dirty == nil {
+		clear(values[:p.channels*256])
+	}
 	if control.reset {
 		c.scan[0].reset()
 		c.scan[1].reset()
@@ -1139,13 +1167,32 @@ func (c *jxrHP) readChecked(b *jxrBits, p *jxrPlane, pattern []uint16, control j
 		if readFlex {
 			remaining = uint(width - trim)
 		}
+		prev := uint16(0)
+		if !control.clean && dirty != nil {
+			prev = dirty[i]
+		}
+		if !readFlex && prev == 0 && pat == 0 {
+			if dirty != nil {
+				dirty[i] = 0
+			}
+			continue
+		}
+		nextDirty := uint16(0)
 		for block := range blocks {
 			mapped := block
 			if blocks == 16 {
 				mapped = int(jxrHPBlockOrder[block])
 			}
+			bit := uint16(1) << mapped
+			hasPat := pat>>block&1 != 0
+			if !hasPat && !readFlex && prev&bit == 0 {
+				continue
+			}
 			blockValues := values[chBase+mapped*16 : chBase+mapped*16+16]
-			if pat>>block&1 != 0 {
+			if prev&bit != 0 {
+				clear(blockValues)
+			}
+			if hasPat {
 				count := c.block.readInto(b, i != 0, scan, shift, blockValues)
 				if b.err != nil {
 					return bits
@@ -1157,12 +1204,20 @@ func (c *jxrHP) readChecked(b *jxrBits, p *jxrPlane, pattern []uint16, control j
 						return bits
 					}
 				}
+				nextDirty |= bit
 			} else if readFlex {
-				readJXRFlexZeroBlock(b, blockValues, trim, remaining)
-				if b.err != nil {
+				if readJXRFlexZeroBlock(b, blockValues, trim, remaining) {
+					if b.err != nil {
+						return bits
+					}
+					nextDirty |= bit
+				} else if b.err != nil {
 					return bits
 				}
 			}
+		}
+		if dirty != nil {
+			dirty[i] = nextDirty
 		}
 	}
 	c.model.update(mean, p, 2)
@@ -1979,41 +2034,12 @@ func (c *jxrBlock) readInto(b *jxrBits, chroma bool, scan *jxrScan, shift uint8,
 	escaped := false
 	if first&2 != 0 {
 		lvl := &c.level[context]
-		lz := uint(bits.LeadingZeros64(cache))
-		var absIdx uint8
-		var used uint
-		if lvl.table == 0 {
-			switch lz {
-			case 0:
-				absIdx = 1 + uint8((cache>>62)&1)
-				used = 2
-			case 1:
-				used = 2
-			case 2:
-				absIdx = 3
-				used = 3
-			case 3:
-				absIdx = 4
-				used = 4
-			default:
-				absIdx = 5 + uint8((cache>>59)&1)
-				used = 5
-			}
-		} else if lz < 5 {
-			absIdx = uint8(lz)
-			used = lz + 1
-		} else {
-			absIdx = 5 + uint8((cache>>58)&1)
-			used = 6
-		}
-		if absIdx == 0 {
-			lvl.discriminant++
-		} else if absIdx > 1 {
-			lvl.discriminant--
-		}
-		if absIdx < 6 {
-			value = jxrLevelBase[absIdx]
-			if extra := uint(jxrLevelBits[absIdx]); extra != 0 {
+		ac := jxrAbsCodeTable[lvl.table&1][cache>>58]
+		lvl.discriminant += int(ac.delta)
+		used := uint(ac.used)
+		if ac.base != 0 {
+			value = int64(ac.base)
+			if extra := uint(ac.extra); extra != 0 {
 				value += int64((cache << used) >> (64 - extra))
 				used += extra
 			}
@@ -2199,41 +2225,12 @@ func (c *jxrBlock) readInto(b *jxrBits, chroma bool, scan *jxrScan, shift uint8,
 		escaped = false
 		if index&1 != 0 {
 			lvl := &c.level[context]
-			lz := uint(bits.LeadingZeros64(cache))
-			var absIdx uint8
-			var used uint
-			if lvl.table == 0 {
-				switch lz {
-				case 0:
-					absIdx = 1 + uint8((cache>>62)&1)
-					used = 2
-				case 1:
-					used = 2
-				case 2:
-					absIdx = 3
-					used = 3
-				case 3:
-					absIdx = 4
-					used = 4
-				default:
-					absIdx = 5 + uint8((cache>>59)&1)
-					used = 5
-				}
-			} else if lz < 5 {
-				absIdx = uint8(lz)
-				used = lz + 1
-			} else {
-				absIdx = 5 + uint8((cache>>58)&1)
-				used = 6
-			}
-			if absIdx == 0 {
-				lvl.discriminant++
-			} else if absIdx > 1 {
-				lvl.discriminant--
-			}
-			if absIdx < 6 {
-				value = jxrLevelBase[absIdx]
-				if extra := uint(jxrLevelBits[absIdx]); extra != 0 {
+			ac := jxrAbsCodeTable[lvl.table&1][cache>>58]
+			lvl.discriminant += int(ac.delta)
+			used := uint(ac.used)
+			if ac.base != 0 {
+				value = int64(ac.base)
+				if extra := uint(ac.extra); extra != 0 {
 					value += int64((cache << used) >> (64 - extra))
 					used += extra
 				}

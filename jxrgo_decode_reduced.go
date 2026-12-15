@@ -1315,6 +1315,7 @@ func newJXRLowSpatialRows(ctx context.Context, data []byte, s *jxrStream, tile, 
 		}
 		current := jxrCoefficients{plane: *plane, longWord: s.header.longWord, low: make([]int32, r.width*plane.channels*16), info: make([]jxrMacroInfo, r.width)}
 		macro := newJXRCoefficients(plane, 1, s.header.longWord)
+		macro.highDirty = make([]uint16, plane.channels)
 		if index == 0 {
 			r.image.primary, r.macro.primary = current, macro
 		} else {
@@ -1395,7 +1396,7 @@ func (r *jxrLowSpatialRows) readRow(ctx context.Context) error {
 				}
 			}
 			if plane.plane.bands < 2 {
-				if err := plane.readHP(&r.bits, &r.hp[index], m, true, r.trim, row.residual, current.pattern); err != nil {
+				if err := plane.readHP(&r.bits, &r.hp[index], m, true, r.trim, row.residual, current.pattern, false); err != nil {
 					return err
 				}
 			}

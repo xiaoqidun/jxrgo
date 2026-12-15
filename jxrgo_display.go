@@ -16,22 +16,46 @@ package jxrgo
 
 import (
 	"context"
+	"encoding/binary"
 	"fmt"
 	"image"
 	"image/color"
 	"math"
 )
 
-// srgbLinearWordLUT 保存以sqrt(v)均匀采样的线性转sRGB十六位标度查表，配合安全边界回退保证与math.Pow逐位一致
-var srgbLinearWordLUT = func() [4097]float64 {
-	var table [4097]float64
-	for i := range table {
-		u := float64(i) / 4096.0
-		v := u * u
-		table[i] = (1.055*math.Pow(v, 1.0/2.4) - 0.055) * 65535.0
-	}
-	return table
-}()
+// srgbLinearWordLUT 等变量保存线性与sRGB十六位及八位精确查表，确保与逐像素浮点路径逐位一致
+var (
+	srgbLinearWordLUT = func() [4097]float64 {
+		var table [4097]float64
+		for i := range table {
+			u := float64(i) / 4096.0
+			v := u * u
+			table[i] = (1.055*math.Pow(v, 1.0/2.4) - 0.055) * 65535.0
+		}
+		return table
+	}()
+	jxrByteToFloat64 = func() [256]float64 {
+		var table [256]float64
+		for i := range table {
+			table[i] = float64(i) / 255.0
+		}
+		return table
+	}()
+	jxrSRGB8ToLinear = func() [256]float64 {
+		var table [256]float64
+		for i := range table {
+			table[i] = jxrCICPInverseTransfer(float64(i)/255.0, 13, true)
+		}
+		return table
+	}()
+	jxrLinear8ToSRGB16 = func() [256]uint16 {
+		var table [256]uint16
+		for i := range table {
+			table[i] = displayLinearWord(float64(i) / 255.0)
+		}
+		return table
+	}()
+)
 
 // ColorTransform 将单个像素的原生颜色分量samples及原透明度alpha显式转换为非预乘sRGB三通道
 // samples不含透明度且保持原生数值域与预乘状态，切片仅在本次调用内有效不得保留，无透明度时alpha为一
@@ -151,6 +175,24 @@ type jxrRowSampler struct {
 	isFloat       bool
 	unsignedPlain bool
 	valid         bool
+}
+
+// jxrYCCFastRow 保存单行无符号YCC整行批处理所需的行切片、共享色度上采样参数与交织步长
+type jxrYCCFastRow struct {
+	yRow         []uint16
+	cb0          []uint16
+	cb1          []uint16
+	cr0          []uint16
+	cr1          []uint16
+	aRow         []uint16
+	taps         []jxrAxisTap
+	step         int
+	cbSrcW       int
+	cbOffX       float64
+	cbXStep      uint8
+	fy           float64
+	directChroma bool
+	nearest      bool
 }
 
 // Display 按分量相位将原生图像绘制为十六位非预乘sRGB图像，不修改原图也不构造整幅重采样中间图
@@ -347,7 +389,7 @@ func (r *Raster) newLinearReader(ctx context.Context, opts *LinearOptions) (*Lin
 	}
 	useNearest := filter == ResampleNearest && info.Bounds.Min == (image.Point{})
 	var xTaps [][]jxrAxisTap
-	if !useNearest && mapping.icc.channels == 0 {
+	if mapping.icc.channels == 0 && (!useNearest || info.ColorSpace == ColorYCC) {
 		xTaps = buildJXRAxisTaps(components, info.Bounds.Dx(), filter, min(limits.MaxMemoryBytes-scratch, uint64(1<<20)))
 	}
 	return &LinearReader{
@@ -392,6 +434,31 @@ func (lr *LinearReader) readRow(ctx context.Context, y int, dst []float64) error
 	row := y - bounds.Min.Y
 	if row < 0 || row >= height || int64(len(dst)) < int64(width)*4 {
 		return fmt.Errorf("%w: linear reader row or destination", ErrInvalid)
+	}
+	if width == 0 {
+		return ctx.Err()
+	}
+	if lr.mapping.icc.fast8 != nil {
+		if interleaved, ok := jxrFastICC8Layout(lr.raster, lr.info, &lr.mapping.icc); ok {
+			jxrConvertICCFast8RowLinear(&lr.mapping.icc, lr.raster, interleaved, row, width, dst[:width*4])
+			return ctx.Err()
+		}
+	} else if lr.mapping.icc.channels == 0 && lr.mapping.cicp.transfer == 0 {
+		if precision, interleaved, ok := jxrFastFullUnsignedLayout(lr.raster, lr.info); ok {
+			srcLinear := lr.mapping.linear
+			if lr.defaultLinear {
+				srcLinear = lr.info.Linear
+			}
+			return jxrReadLinearUnsignedFullRow(ctx, lr.raster, lr.info, precision, interleaved, srcLinear, lr.unpremultiply, row, width, dst[:width*4])
+		}
+	} else if lr.mapping.icc.channels == 0 && lr.mapping.cicp.transfer != 0 && lr.mapping.cicp.transfer != 16 && lr.mapping.cicp.transfer != 18 && lr.info.ColorSpace == ColorYCC && jxrIsStandardYCCMatrix(lr.mapping.cicp.matrixCode) {
+		if precision, interleaved, ok := jxrFastYCCLayout(lr.raster, lr.info); ok {
+			var taps []jxrAxisTap
+			if len(lr.xTaps) > 1 {
+				taps = lr.xTaps[1]
+			}
+			return jxrReadLinearYCCRow(ctx, lr.raster, lr.info, &lr.mapping.cicp, precision, interleaved, lr.filter, lr.unpremultiply, row, width, height, taps, dst[:width*4])
+		}
 	}
 	count := len(lr.components)
 	var valueStorage [9]float64
@@ -618,7 +685,7 @@ func (r *Raster) newRGBReader(ctx context.Context, opts *RGBOptions) (*RGBReader
 	}
 	useNearest := filter == ResampleNearest && info.Bounds.Min == (image.Point{})
 	var xTaps [][]jxrAxisTap
-	if !useNearest {
+	if !useNearest || info.ColorSpace == ColorYCC {
 		xTaps = buildJXRAxisTaps(components, info.Bounds.Dx(), filter, min(limits.MaxMemoryBytes-scratch, uint64(1<<20)))
 	}
 	return &RGBReader{
@@ -663,6 +730,22 @@ func (rr *RGBReader) readRow(ctx context.Context, y int, dst []float64) error {
 	row := y - bounds.Min.Y
 	if row < 0 || row >= height || int64(len(dst)) < int64(width)*4 {
 		return fmt.Errorf("%w: RGB reader row or destination", ErrInvalid)
+	}
+	if width == 0 {
+		return ctx.Err()
+	}
+	if !rr.hasYCC {
+		if precision, interleaved, ok := jxrFastFullUnsignedLayout(rr.raster, rr.info); ok {
+			return jxrReadRGBUnsignedFullRow(ctx, rr.raster, rr.info, precision, interleaved, rr.unpremultiply, row, width, dst[:width*4])
+		}
+	} else if jxrIsStandardYCCMatrix(rr.ycc.matrixCode) {
+		if precision, interleaved, ok := jxrFastYCCLayout(rr.raster, rr.info); ok {
+			var taps []jxrAxisTap
+			if len(rr.xTaps) > 1 {
+				taps = rr.xTaps[1]
+			}
+			return jxrReadRGBYCCRow(ctx, rr.raster, rr.info, &rr.ycc, precision, interleaved, rr.filter, rr.unpremultiply, row, width, height, taps, dst[:width*4])
+		}
 	}
 	count := len(rr.components)
 	var valueStorage [5]float64
@@ -752,7 +835,7 @@ func (rr *RGBReader) rgbPixel(values []float64, alpha float64) (float64, float64
 // 返回: *image.NRGBA64 独立十六位非预乘显示图像, error 采样、颜色、数值、变换或取消错误
 func renderJXRDisplay(ctx context.Context, r *Raster, info Info, mapping jxrDisplayMapping, filter ResampleFilter, transform ColorTransform) (*image.NRGBA64, error) {
 	bounds := info.Bounds
-	if filter == ResampleNearest && transform == nil {
+	if transform == nil {
 		if precision, interleaved, ok := canDisplayJXRDirect(r, info, mapping); ok {
 			output := image.NewNRGBA64(bounds)
 			if err := displayJXRDirect(ctx, r, info, precision, interleaved, output); err != nil {
@@ -766,6 +849,33 @@ func renderJXRDisplay(ctx context.Context, r *Raster, info Info, mapping jxrDisp
 				return nil, err
 			}
 			return output, nil
+		}
+		if mapping.linear && mapping.cicp.transfer == 0 && mapping.icc.channels == 0 && !info.Premultiplied && bounds.Min == (image.Point{}) && (info.ColorSpace == ColorGray || info.ColorSpace == ColorRGB) {
+			if precision, interleaved, ok := jxrFastFullUnsignedLayout(r, info); ok {
+				output := image.NewNRGBA64(bounds)
+				if err := displayJXRLinearUnsignedDirect(ctx, r, info, precision, interleaved, output); err != nil {
+					return nil, err
+				}
+				return output, nil
+			}
+		}
+		if mapping.icc.fast8 != nil && bounds.Min == (image.Point{}) {
+			if interleaved, ok := jxrFastICC8Layout(r, info, &mapping.icc); ok {
+				output := image.NewNRGBA64(bounds)
+				if err := displayJXRICCFast8(ctx, r, &mapping.icc, interleaved, output); err != nil {
+					return nil, err
+				}
+				return output, nil
+			}
+		}
+		if mapping.cicp.transfer != 0 && mapping.cicp.transfer != 16 && mapping.cicp.transfer != 18 && info.ColorSpace == ColorYCC && !info.Premultiplied && bounds.Min == (image.Point{}) && jxrIsStandardYCCMatrix(mapping.cicp.matrixCode) {
+			if precision, interleaved, ok := jxrFastYCCLayout(r, info); ok {
+				output := image.NewNRGBA64(bounds)
+				if err := displayJXRYCCDirect(ctx, r, info, &mapping.cicp, precision, interleaved, filter, output); err != nil {
+					return nil, err
+				}
+				return output, nil
+			}
 		}
 	}
 	count := info.Channels
@@ -1318,8 +1428,8 @@ func canDisplayJXRDirect(raster *Raster, info Info, mapping jxrDisplayMapping) (
 // 返回: error 取消错误
 func displayJXRDirect(ctx context.Context, raster *Raster, info Info, precision uint8, interleaved bool, output *image.NRGBA64) error {
 	width, height := output.Rect.Dx(), output.Rect.Dy()
-	if height >= 32 && width*height >= 16384 {
-		minRows := max(16, 16384/max(width, 1))
+	if height >= 64 && width*height >= 262144 {
+		minRows := max(16, 32768/max(width, 1))
 		workers, chunkRows, tasks := jxrMacroChunkPlan(height, minRows, normalizeJXRWorkers(0))
 		if workers > 1 {
 			return runJXRWorkers(ctx, workers, tasks, func(runCtx context.Context, task int) error {
@@ -1336,8 +1446,10 @@ func displayJXRDirect(ctx context.Context, raster *Raster, info Info, precision 
 		}
 	}
 	for y := range height {
-		if err := ctx.Err(); err != nil {
-			return err
+		if y&63 == 0 {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
 		}
 		displayJXRDirectRow64(raster, info, precision, interleaved, y, width, output.Pix[y*output.Stride:y*output.Stride+width*8])
 	}
@@ -1429,30 +1541,11 @@ func displayLinearWord(v float64) uint16 {
 	return uint16(displayLinear(v)*65535 + 0.5)
 }
 
-// displayLinearByte 利用安全查表与边界回退将线性浮点值转换为八位sRGB显示字节，与displayByte(displayLinear(v))逐位一致
+// displayLinearByte 利用IEEE-754位索引与精确单调阈值校准将线性浮点值零误差转换为八位sRGB显示字节
 // 入参: v 线性光分量值
 // 返回: byte 八位sRGB显示字节
 func displayLinearByte(v float64) byte {
-	if !(v > 0) {
-		return 0
-	}
-	if v >= 1 {
-		return 255
-	}
-	if v <= 0.0031308 {
-		return byte((v*12.92)*255 + 0.5)
-	}
-	scaled := math.Sqrt(v) * 4096.0
-	idx := int(scaled)
-	if idx >= 4096 {
-		return 255
-	}
-	est := (srgbLinearWordLUT[idx] + (scaled-float64(idx))*(srgbLinearWordLUT[idx+1]-srgbLinearWordLUT[idx])) / 257.0
-	rem := est - float64(int(est))
-	if rem < 0.495 || rem > 0.505 {
-		return byte(est + 0.5)
-	}
-	return byte(displayLinear(v)*255 + 0.5)
+	return srgbEncodeLinear8(v)
 }
 
 // displayFloat32Word 将32位浮点编码位模式按可选线性转sRGB直接转换为十六位显示值，与通用路径逐位一致
@@ -2050,6 +2143,12 @@ func (c *ColorConverter) convertStripNeighborsNRGBA(ctx context.Context, neighbo
 	if err != nil {
 		return err
 	}
+	if c.transform == nil && c.mapping.icc.fast8 != nil {
+		if interleaved, ok := jxrFastICC8Layout(curr, curr.info, &c.mapping.icc); ok {
+			jxrConvertICCFast8RowNRGBA(&c.mapping.icc, curr, interleaved, row, width, dst[:width*4])
+			return ctx.Err()
+		}
+	}
 	if c.filter == ResampleNearest && c.transform == nil && c.mapping.cicp.transfer == 0 && c.mapping.icc.channels == 0 {
 		isRGBE := curr.info.ColorSpace == ColorRGB && curr.info.Components[0].Format == SampleRGBE
 		if (!c.mapping.linear && !isRGBE && (curr.info.ColorSpace == ColorGray || curr.info.ColorSpace == ColorRGB)) ||
@@ -2106,7 +2205,13 @@ func (c *ColorConverter) convertStripNeighborsNRGBA64(ctx context.Context, neigh
 	if err != nil {
 		return err
 	}
-	if c.filter == ResampleNearest && c.transform == nil {
+	if c.transform == nil {
+		if c.mapping.icc.fast8 != nil {
+			if interleaved, ok := jxrFastICC8Layout(curr, curr.info, &c.mapping.icc); ok {
+				jxrConvertICCFast8RowNRGBA64(&c.mapping.icc, curr, interleaved, row, width, dst[:width*8])
+				return ctx.Err()
+			}
+		}
 		if precision, interleaved, ok := canDisplayJXRDirect(curr, curr.info, c.mapping); ok {
 			displayJXRDirectRow64(curr, curr.info, precision, interleaved, row, width, dst[:width*8])
 			return ctx.Err()
@@ -2154,6 +2259,12 @@ func (c *ColorConverter) convertStripNeighborsLinear(ctx context.Context, neighb
 	row, width, height, err := prepareStripRowBounds(curr, y, len(dst), 4)
 	if err != nil {
 		return err
+	}
+	if c.transform == nil && c.mapping.icc.fast8 != nil {
+		if interleaved, ok := jxrFastICC8Layout(curr, curr.info, &c.mapping.icc); ok {
+			jxrConvertICCFast8RowLinear(&c.mapping.icc, curr, interleaved, row, width, dst[:width*4])
+			return ctx.Err()
+		}
 	}
 	return c.walkStripRowNeighbors(ctx, neighbors, curr, row, width, height, func(x int, values []float64, alpha float64) error {
 		red, green, blue, err := c.linearPixel(ctx, curr.info, values, alpha)
@@ -2462,22 +2573,56 @@ func displayByte(value float64) byte {
 // jxrWriteDirectCMYK8Row 在整数域将单行八位无符号CMYK统一展开为八位NRGBA或大端十六位NRGBA64字节
 // 入参: c0,m0,y0,k0,a0 源分量切片（无透明度时a0为空）, step 样本步长, width 行宽, out64 是否输出十六位大端字节, dst 目标字节切片
 func jxrWriteDirectCMYK8Row(c0, m0, y0, k0, a0 []uint16, step, width int, out64 bool, dst []byte) {
-	for x := range width {
-		si := x * step
-		c, m, yv, k := uint32(uint8(c0[si])), uint32(uint8(m0[si])), uint32(uint8(y0[si])), uint32(uint8(k0[si]))
+	if width <= 0 {
+		return
+	}
+	last := (width - 1) * step
+	_ = c0[last]
+	_ = m0[last]
+	_ = y0[last]
+	_ = k0[last]
+	if a0 != nil {
+		_ = a0[last]
+	}
+	if out64 {
+		dst = dst[:width*8]
+		_ = dst[width*8-1]
+		if a0 == nil {
+			for x, si := 0, 0; x < width; x, si = x+1, si+step {
+				c, m, yv, k := uint32(byte(c0[si])), uint32(byte(m0[si])), uint32(byte(y0[si])), uint32(byte(k0[si]))
+				w := (255 - k) * 257
+				r, g, b := uint64((255-c)*w/255), uint64((255-m)*w/255), uint64((255-yv)*w/255)
+				binary.BigEndian.PutUint64(dst[x*8:], r<<48|g<<32|b<<16|0xffff)
+			}
+			return
+		}
+		for x, si := 0, 0; x < width; x, si = x+1, si+step {
+			c, m, yv, k := uint32(byte(c0[si])), uint32(byte(m0[si])), uint32(byte(y0[si])), uint32(byte(k0[si]))
+			w := (255 - k) * 257
+			r, g, b := uint64((255-c)*w/255), uint64((255-m)*w/255), uint64((255-yv)*w/255)
+			av := uint64(byte(a0[si])) * 0x0101
+			binary.BigEndian.PutUint64(dst[x*8:], r<<48|g<<32|b<<16|av)
+		}
+		return
+	}
+	dst = dst[:width*4]
+	_ = dst[width*4-1]
+	if a0 == nil {
+		for x, si := 0, 0; x < width; x, si = x+1, si+step {
+			c, m, yv, k := uint32(byte(c0[si])), uint32(byte(m0[si])), uint32(byte(y0[si])), uint32(byte(k0[si]))
+			w := (255 - k) * 257
+			r, g, b := (255-c)*w/255, (255-m)*w/255, (255-yv)*w/255
+			di := x * 4
+			dst[di], dst[di+1], dst[di+2], dst[di+3] = jxrScale16To8(uint16(r)), jxrScale16To8(uint16(g)), jxrScale16To8(uint16(b)), 0xff
+		}
+		return
+	}
+	for x, si := 0, 0; x < width; x, si = x+1, si+step {
+		c, m, yv, k := uint32(byte(c0[si])), uint32(byte(m0[si])), uint32(byte(y0[si])), uint32(byte(k0[si]))
 		w := (255 - k) * 257
 		r, g, b := (255-c)*w/255, (255-m)*w/255, (255-yv)*w/255
-		av := byte(0xff)
-		if a0 != nil {
-			av = byte(a0[si])
-		}
-		if out64 {
-			di := x * 8
-			dst[di], dst[di+1], dst[di+2], dst[di+3], dst[di+4], dst[di+5], dst[di+6], dst[di+7] = byte(r>>8), byte(r), byte(g>>8), byte(g), byte(b>>8), byte(b), av, av
-		} else {
-			di := x * 4
-			dst[di], dst[di+1], dst[di+2], dst[di+3] = jxrScale16To8(uint16(r)), jxrScale16To8(uint16(g)), jxrScale16To8(uint16(b)), av
-		}
+		di := x * 4
+		dst[di], dst[di+1], dst[di+2], dst[di+3] = jxrScale16To8(uint16(r)), jxrScale16To8(uint16(g)), jxrScale16To8(uint16(b)), byte(a0[si])
 	}
 }
 
@@ -2519,6 +2664,11 @@ func displayJXRDirectCMYK8Row8(raster *Raster, alpha, interleaved bool, row, wid
 // displayJXRDirectRow64 用纯整数算术直接填充单行大端十六位非预乘RGBA字节缓冲
 // 入参: raster 源图像, info 图像元数据, precision 分量位深, interleaved 是否交织存储, row 零起点行号, width 行宽, dst 目标字节切片
 func displayJXRDirectRow64(raster *Raster, info Info, precision uint8, interleaved bool, row, width int, dst []byte) {
+	if width <= 0 {
+		return
+	}
+	dst = dst[:width*8]
+	_ = dst[width*8-1]
 	rowBase := row * width
 	scale8 := precision == 8
 	switch info.ColorSpace {
@@ -2540,14 +2690,49 @@ func displayJXRDirectRow64(raster *Raster, info Info, precision uint8, interleav
 				a0 = raster.planes[1].values[rowBase : rowBase+width]
 			}
 		}
-		for x := range width {
-			si, di := x*step, x*8
-			hi, lo := jxrDirectExpand16(g0[si], scale8)
-			ah, al := byte(0xff), byte(0xff)
-			if a0 != nil {
-				ah, al = jxrDirectExpand16(a0[si], scale8)
+		last := (width - 1) * step
+		_ = g0[last]
+		if a0 != nil {
+			_ = a0[last]
+		}
+		if scale8 {
+			if step == 1 {
+				if a0 == nil {
+					for x := range width {
+						v := uint64(byte(g0[x])) * 0x0101
+						binary.BigEndian.PutUint64(dst[x*8:], v<<48|v<<32|v<<16|0xffff)
+					}
+					return
+				}
+				for x := range width {
+					v, av := uint64(byte(g0[x]))*0x0101, uint64(byte(a0[x]))*0x0101
+					binary.BigEndian.PutUint64(dst[x*8:], v<<48|v<<32|v<<16|av)
+				}
+				return
 			}
-			dst[di], dst[di+1], dst[di+2], dst[di+3], dst[di+4], dst[di+5], dst[di+6], dst[di+7] = hi, lo, hi, lo, hi, lo, ah, al
+			for x, si := 0, 0; x < width; x, si = x+1, si+step {
+				v, av := uint64(byte(g0[si]))*0x0101, uint64(byte(a0[si]))*0x0101
+				binary.BigEndian.PutUint64(dst[x*8:], v<<48|v<<32|v<<16|av)
+			}
+			return
+		}
+		if step == 1 {
+			if a0 == nil {
+				for x := range width {
+					v := uint64(g0[x])
+					binary.BigEndian.PutUint64(dst[x*8:], v<<48|v<<32|v<<16|0xffff)
+				}
+				return
+			}
+			for x := range width {
+				v, av := uint64(g0[x]), uint64(a0[x])
+				binary.BigEndian.PutUint64(dst[x*8:], v<<48|v<<32|v<<16|av)
+			}
+			return
+		}
+		for x, si := 0, 0; x < width; x, si = x+1, si+step {
+			v, av := uint64(g0[si]), uint64(a0[si])
+			binary.BigEndian.PutUint64(dst[x*8:], v<<48|v<<32|v<<16|av)
 		}
 	case ColorRGB:
 		var r0, g0, b0, a0 []uint16
@@ -2568,16 +2753,61 @@ func displayJXRDirectRow64(raster *Raster, info Info, precision uint8, interleav
 				a0 = raster.planes[3].values[rowBase : rowBase+width]
 			}
 		}
-		for x := range width {
-			si, di := x*step, x*8
-			rh, rl := jxrDirectExpand16(r0[si], scale8)
-			gh, gl := jxrDirectExpand16(g0[si], scale8)
-			bh, bl := jxrDirectExpand16(b0[si], scale8)
-			ah, al := byte(0xff), byte(0xff)
-			if a0 != nil {
-				ah, al = jxrDirectExpand16(a0[si], scale8)
+		last := (width - 1) * step
+		_ = r0[last]
+		_ = g0[last]
+		_ = b0[last]
+		if a0 != nil {
+			_ = a0[last]
+		}
+		if scale8 {
+			if step == 1 {
+				if a0 == nil {
+					for x := range width {
+						rv, gv, bv := uint64(byte(r0[x]))*0x0101, uint64(byte(g0[x]))*0x0101, uint64(byte(b0[x]))*0x0101
+						binary.BigEndian.PutUint64(dst[x*8:], rv<<48|gv<<32|bv<<16|0xffff)
+					}
+					return
+				}
+				for x := range width {
+					rv, gv, bv, av := uint64(byte(r0[x]))*0x0101, uint64(byte(g0[x]))*0x0101, uint64(byte(b0[x]))*0x0101, uint64(byte(a0[x]))*0x0101
+					binary.BigEndian.PutUint64(dst[x*8:], rv<<48|gv<<32|bv<<16|av)
+				}
+				return
 			}
-			dst[di], dst[di+1], dst[di+2], dst[di+3], dst[di+4], dst[di+5], dst[di+6], dst[di+7] = rh, rl, gh, gl, bh, bl, ah, al
+			if a0 == nil {
+				for x, si := 0, 0; x < width; x, si = x+1, si+step {
+					rv, gv, bv := uint64(byte(r0[si]))*0x0101, uint64(byte(g0[si]))*0x0101, uint64(byte(b0[si]))*0x0101
+					binary.BigEndian.PutUint64(dst[x*8:], rv<<48|gv<<32|bv<<16|0xffff)
+				}
+				return
+			}
+			for x, si := 0, 0; x < width; x, si = x+1, si+step {
+				rv, gv, bv, av := uint64(byte(r0[si]))*0x0101, uint64(byte(g0[si]))*0x0101, uint64(byte(b0[si]))*0x0101, uint64(byte(a0[si]))*0x0101
+				binary.BigEndian.PutUint64(dst[x*8:], rv<<48|gv<<32|bv<<16|av)
+			}
+			return
+		}
+		if step == 1 {
+			if a0 == nil {
+				for x := range width {
+					binary.BigEndian.PutUint64(dst[x*8:], uint64(r0[x])<<48|uint64(g0[x])<<32|uint64(b0[x])<<16|0xffff)
+				}
+				return
+			}
+			for x := range width {
+				binary.BigEndian.PutUint64(dst[x*8:], uint64(r0[x])<<48|uint64(g0[x])<<32|uint64(b0[x])<<16|uint64(a0[x]))
+			}
+			return
+		}
+		if a0 == nil {
+			for x, si := 0, 0; x < width; x, si = x+1, si+step {
+				binary.BigEndian.PutUint64(dst[x*8:], uint64(r0[si])<<48|uint64(g0[si])<<32|uint64(b0[si])<<16|0xffff)
+			}
+			return
+		}
+		for x, si := 0, 0; x < width; x, si = x+1, si+step {
+			binary.BigEndian.PutUint64(dst[x*8:], uint64(r0[si])<<48|uint64(g0[si])<<32|uint64(b0[si])<<16|uint64(a0[si]))
 		}
 	default:
 		if interleaved {
@@ -2599,6 +2829,1531 @@ func displayJXRDirectRow64(raster *Raster, info Info, precision uint8, interleav
 		}
 		jxrWriteDirectCMYK8Row(raster.planes[0].values[rowBase:rowBase+width], raster.planes[1].values[rowBase:rowBase+width], raster.planes[2].values[rowBase:rowBase+width], raster.planes[3].values[rowBase:rowBase+width], a0, 1, width, true, dst)
 	}
+}
+
+// jxrFastFullUnsignedLayout 检查图像是否为满采样无偏移的八位或十六位无符号灰度、RGB或CMYK，可用于整行切片批处理
+// 入参: raster 源图像, info 图像元数据
+// 返回: uint8 分量位深, bool 是否交织存储, bool 是否满足满采样无符号批处理条件
+func jxrFastFullUnsignedLayout(raster *Raster, info Info) (uint8, bool, bool) {
+	if raster == nil {
+		return 0, false, false
+	}
+	bounds := info.Bounds
+	if bounds.Empty() {
+		return 0, false, false
+	}
+	switch info.ColorSpace {
+	case ColorGray:
+		if info.Channels != 1 {
+			return 0, false, false
+		}
+	case ColorRGB:
+		if info.Channels != 3 {
+			return 0, false, false
+		}
+	case ColorCMYK, ColorCMYKDirect:
+		if info.Channels != 4 {
+			return 0, false, false
+		}
+	default:
+		return 0, false, false
+	}
+	stride := info.Channels
+	if info.Alpha {
+		stride++
+	}
+	if len(info.Components) != stride {
+		return 0, false, false
+	}
+	precision := info.Components[0].Precision
+	if precision != 8 && precision != 16 {
+		return 0, false, false
+	}
+	for _, component := range info.Components {
+		if component.Format != SampleUnsigned || component.Inverted || component.Precision != precision ||
+			component.XStep != 1 || component.YStep != 1 ||
+			jxrEffectiveOffset(component.XOffset, component.XStep, component.XPositionKnown) != 0 ||
+			jxrEffectiveOffset(component.YOffset, component.YStep, component.YPositionKnown) != 0 ||
+			component.Bounds != bounds {
+			return 0, false, false
+		}
+	}
+	pixels := bounds.Dx() * bounds.Dy()
+	if raster.native != nil && len(raster.planes) == 0 {
+		n := raster.native
+		if n.words != nil || n.channels != info.Channels || n.alpha != info.Alpha || n.bounds != bounds || len(n.values) < pixels*stride {
+			return 0, false, false
+		}
+		return precision, true, true
+	}
+	if raster.native == nil && len(raster.planes) == stride {
+		for index := range stride {
+			p := &raster.planes[index]
+			if p.words != nil || p.channels != 1 || p.alpha || p.bounds != bounds || len(p.values) < pixels {
+				return 0, false, false
+			}
+		}
+		return precision, false, true
+	}
+	return 0, false, false
+}
+
+// jxrFastICC8Layout 检查图像是否满足三通道八位矩阵曲线ICC的整行批量转换条件
+// 入参: raster 源图像, info 图像元数据, icc ICC转换指针
+// 返回: bool 是否交织存储, bool 是否可走八位ICC快路径
+func jxrFastICC8Layout(raster *Raster, info Info, icc *jxrICCTransform) (bool, bool) {
+	if icc == nil || icc.fast8 == nil || info.Premultiplied || info.ColorSpace != ColorRGB || info.Channels != 3 {
+		return false, false
+	}
+	precision, interleaved, ok := jxrFastFullUnsignedLayout(raster, info)
+	return interleaved, ok && precision == 8
+}
+
+// jxrIsStandardYCCMatrix 判断H.273矩阵编号是否采用标准非恒定亮度YCC到RGB反解公式
+// 入参: code H.273矩阵编号
+// 返回: bool 为标准非恒定亮度YCC矩阵时为真
+func jxrIsStandardYCCMatrix(code uint16) bool {
+	switch code {
+	case 0, 8, 10, 11, 13, 14, 15, 16, 17:
+		return false
+	default:
+		return true
+	}
+}
+
+// jxrFastYCCLayout 检查图像是否为八位或十六位无符号YCC且色度分量几何相位一致，支持444、422与420整行批处理
+// 入参: raster 源图像, info 图像元数据
+// 返回: uint8 分量位深, bool 是否交织存储, bool 是否可走YCC整行批处理
+func jxrFastYCCLayout(raster *Raster, info Info) (uint8, bool, bool) {
+	if raster == nil || info.ColorSpace != ColorYCC || info.Channels != 3 {
+		return 0, false, false
+	}
+	bounds := info.Bounds
+	if bounds.Empty() {
+		return 0, false, false
+	}
+	stride := 3
+	if info.Alpha {
+		stride = 4
+	}
+	if len(info.Components) != stride {
+		return 0, false, false
+	}
+	precision := info.Components[0].Precision
+	if precision != 8 && precision != 16 {
+		return 0, false, false
+	}
+	for index, comp := range info.Components {
+		if comp.Format != SampleUnsigned || comp.Inverted || comp.Precision != precision || comp.Bounds.Empty() {
+			return 0, false, false
+		}
+		if index == 0 || index == 3 {
+			if comp.XStep != 1 || comp.YStep != 1 ||
+				jxrEffectiveOffset(comp.XOffset, comp.XStep, comp.XPositionKnown) != 0 ||
+				jxrEffectiveOffset(comp.YOffset, comp.YStep, comp.YPositionKnown) != 0 ||
+				comp.Bounds != bounds {
+				return 0, false, false
+			}
+		}
+	}
+	cb, cr := info.Components[1], info.Components[2]
+	if cb.Bounds != cr.Bounds || cb.XStep != cr.XStep || cb.YStep != cr.YStep || !jxrSharedChromaPhase(cb, cr) {
+		return 0, false, false
+	}
+	pixels := bounds.Dx() * bounds.Dy()
+	if raster.native != nil && len(raster.planes) == 0 {
+		if cb.XStep != 1 || cb.YStep != 1 || cb.Bounds != bounds ||
+			jxrEffectiveOffset(cb.XOffset, cb.XStep, cb.XPositionKnown) != 0 ||
+			jxrEffectiveOffset(cb.YOffset, cb.YStep, cb.YPositionKnown) != 0 {
+			return 0, false, false
+		}
+		n := raster.native
+		if n.words != nil || n.channels != 3 || n.alpha != info.Alpha || n.bounds != bounds || len(n.values) < pixels*stride {
+			return 0, false, false
+		}
+		return precision, true, true
+	}
+	if raster.native == nil && len(raster.planes) == stride {
+		for index := range stride {
+			p := &raster.planes[index]
+			cbBounds := info.Components[index].Bounds
+			if p.words != nil || p.channels != 1 || p.alpha || p.bounds != cbBounds || len(p.values) < cbBounds.Dx()*cbBounds.Dy() {
+				return 0, false, false
+			}
+		}
+		return precision, false, true
+	}
+	return 0, false, false
+}
+
+// jxrPrepareYCCFastRow 为无符号YCC整行批处理准备当前行的亮度、透明度及上下邻行色度切片与共享重采样参数
+// 入参: raster 源图像, info 图像元数据, interleaved 是否交织存储, filter 重采样策略, row 零起点行号, width,height 显示尺寸, taps 可选预计算水平采样表
+// 返回: jxrYCCFastRow 单行YCC采样切片与参数
+func jxrPrepareYCCFastRow(raster *Raster, info Info, interleaved bool, filter ResampleFilter, row, width, height int, taps []jxrAxisTap) jxrYCCFastRow {
+	var yr jxrYCCFastRow
+	yr.nearest = filter == ResampleNearest
+	yr.taps = taps
+	if interleaved {
+		step := 3
+		if info.Alpha {
+			step = 4
+		}
+		src := raster.native.values[row*width*step : (row+1)*width*step]
+		yr.yRow, yr.cb0, yr.cr0 = src, src[1:], src[2:]
+		if info.Alpha {
+			yr.aRow = src[3:]
+		}
+		yr.step = step
+		yr.directChroma = true
+		return yr
+	}
+	cbInfo := info.Components[1]
+	cbSrcW, cbSrcH := cbInfo.Bounds.Dx(), cbInfo.Bounds.Dy()
+	cbOffX := jxrEffectiveOffset(cbInfo.XOffset, cbInfo.XStep, cbInfo.XPositionKnown)
+	cbOffY := jxrEffectiveOffset(cbInfo.YOffset, cbInfo.YStep, cbInfo.YPositionKnown)
+	y0, y1, fy := resampleJXRAxis(row, height, height, cbSrcH, cbOffY, cbInfo.YStep)
+	if yr.nearest {
+		if fy >= 0.5 {
+			y0 = y1
+		}
+		fy = 0
+	}
+	yr.yRow = raster.planes[0].values[row*width : (row+1)*width]
+	yr.cb0 = raster.planes[1].values[y0*cbSrcW : (y0+1)*cbSrcW]
+	yr.cr0 = raster.planes[2].values[y0*cbSrcW : (y0+1)*cbSrcW]
+	if fy != 0 {
+		yr.cb1 = raster.planes[1].values[y1*cbSrcW : (y1+1)*cbSrcW]
+		yr.cr1 = raster.planes[2].values[y1*cbSrcW : (y1+1)*cbSrcW]
+	}
+	if info.Alpha {
+		yr.aRow = raster.planes[3].values[row*width : (row+1)*width]
+	}
+	yr.step = 1
+	yr.cbSrcW = cbSrcW
+	yr.cbOffX = cbOffX
+	yr.cbXStep = cbInfo.XStep
+	yr.fy = fy
+	yr.directChroma = cbInfo.XStep == 1 && cbInfo.YStep == 1 && cbSrcW == width && cbSrcH == height && cbOffX == 0 && cbOffY == 0
+	return yr
+}
+
+// jxrYCCChromaTap 返回指定显示列在共享色度网格上的水平采样索引与插值权重
+// 入参: yr 单行YCC采样参数, x 显示列号, width 显示宽度
+// 返回: int 左邻色度索引, int 右邻色度索引, float64 右邻权重
+func jxrYCCChromaTap(yr *jxrYCCFastRow, x, width int) (int, int, float64) {
+	if len(yr.taps) == width {
+		tap := yr.taps[x]
+		return tap.x0, tap.x1, tap.fx
+	}
+	x0, x1, fx := resampleJXRAxis(x, width, width, yr.cbSrcW, yr.cbOffX, yr.cbXStep)
+	if yr.nearest {
+		if fx >= 0.5 {
+			x0 = x1
+		}
+		return x0, x1, 0
+	}
+	return x0, x1, fx
+}
+
+// jxrExtractRGBRowSlices 从已校验满采样8位或16位无符号RGB图像提取指定行的三通道及可选透明度切片与像素步长
+// 入参: raster 源图像, interleaved 是否交织存储, row 零起点行号, width 行宽
+// 返回: []uint16 红、绿、蓝与可选透明度切片, int 像素步长
+func jxrExtractRGBRowSlices(raster *Raster, interleaved bool, row, width int) ([]uint16, []uint16, []uint16, []uint16, int) {
+	rowBase := row * width
+	if interleaved {
+		step := 3
+		if raster.info.Alpha {
+			step = 4
+		}
+		src := raster.native.values[rowBase*step : (rowBase+width)*step]
+		var a0 []uint16
+		if raster.info.Alpha {
+			a0 = src[3:]
+		}
+		return src, src[1:], src[2:], a0, step
+	}
+	var a0 []uint16
+	if raster.info.Alpha {
+		a0 = raster.planes[3].values[rowBase : rowBase+width]
+	}
+	return raster.planes[0].values[rowBase : rowBase+width], raster.planes[1].values[rowBase : rowBase+width], raster.planes[2].values[rowBase : rowBase+width], a0, 1
+}
+
+// jxrConvertICCFast8RowNRGBA 将满采样八位RGB单行经零误差矩阵曲线ICC批量转换为八位NRGBA字节
+// 入参: icc ICC转换指针, raster 源图像, interleaved 是否交织存储, row 零起点行号, width 行宽, dst 目标八位RGBA字节切片
+func jxrConvertICCFast8RowNRGBA(icc *jxrICCTransform, raster *Raster, interleaved bool, row, width int, dst []byte) {
+	r0, g0, b0, a0, step := jxrExtractRGBRowSlices(raster, interleaved, row, width)
+	icc.convertRowNRGBA8(r0, g0, b0, a0, step, width, dst)
+}
+
+// jxrConvertICCFast8RowNRGBA64 将满采样八位RGB单行经零误差矩阵曲线ICC批量转换为大端十六位NRGBA64字节
+// 入参: icc ICC转换指针, raster 源图像, interleaved 是否交织存储, row 零起点行号, width 行宽, dst 目标十六位大端RGBA字节切片
+func jxrConvertICCFast8RowNRGBA64(icc *jxrICCTransform, raster *Raster, interleaved bool, row, width int, dst []byte) {
+	r0, g0, b0, a0, step := jxrExtractRGBRowSlices(raster, interleaved, row, width)
+	icc.convertRowNRGBA64(r0, g0, b0, a0, step, width, dst)
+}
+
+// jxrConvertICCFast8RowLinear 将满采样八位RGB单行经零误差矩阵曲线ICC批量转换为D65线性scRGB浮点切片
+// 入参: icc ICC转换指针, raster 源图像, interleaved 是否交织存储, row 零起点行号, width 行宽, dst 目标线性浮点切片
+func jxrConvertICCFast8RowLinear(icc *jxrICCTransform, raster *Raster, interleaved bool, row, width int, dst []float64) {
+	r0, g0, b0, a0, step := jxrExtractRGBRowSlices(raster, interleaved, row, width)
+	icc.convertRowLinear(r0, g0, b0, a0, step, width, dst)
+}
+
+// displayJXRICCFast8 对满采样八位RGB三通道矩阵曲线ICC图像执行整行批量渲染为十六位NRGBA64图像
+// 入参: ctx 已规范化Context, raster 源图像, icc ICC转换指针, interleaved 是否交织存储, output 目标十六位标准图像
+// 返回: error 取消错误
+func displayJXRICCFast8(ctx context.Context, raster *Raster, icc *jxrICCTransform, interleaved bool, output *image.NRGBA64) error {
+	width, height := output.Rect.Dx(), output.Rect.Dy()
+	minPixels := 16384
+	if icc.fast8.identity16 || icc.fast8.decoupled16 {
+		minPixels = 262144
+	}
+	if height >= 32 && width*height >= minPixels {
+		minRows := max(16, minPixels/max(width*4, 1))
+		workers, chunkRows, tasks := jxrMacroChunkPlan(height, minRows, normalizeJXRWorkers(0))
+		if workers > 1 {
+			return runJXRWorkers(ctx, workers, tasks, func(runCtx context.Context, task int) error {
+				startY := task * chunkRows
+				endY := min(startY+chunkRows, height)
+				for y := startY; y < endY; y++ {
+					if err := runCtx.Err(); err != nil {
+						return err
+					}
+					jxrConvertICCFast8RowNRGBA64(icc, raster, interleaved, y, width, output.Pix[y*output.Stride:y*output.Stride+width*8])
+				}
+				return runCtx.Err()
+			})
+		}
+	}
+	for y := range height {
+		if y&31 == 0 {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+		}
+		jxrConvertICCFast8RowNRGBA64(icc, raster, interleaved, y, width, output.Pix[y*output.Stride:y*output.Stride+width*8])
+	}
+	return ctx.Err()
+}
+
+// displayJXRLinearUnsignedDirect 对满采样无偏移八位或十六位无符号线性灰度或RGB图像执行整行批处理显示转换
+// 入参: ctx 已规范化Context, raster 源图像, info 图像元数据, precision 分量位深, interleaved 是否交织存储, output 目标十六位标准图像
+// 返回: error 取消错误
+func displayJXRLinearUnsignedDirect(ctx context.Context, raster *Raster, info Info, precision uint8, interleaved bool, output *image.NRGBA64) error {
+	width, height := output.Rect.Dx(), output.Rect.Dy()
+	minPixels := 16384
+	if precision == 8 {
+		minPixels = 262144
+	}
+	if height >= 32 && width*height >= minPixels {
+		minRows := max(16, 16384/max(width, 1))
+		workers, chunkRows, tasks := jxrMacroChunkPlan(height, minRows, normalizeJXRWorkers(0))
+		if workers > 1 {
+			return runJXRWorkers(ctx, workers, tasks, func(runCtx context.Context, task int) error {
+				startY := task * chunkRows
+				endY := min(startY+chunkRows, height)
+				for y := startY; y < endY; y++ {
+					if err := runCtx.Err(); err != nil {
+						return err
+					}
+					displayJXRLinearUnsignedRow64(raster, info, precision, interleaved, y, width, output.Pix[y*output.Stride:y*output.Stride+width*8])
+				}
+				return runCtx.Err()
+			})
+		}
+	}
+	for y := range height {
+		if y&31 == 0 {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+		}
+		displayJXRLinearUnsignedRow64(raster, info, precision, interleaved, y, width, output.Pix[y*output.Stride:y*output.Stride+width*8])
+	}
+	return ctx.Err()
+}
+
+// displayJXRLinearUnsignedRow64 将单行八位或十六位线性无符号灰度或RGB批量转换为大端十六位sRGB字节
+// 入参: raster 源图像, info 图像元数据, precision 分量位深, interleaved 是否交织存储, row 零起点行号, width 行宽, dst 目标字节切片
+func displayJXRLinearUnsignedRow64(raster *Raster, info Info, precision uint8, interleaved bool, row, width int, dst []byte) {
+	if width <= 0 {
+		return
+	}
+	dst = dst[:width*8]
+	_ = dst[width*8-1]
+	rowBase := row * width
+	if info.ColorSpace == ColorGray {
+		var g0, a0 []uint16
+		step := 1
+		if interleaved {
+			if info.Alpha {
+				step = 2
+			}
+			src := raster.native.values[rowBase*step : (rowBase+width)*step]
+			g0 = src
+			if info.Alpha {
+				a0 = src[1:]
+			}
+		} else {
+			g0 = raster.planes[0].values[rowBase : rowBase+width]
+			if info.Alpha {
+				a0 = raster.planes[1].values[rowBase : rowBase+width]
+			}
+		}
+		last := (width - 1) * step
+		_ = g0[last]
+		if a0 != nil {
+			_ = a0[last]
+		}
+		if precision == 8 {
+			if a0 == nil {
+				for x, si := 0, 0; x < width; x, si = x+1, si+step {
+					v := uint64(jxrLinear8ToSRGB16[byte(g0[si])])
+					binary.BigEndian.PutUint64(dst[x*8:], v<<48|v<<32|v<<16|0xffff)
+				}
+				return
+			}
+			for x, si := 0, 0; x < width; x, si = x+1, si+step {
+				v, av := uint64(jxrLinear8ToSRGB16[byte(g0[si])]), uint64(byte(a0[si]))*0x0101
+				binary.BigEndian.PutUint64(dst[x*8:], v<<48|v<<32|v<<16|av)
+			}
+			return
+		}
+		if a0 == nil {
+			for x, si := 0, 0; x < width; x, si = x+1, si+step {
+				v := uint64(displayLinearWord(float64(g0[si]) / 65535.0))
+				binary.BigEndian.PutUint64(dst[x*8:], v<<48|v<<32|v<<16|0xffff)
+			}
+			return
+		}
+		for x, si := 0, 0; x < width; x, si = x+1, si+step {
+			v, av := uint64(displayLinearWord(float64(g0[si])/65535.0)), uint64(a0[si])
+			binary.BigEndian.PutUint64(dst[x*8:], v<<48|v<<32|v<<16|av)
+		}
+		return
+	}
+	r0, g0, b0, a0, step := jxrExtractRGBRowSlices(raster, interleaved, row, width)
+	last := (width - 1) * step
+	_ = r0[last]
+	_ = g0[last]
+	_ = b0[last]
+	if a0 != nil {
+		_ = a0[last]
+	}
+	if precision == 8 {
+		if a0 == nil {
+			for x, si := 0, 0; x < width; x, si = x+1, si+step {
+				rv, gv, bv := uint64(jxrLinear8ToSRGB16[byte(r0[si])]), uint64(jxrLinear8ToSRGB16[byte(g0[si])]), uint64(jxrLinear8ToSRGB16[byte(b0[si])])
+				binary.BigEndian.PutUint64(dst[x*8:], rv<<48|gv<<32|bv<<16|0xffff)
+			}
+			return
+		}
+		for x, si := 0, 0; x < width; x, si = x+1, si+step {
+			rv, gv, bv := uint64(jxrLinear8ToSRGB16[byte(r0[si])]), uint64(jxrLinear8ToSRGB16[byte(g0[si])]), uint64(jxrLinear8ToSRGB16[byte(b0[si])])
+			av := uint64(byte(a0[si])) * 0x0101
+			binary.BigEndian.PutUint64(dst[x*8:], rv<<48|gv<<32|bv<<16|av)
+		}
+		return
+	}
+	if a0 == nil {
+		for x, si := 0, 0; x < width; x, si = x+1, si+step {
+			rv := uint64(displayLinearWord(float64(r0[si]) / 65535.0))
+			gv := uint64(displayLinearWord(float64(g0[si]) / 65535.0))
+			bv := uint64(displayLinearWord(float64(b0[si]) / 65535.0))
+			binary.BigEndian.PutUint64(dst[x*8:], rv<<48|gv<<32|bv<<16|0xffff)
+		}
+		return
+	}
+	for x, si := 0, 0; x < width; x, si = x+1, si+step {
+		rv := uint64(displayLinearWord(float64(r0[si]) / 65535.0))
+		gv := uint64(displayLinearWord(float64(g0[si]) / 65535.0))
+		bv := uint64(displayLinearWord(float64(b0[si]) / 65535.0))
+		av := uint64(a0[si])
+		binary.BigEndian.PutUint64(dst[x*8:], rv<<48|gv<<32|bv<<16|av)
+	}
+}
+
+// displayJXRYCCDirect 对八位或十六位无符号标准SDR YCC图像执行整行色度上采样与矩阵融合批处理显示转换
+// 入参: ctx 已规范化Context, raster 源图像, info 图像元数据, display CICP显示参数, precision 分量位深, interleaved 是否交织存储, filter 重采样策略, output 目标十六位标准图像
+// 返回: error 取消错误
+func displayJXRYCCDirect(ctx context.Context, raster *Raster, info Info, display *jxrCICPColorDisplay, precision uint8, interleaved bool, filter ResampleFilter, output *image.NRGBA64) error {
+	width, height := output.Rect.Dx(), output.Rect.Dy()
+	var taps []jxrAxisTap
+	if !interleaved && height > 1 {
+		if list := buildJXRAxisTaps([]Component{{info: info.Components[1]}}, width, filter, uint64(1<<20)); len(list) > 0 {
+			taps = list[0]
+		}
+	}
+	if height >= 32 && width*height >= 16384 {
+		workers, chunkRows, tasks := jxrMacroChunkPlan(height, 16, normalizeJXRWorkers(0))
+		if workers > 1 {
+			return runJXRWorkers(ctx, workers, tasks, func(runCtx context.Context, task int) error {
+				startY := task * chunkRows
+				endY := min(startY+chunkRows, height)
+				for y := startY; y < endY; y++ {
+					if err := runCtx.Err(); err != nil {
+						return err
+					}
+					if err := displayJXRYCCRow64(runCtx, raster, info, display, precision, interleaved, filter, y, width, height, taps, output.Pix[y*output.Stride:y*output.Stride+width*8]); err != nil {
+						return err
+					}
+				}
+				return runCtx.Err()
+			})
+		}
+	}
+	for y := range height {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if err := displayJXRYCCRow64(ctx, raster, info, display, precision, interleaved, filter, y, width, height, taps, output.Pix[y*output.Stride:y*output.Stride+width*8]); err != nil {
+			return err
+		}
+	}
+	return ctx.Err()
+}
+
+// displayJXRYCCRow64 执行单行无符号标准SDR YCC色度上采样、矩阵解码及十六位大端sRGB写出
+// 入参: ctx 已规范化Context, raster 源图像, info 图像元数据, display CICP显示参数, precision 分量位深, interleaved 是否交织存储, filter 重采样策略, row 行号, width,height 尺寸, taps 可选水平采样表, dst 目标字节切片
+// 返回: error 取消错误
+func displayJXRYCCRow64(ctx context.Context, raster *Raster, info Info, display *jxrCICPColorDisplay, precision uint8, interleaved bool, filter ResampleFilter, row, width, height int, taps []jxrAxisTap, dst []byte) error {
+	if width <= 0 {
+		return ctx.Err()
+	}
+	dst = dst[:width*8]
+	_ = dst[width*8-1]
+	yr := jxrPrepareYCCFastRow(raster, info, interleaved, filter, row, width, height, taps)
+	off0, off1, off2 := display.offset[0], display.offset[1], display.offset[2]
+	sc0, sc1, sc2 := display.scale[0], display.scale[1], display.scale[2]
+	kr, kb := display.red, display.blue
+	kCr, kCb, invKg := 2*(1-kr), 2*(1-kb), 1-kr-kb
+	directSRGB := display.transfer == jxrCICPDirectSRGB
+	transfer := display.transfer
+	m := display.matrix
+	fy, wy0 := yr.fy, 1-yr.fy
+	is8 := precision == 8
+	if is8 && directSRGB && !yr.directChroma && len(yr.taps) == width && yr.aRow == nil {
+		yRow, cb0, cr0, rowTaps := yr.yRow[:width], yr.cb0, yr.cr0, yr.taps[:width]
+		if yr.nearest {
+			for start := 0; start < width; start += 1024 {
+				if start > 0 {
+					if err := ctx.Err(); err != nil {
+						return err
+					}
+				}
+				end := min(start+1024, width)
+				for x := start; x < end; x++ {
+					x0 := rowTaps[x].x0
+					y0 := (jxrByteToFloat64[byte(yRow[x])] - off0) * sc0
+					cb := (jxrByteToFloat64[byte(cb0[x0])] - off1) * sc1
+					cr := (jxrByteToFloat64[byte(cr0[x0])] - off2) * sc2
+					red := y0 + kCr*cr
+					blue := y0 + kCb*cb
+					green := (y0 - kr*red - kb*blue) / invKg
+					r16, g16, b16 := uint64(displayWord(red)), uint64(displayWord(green)), uint64(displayWord(blue))
+					binary.BigEndian.PutUint64(dst[x*8:], r16<<48|g16<<32|b16<<16|0xffff)
+				}
+			}
+			return ctx.Err()
+		}
+		if fy == 0 {
+			for start := 0; start < width; start += 1024 {
+				if start > 0 {
+					if err := ctx.Err(); err != nil {
+						return err
+					}
+				}
+				end := min(start+1024, width)
+				for x := start; x < end; x++ {
+					tap := rowTaps[x]
+					cbv := jxrByteToFloat64[byte(cb0[tap.x0])]
+					crv := jxrByteToFloat64[byte(cr0[tap.x0])]
+					if tap.fx != 0 {
+						wx0 := 1 - tap.fx
+						cbv = cbv*wx0 + jxrByteToFloat64[byte(cb0[tap.x1])]*tap.fx
+						crv = crv*wx0 + jxrByteToFloat64[byte(cr0[tap.x1])]*tap.fx
+					}
+					y0 := (jxrByteToFloat64[byte(yRow[x])] - off0) * sc0
+					cb := (cbv - off1) * sc1
+					cr := (crv - off2) * sc2
+					red := y0 + kCr*cr
+					blue := y0 + kCb*cb
+					green := (y0 - kr*red - kb*blue) / invKg
+					r16, g16, b16 := uint64(displayWord(red)), uint64(displayWord(green)), uint64(displayWord(blue))
+					binary.BigEndian.PutUint64(dst[x*8:], r16<<48|g16<<32|b16<<16|0xffff)
+				}
+			}
+			return ctx.Err()
+		}
+		cb1, cr1 := yr.cb1, yr.cr1
+		for start := 0; start < width; start += 1024 {
+			if start > 0 {
+				if err := ctx.Err(); err != nil {
+					return err
+				}
+			}
+			end := min(start+1024, width)
+			for x := start; x < end; x++ {
+				tap := rowTaps[x]
+				var cbv, crv float64
+				if tap.fx == 0 {
+					cbv = jxrByteToFloat64[byte(cb0[tap.x0])]*wy0 + jxrByteToFloat64[byte(cb1[tap.x0])]*fy
+					crv = jxrByteToFloat64[byte(cr0[tap.x0])]*wy0 + jxrByteToFloat64[byte(cr1[tap.x0])]*fy
+				} else {
+					wx0 := 1 - tap.fx
+					cbv = (jxrByteToFloat64[byte(cb0[tap.x0])]*wx0+jxrByteToFloat64[byte(cb0[tap.x1])]*tap.fx)*wy0 + (jxrByteToFloat64[byte(cb1[tap.x0])]*wx0+jxrByteToFloat64[byte(cb1[tap.x1])]*tap.fx)*fy
+					crv = (jxrByteToFloat64[byte(cr0[tap.x0])]*wx0+jxrByteToFloat64[byte(cr0[tap.x1])]*tap.fx)*wy0 + (jxrByteToFloat64[byte(cr1[tap.x0])]*wx0+jxrByteToFloat64[byte(cr1[tap.x1])]*tap.fx)*fy
+				}
+				y0 := (jxrByteToFloat64[byte(yRow[x])] - off0) * sc0
+				cb := (cbv - off1) * sc1
+				cr := (crv - off2) * sc2
+				red := y0 + kCr*cr
+				blue := y0 + kCb*cb
+				green := (y0 - kr*red - kb*blue) / invKg
+				r16, g16, b16 := uint64(displayWord(red)), uint64(displayWord(green)), uint64(displayWord(blue))
+				binary.BigEndian.PutUint64(dst[x*8:], r16<<48|g16<<32|b16<<16|0xffff)
+			}
+		}
+		return ctx.Err()
+	}
+	for start := 0; start < width; start += 1024 {
+		if start > 0 {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+		}
+		end := min(start+1024, width)
+		for x := start; x < end; x++ {
+			si := x * yr.step
+			var yv, cbv, crv float64
+			if is8 {
+				yv = jxrByteToFloat64[byte(yr.yRow[si])]
+				if yr.directChroma {
+					cbv = jxrByteToFloat64[byte(yr.cb0[si])]
+					crv = jxrByteToFloat64[byte(yr.cr0[si])]
+				} else {
+					x0, x1, fx := jxrYCCChromaTap(&yr, x, width)
+					if fx == 0 && fy == 0 {
+						cbv = jxrByteToFloat64[byte(yr.cb0[x0])]
+						crv = jxrByteToFloat64[byte(yr.cr0[x0])]
+					} else if fy == 0 {
+						wx0 := 1 - fx
+						cbv = jxrByteToFloat64[byte(yr.cb0[x0])]*wx0 + jxrByteToFloat64[byte(yr.cb0[x1])]*fx
+						crv = jxrByteToFloat64[byte(yr.cr0[x0])]*wx0 + jxrByteToFloat64[byte(yr.cr0[x1])]*fx
+					} else if fx == 0 {
+						cbv = jxrByteToFloat64[byte(yr.cb0[x0])]*wy0 + jxrByteToFloat64[byte(yr.cb1[x0])]*fy
+						crv = jxrByteToFloat64[byte(yr.cr0[x0])]*wy0 + jxrByteToFloat64[byte(yr.cr1[x0])]*fy
+					} else {
+						wx0 := 1 - fx
+						cbv = (jxrByteToFloat64[byte(yr.cb0[x0])]*wx0+jxrByteToFloat64[byte(yr.cb0[x1])]*fx)*wy0 + (jxrByteToFloat64[byte(yr.cb1[x0])]*wx0+jxrByteToFloat64[byte(yr.cb1[x1])]*fx)*fy
+						crv = (jxrByteToFloat64[byte(yr.cr0[x0])]*wx0+jxrByteToFloat64[byte(yr.cr0[x1])]*fx)*wy0 + (jxrByteToFloat64[byte(yr.cr1[x0])]*wx0+jxrByteToFloat64[byte(yr.cr1[x1])]*fx)*fy
+					}
+				}
+			} else {
+				yv = float64(yr.yRow[si]) / 65535.0
+				if yr.directChroma {
+					cbv = float64(yr.cb0[si]) / 65535.0
+					crv = float64(yr.cr0[si]) / 65535.0
+				} else {
+					x0, x1, fx := jxrYCCChromaTap(&yr, x, width)
+					if fx == 0 && fy == 0 {
+						cbv = float64(yr.cb0[x0]) / 65535.0
+						crv = float64(yr.cr0[x0]) / 65535.0
+					} else if fy == 0 {
+						wx0 := 1 - fx
+						cbv = (float64(yr.cb0[x0])/65535.0)*wx0 + (float64(yr.cb0[x1])/65535.0)*fx
+						crv = (float64(yr.cr0[x0])/65535.0)*wx0 + (float64(yr.cr0[x1])/65535.0)*fx
+					} else if fx == 0 {
+						cbv = (float64(yr.cb0[x0])/65535.0)*wy0 + (float64(yr.cb1[x0])/65535.0)*fy
+						crv = (float64(yr.cr0[x0])/65535.0)*wy0 + (float64(yr.cr1[x0])/65535.0)*fy
+					} else {
+						wx0 := 1 - fx
+						cbv = ((float64(yr.cb0[x0])/65535.0)*wx0+(float64(yr.cb0[x1])/65535.0)*fx)*wy0 + ((float64(yr.cb1[x0])/65535.0)*wx0+(float64(yr.cb1[x1])/65535.0)*fx)*fy
+						crv = ((float64(yr.cr0[x0])/65535.0)*wx0+(float64(yr.cr0[x1])/65535.0)*fx)*wy0 + ((float64(yr.cr1[x0])/65535.0)*wx0+(float64(yr.cr1[x1])/65535.0)*fx)*fy
+					}
+				}
+			}
+			y0 := (yv - off0) * sc0
+			cb := (cbv - off1) * sc1
+			cr := (crv - off2) * sc2
+			red := y0 + kCr*cr
+			blue := y0 + kCb*cb
+			green := (y0 - kr*red - kb*blue) / invKg
+			var r16, g16, b16 uint64
+			if directSRGB {
+				r16, g16, b16 = uint64(displayWord(red)), uint64(displayWord(green)), uint64(displayWord(blue))
+			} else {
+				rl := jxrCICPInverseTransfer(red, transfer, true)
+				gl := jxrCICPInverseTransfer(green, transfer, true)
+				bl := jxrCICPInverseTransfer(blue, transfer, true)
+				r16 = uint64(displayLinearWord(m[0][0]*rl + m[0][1]*gl + m[0][2]*bl))
+				g16 = uint64(displayLinearWord(m[1][0]*rl + m[1][1]*gl + m[1][2]*bl))
+				b16 = uint64(displayLinearWord(m[2][0]*rl + m[2][1]*gl + m[2][2]*bl))
+			}
+			av := uint64(0xffff)
+			if yr.aRow != nil {
+				if is8 {
+					av = uint64(byte(yr.aRow[si])) * 0x0101
+				} else {
+					av = uint64(yr.aRow[si])
+				}
+			}
+			binary.BigEndian.PutUint64(dst[x*8:], r16<<48|g16<<32|b16<<16|av)
+		}
+	}
+	return ctx.Err()
+}
+
+// jxrReadRGBUnsignedFullRow 将满采样无偏移八位或十六位无符号灰度、RGB或CMYK单行批量读取为设备域RGB浮点切片
+// 入参: ctx 已规范化Context, raster 源图像, info 图像元数据, precision 分量位深, interleaved 是否交织存储, unpremultiply 是否解除预乘, row 行号, width 行宽, dst 目标浮点切片
+// 返回: error 取消错误
+func jxrReadRGBUnsignedFullRow(ctx context.Context, raster *Raster, info Info, precision uint8, interleaved, unpremultiply bool, row, width int, dst []float64) error {
+	_ = dst[width*4-1]
+	rowBase := row * width
+	is8 := precision == 8
+	needUnpremul := info.Premultiplied && (unpremultiply || info.ColorSpace == ColorCMYK || info.ColorSpace == ColorCMYKDirect)
+	repremul := needUnpremul && !unpremultiply
+	switch info.ColorSpace {
+	case ColorGray:
+		var g0, a0 []uint16
+		step := 1
+		if interleaved {
+			if info.Alpha {
+				step = 2
+			}
+			src := raster.native.values[rowBase*step : (rowBase+width)*step]
+			g0 = src
+			if info.Alpha {
+				a0 = src[1:]
+			}
+		} else {
+			g0 = raster.planes[0].values[rowBase : rowBase+width]
+			if info.Alpha {
+				a0 = raster.planes[1].values[rowBase : rowBase+width]
+			}
+		}
+		last := (width - 1) * step
+		_ = g0[last]
+		if a0 != nil {
+			_ = a0[last]
+		}
+		for start := 0; start < width; start += 1024 {
+			if start > 0 {
+				if err := ctx.Err(); err != nil {
+					return err
+				}
+			}
+			end := min(start+1024, width)
+			for x := start; x < end; x++ {
+				si := x * step
+				var v float64
+				alpha := 1.0
+				if is8 {
+					v = jxrByteToFloat64[byte(g0[si])]
+					if a0 != nil {
+						alpha = jxrByteToFloat64[byte(a0[si])]
+					}
+				} else {
+					v = float64(g0[si]) / 65535.0
+					if a0 != nil {
+						alpha = float64(a0[si]) / 65535.0
+					}
+				}
+				if needUnpremul {
+					if !(alpha > 0) {
+						v = 0
+					} else {
+						v /= alpha
+					}
+				}
+				di := x * 4
+				dst[di], dst[di+1], dst[di+2], dst[di+3] = v, v, v, alpha
+			}
+		}
+	case ColorRGB:
+		r0, g0, b0, a0, step := jxrExtractRGBRowSlices(raster, interleaved, row, width)
+		last := (width - 1) * step
+		_ = r0[last]
+		_ = g0[last]
+		_ = b0[last]
+		if a0 != nil {
+			_ = a0[last]
+		}
+		for start := 0; start < width; start += 1024 {
+			if start > 0 {
+				if err := ctx.Err(); err != nil {
+					return err
+				}
+			}
+			end := min(start+1024, width)
+			if is8 && !needUnpremul && step == 1 {
+				if a0 == nil {
+					for x := start; x < end; x++ {
+						di := x * 4
+						dst[di], dst[di+1], dst[di+2], dst[di+3] = jxrByteToFloat64[byte(r0[x])], jxrByteToFloat64[byte(g0[x])], jxrByteToFloat64[byte(b0[x])], 1
+					}
+					continue
+				}
+				for x := start; x < end; x++ {
+					di := x * 4
+					dst[di], dst[di+1], dst[di+2], dst[di+3] = jxrByteToFloat64[byte(r0[x])], jxrByteToFloat64[byte(g0[x])], jxrByteToFloat64[byte(b0[x])], jxrByteToFloat64[byte(a0[x])]
+				}
+				continue
+			}
+			for x := start; x < end; x++ {
+				si := x * step
+				var rv, gv, bv float64
+				alpha := 1.0
+				if is8 {
+					rv, gv, bv = jxrByteToFloat64[byte(r0[si])], jxrByteToFloat64[byte(g0[si])], jxrByteToFloat64[byte(b0[si])]
+					if a0 != nil {
+						alpha = jxrByteToFloat64[byte(a0[si])]
+					}
+				} else {
+					rv, gv, bv = float64(r0[si])/65535.0, float64(g0[si])/65535.0, float64(b0[si])/65535.0
+					if a0 != nil {
+						alpha = float64(a0[si]) / 65535.0
+					}
+				}
+				if needUnpremul {
+					if !(alpha > 0) {
+						rv, gv, bv = 0, 0, 0
+					} else {
+						rv, gv, bv = rv/alpha, gv/alpha, bv/alpha
+					}
+				}
+				di := x * 4
+				dst[di], dst[di+1], dst[di+2], dst[di+3] = rv, gv, bv, alpha
+			}
+		}
+	default:
+		var c0, m0, y0, k0, a0 []uint16
+		step := 1
+		if interleaved {
+			step = 4
+			if info.Alpha {
+				step = 5
+			}
+			src := raster.native.values[rowBase*step : (rowBase+width)*step]
+			c0, m0, y0, k0 = src, src[1:], src[2:], src[3:]
+			if info.Alpha {
+				a0 = src[4:]
+			}
+		} else {
+			c0, m0, y0, k0 = raster.planes[0].values[rowBase:rowBase+width], raster.planes[1].values[rowBase:rowBase+width], raster.planes[2].values[rowBase:rowBase+width], raster.planes[3].values[rowBase:rowBase+width]
+			if info.Alpha {
+				a0 = raster.planes[4].values[rowBase : rowBase+width]
+			}
+		}
+		last := (width - 1) * step
+		_ = c0[last]
+		_ = m0[last]
+		_ = y0[last]
+		_ = k0[last]
+		if a0 != nil {
+			_ = a0[last]
+		}
+		for start := 0; start < width; start += 1024 {
+			if start > 0 {
+				if err := ctx.Err(); err != nil {
+					return err
+				}
+			}
+			end := min(start+1024, width)
+			for x := start; x < end; x++ {
+				si := x * step
+				var cv, mv, yv, kv float64
+				alpha := 1.0
+				if is8 {
+					cv, mv, yv, kv = jxrByteToFloat64[byte(c0[si])], jxrByteToFloat64[byte(m0[si])], jxrByteToFloat64[byte(y0[si])], jxrByteToFloat64[byte(k0[si])]
+					if a0 != nil {
+						alpha = jxrByteToFloat64[byte(a0[si])]
+					}
+				} else {
+					cv, mv, yv, kv = float64(c0[si])/65535.0, float64(m0[si])/65535.0, float64(y0[si])/65535.0, float64(k0[si])/65535.0
+					if a0 != nil {
+						alpha = float64(a0[si]) / 65535.0
+					}
+				}
+				di := x * 4
+				if needUnpremul {
+					if !(alpha > 0) {
+						dst[di], dst[di+1], dst[di+2], dst[di+3] = 0, 0, 0, alpha
+						continue
+					}
+					cv, mv, yv, kv = cv/alpha, mv/alpha, yv/alpha, kv/alpha
+				}
+				invK := 1 - kv
+				rv, gv, bv := (1-cv)*invK, (1-mv)*invK, (1-yv)*invK
+				if repremul {
+					rv, gv, bv = rv*alpha, gv*alpha, bv*alpha
+				}
+				dst[di], dst[di+1], dst[di+2], dst[di+3] = rv, gv, bv, alpha
+			}
+		}
+	}
+	return ctx.Err()
+}
+
+// jxrReadRGBYCCRow 对八位或十六位无符号标准YCC单行执行色度上采样、矩阵融合与可选解预乘输出设备RGB浮点
+// 入参: ctx 已规范化Context, raster 源图像, info 图像元数据, ycc YCC矩阵参数, precision 分量位深, interleaved 是否交织存储, filter 重采样策略, unpremultiply 是否解除预乘, row 行号, width,height 尺寸, taps 可选水平采样表, dst 目标浮点切片
+// 返回: error 取消错误
+func jxrReadRGBYCCRow(ctx context.Context, raster *Raster, info Info, ycc *jxrYCCDecoder, precision uint8, interleaved bool, filter ResampleFilter, unpremultiply bool, row, width, height int, taps []jxrAxisTap, dst []float64) error {
+	_ = dst[width*4-1]
+	yr := jxrPrepareYCCFastRow(raster, info, interleaved, filter, row, width, height, taps)
+	off0, off1, off2 := ycc.offset[0], ycc.offset[1], ycc.offset[2]
+	sc0, sc1, sc2 := ycc.scale[0], ycc.scale[1], ycc.scale[2]
+	kr, kb := ycc.red, ycc.blue
+	kCr, kCb, invKg := 2*(1-kr), 2*(1-kb), 1-kr-kb
+	fy, wy0 := yr.fy, 1-yr.fy
+	is8 := precision == 8
+	premul := info.Premultiplied
+	repremul := premul && !unpremultiply
+	if is8 && !yr.directChroma && len(yr.taps) == width && !premul && yr.aRow == nil {
+		yRow, cb0, cr0, rowTaps := yr.yRow[:width], yr.cb0, yr.cr0, yr.taps[:width]
+		if yr.nearest {
+			for start := 0; start < width; start += 1024 {
+				if start > 0 {
+					if err := ctx.Err(); err != nil {
+						return err
+					}
+				}
+				end := min(start+1024, width)
+				for x := start; x < end; x++ {
+					x0 := rowTaps[x].x0
+					y0 := (jxrByteToFloat64[byte(yRow[x])] - off0) * sc0
+					cb := (jxrByteToFloat64[byte(cb0[x0])] - off1) * sc1
+					cr := (jxrByteToFloat64[byte(cr0[x0])] - off2) * sc2
+					red := y0 + kCr*cr
+					blue := y0 + kCb*cb
+					green := (y0 - kr*red - kb*blue) / invKg
+					di := x * 4
+					dst[di], dst[di+1], dst[di+2], dst[di+3] = red, green, blue, 1
+				}
+			}
+			return ctx.Err()
+		}
+		if fy == 0 {
+			for start := 0; start < width; start += 1024 {
+				if start > 0 {
+					if err := ctx.Err(); err != nil {
+						return err
+					}
+				}
+				end := min(start+1024, width)
+				for x := start; x < end; x++ {
+					tap := rowTaps[x]
+					cbv := jxrByteToFloat64[byte(cb0[tap.x0])]
+					crv := jxrByteToFloat64[byte(cr0[tap.x0])]
+					if tap.fx != 0 {
+						wx0 := 1 - tap.fx
+						cbv = cbv*wx0 + jxrByteToFloat64[byte(cb0[tap.x1])]*tap.fx
+						crv = crv*wx0 + jxrByteToFloat64[byte(cr0[tap.x1])]*tap.fx
+					}
+					y0 := (jxrByteToFloat64[byte(yRow[x])] - off0) * sc0
+					cb := (cbv - off1) * sc1
+					cr := (crv - off2) * sc2
+					red := y0 + kCr*cr
+					blue := y0 + kCb*cb
+					green := (y0 - kr*red - kb*blue) / invKg
+					di := x * 4
+					dst[di], dst[di+1], dst[di+2], dst[di+3] = red, green, blue, 1
+				}
+			}
+			return ctx.Err()
+		}
+		cb1, cr1 := yr.cb1, yr.cr1
+		for start := 0; start < width; start += 1024 {
+			if start > 0 {
+				if err := ctx.Err(); err != nil {
+					return err
+				}
+			}
+			end := min(start+1024, width)
+			for x := start; x < end; x++ {
+				tap := rowTaps[x]
+				var cbv, crv float64
+				if tap.fx == 0 {
+					cbv = jxrByteToFloat64[byte(cb0[tap.x0])]*wy0 + jxrByteToFloat64[byte(cb1[tap.x0])]*fy
+					crv = jxrByteToFloat64[byte(cr0[tap.x0])]*wy0 + jxrByteToFloat64[byte(cr1[tap.x0])]*fy
+				} else {
+					wx0 := 1 - tap.fx
+					cbv = (jxrByteToFloat64[byte(cb0[tap.x0])]*wx0+jxrByteToFloat64[byte(cb0[tap.x1])]*tap.fx)*wy0 + (jxrByteToFloat64[byte(cb1[tap.x0])]*wx0+jxrByteToFloat64[byte(cb1[tap.x1])]*tap.fx)*fy
+					crv = (jxrByteToFloat64[byte(cr0[tap.x0])]*wx0+jxrByteToFloat64[byte(cr0[tap.x1])]*tap.fx)*wy0 + (jxrByteToFloat64[byte(cr1[tap.x0])]*wx0+jxrByteToFloat64[byte(cr1[tap.x1])]*tap.fx)*fy
+				}
+				y0 := (jxrByteToFloat64[byte(yRow[x])] - off0) * sc0
+				cb := (cbv - off1) * sc1
+				cr := (crv - off2) * sc2
+				red := y0 + kCr*cr
+				blue := y0 + kCb*cb
+				green := (y0 - kr*red - kb*blue) / invKg
+				di := x * 4
+				dst[di], dst[di+1], dst[di+2], dst[di+3] = red, green, blue, 1
+			}
+		}
+		return ctx.Err()
+	}
+	for start := 0; start < width; start += 1024 {
+		if start > 0 {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+		}
+		end := min(start+1024, width)
+		for x := start; x < end; x++ {
+			si := x * yr.step
+			var yv, cbv, crv float64
+			alpha := 1.0
+			if is8 {
+				yv = jxrByteToFloat64[byte(yr.yRow[si])]
+				if yr.aRow != nil {
+					alpha = jxrByteToFloat64[byte(yr.aRow[si])]
+				}
+				if yr.directChroma {
+					cbv = jxrByteToFloat64[byte(yr.cb0[si])]
+					crv = jxrByteToFloat64[byte(yr.cr0[si])]
+				} else {
+					x0, x1, fx := jxrYCCChromaTap(&yr, x, width)
+					if fx == 0 && fy == 0 {
+						cbv = jxrByteToFloat64[byte(yr.cb0[x0])]
+						crv = jxrByteToFloat64[byte(yr.cr0[x0])]
+					} else if fy == 0 {
+						wx0 := 1 - fx
+						cbv = jxrByteToFloat64[byte(yr.cb0[x0])]*wx0 + jxrByteToFloat64[byte(yr.cb0[x1])]*fx
+						crv = jxrByteToFloat64[byte(yr.cr0[x0])]*wx0 + jxrByteToFloat64[byte(yr.cr0[x1])]*fx
+					} else if fx == 0 {
+						cbv = jxrByteToFloat64[byte(yr.cb0[x0])]*wy0 + jxrByteToFloat64[byte(yr.cb1[x0])]*fy
+						crv = jxrByteToFloat64[byte(yr.cr0[x0])]*wy0 + jxrByteToFloat64[byte(yr.cr1[x0])]*fy
+					} else {
+						wx0 := 1 - fx
+						cbv = (jxrByteToFloat64[byte(yr.cb0[x0])]*wx0+jxrByteToFloat64[byte(yr.cb0[x1])]*fx)*wy0 + (jxrByteToFloat64[byte(yr.cb1[x0])]*wx0+jxrByteToFloat64[byte(yr.cb1[x1])]*fx)*fy
+						crv = (jxrByteToFloat64[byte(yr.cr0[x0])]*wx0+jxrByteToFloat64[byte(yr.cr0[x1])]*fx)*wy0 + (jxrByteToFloat64[byte(yr.cr1[x0])]*wx0+jxrByteToFloat64[byte(yr.cr1[x1])]*fx)*fy
+					}
+				}
+			} else {
+				yv = float64(yr.yRow[si]) / 65535.0
+				if yr.aRow != nil {
+					alpha = float64(yr.aRow[si]) / 65535.0
+				}
+				if yr.directChroma {
+					cbv = float64(yr.cb0[si]) / 65535.0
+					crv = float64(yr.cr0[si]) / 65535.0
+				} else {
+					x0, x1, fx := jxrYCCChromaTap(&yr, x, width)
+					if fx == 0 && fy == 0 {
+						cbv = float64(yr.cb0[x0]) / 65535.0
+						crv = float64(yr.cr0[x0]) / 65535.0
+					} else if fy == 0 {
+						wx0 := 1 - fx
+						cbv = (float64(yr.cb0[x0])/65535.0)*wx0 + (float64(yr.cb0[x1])/65535.0)*fx
+						crv = (float64(yr.cr0[x0])/65535.0)*wx0 + (float64(yr.cr0[x1])/65535.0)*fx
+					} else if fx == 0 {
+						cbv = (float64(yr.cb0[x0])/65535.0)*wy0 + (float64(yr.cb1[x0])/65535.0)*fy
+						crv = (float64(yr.cr0[x0])/65535.0)*wy0 + (float64(yr.cr1[x0])/65535.0)*fy
+					} else {
+						wx0 := 1 - fx
+						cbv = ((float64(yr.cb0[x0])/65535.0)*wx0+(float64(yr.cb0[x1])/65535.0)*fx)*wy0 + ((float64(yr.cb1[x0])/65535.0)*wx0+(float64(yr.cb1[x1])/65535.0)*fx)*fy
+						crv = ((float64(yr.cr0[x0])/65535.0)*wx0+(float64(yr.cr0[x1])/65535.0)*fx)*wy0 + ((float64(yr.cr1[x0])/65535.0)*wx0+(float64(yr.cr1[x1])/65535.0)*fx)*fy
+					}
+				}
+			}
+			di := x * 4
+			if premul {
+				if !(alpha > 0) {
+					dst[di], dst[di+1], dst[di+2], dst[di+3] = 0, 0, 0, alpha
+					continue
+				}
+				yv, cbv, crv = yv/alpha, cbv/alpha, crv/alpha
+			}
+			y0 := (yv - off0) * sc0
+			cb := (cbv - off1) * sc1
+			cr := (crv - off2) * sc2
+			red := y0 + kCr*cr
+			blue := y0 + kCb*cb
+			green := (y0 - kr*red - kb*blue) / invKg
+			if repremul {
+				red, green, blue = red*alpha, green*alpha, blue*alpha
+			}
+			dst[di], dst[di+1], dst[di+2], dst[di+3] = red, green, blue, alpha
+		}
+	}
+	return ctx.Err()
+}
+
+// jxrReadLinearUnsignedFullRow 将满采样无偏移八位或十六位无符号灰度、RGB或CMYK单行批量读取为D65线性scRGB浮点切片
+// 入参: ctx 已规范化Context, raster 源图像, info 图像元数据, precision 分量位深, interleaved 是否交织存储, srcLinear 源是否线性光, unpremultiply 是否解除预乘, row 行号, width 行宽, dst 目标线性浮点切片
+// 返回: error 取消错误
+func jxrReadLinearUnsignedFullRow(ctx context.Context, raster *Raster, info Info, precision uint8, interleaved, srcLinear, unpremultiply bool, row, width int, dst []float64) error {
+	_ = dst[width*4-1]
+	rowBase := row * width
+	is8 := precision == 8
+	premul := info.Premultiplied
+	repremul := premul && !unpremultiply
+	switch info.ColorSpace {
+	case ColorGray:
+		var g0, a0 []uint16
+		step := 1
+		if interleaved {
+			if info.Alpha {
+				step = 2
+			}
+			src := raster.native.values[rowBase*step : (rowBase+width)*step]
+			g0 = src
+			if info.Alpha {
+				a0 = src[1:]
+			}
+		} else {
+			g0 = raster.planes[0].values[rowBase : rowBase+width]
+			if info.Alpha {
+				a0 = raster.planes[1].values[rowBase : rowBase+width]
+			}
+		}
+		last := (width - 1) * step
+		_ = g0[last]
+		if a0 != nil {
+			_ = a0[last]
+		}
+		for start := 0; start < width; start += 1024 {
+			if start > 0 {
+				if err := ctx.Err(); err != nil {
+					return err
+				}
+			}
+			end := min(start+1024, width)
+			if is8 && !premul {
+				table := &jxrSRGB8ToLinear
+				if srcLinear {
+					table = &jxrByteToFloat64
+				}
+				if a0 == nil {
+					for x := start; x < end; x++ {
+						v := table[byte(g0[x*step])]
+						di := x * 4
+						dst[di], dst[di+1], dst[di+2], dst[di+3] = v, v, v, 1
+					}
+					continue
+				}
+				for x := start; x < end; x++ {
+					si := x * step
+					v := table[byte(g0[si])]
+					di := x * 4
+					dst[di], dst[di+1], dst[di+2], dst[di+3] = v, v, v, jxrByteToFloat64[byte(a0[si])]
+				}
+				continue
+			}
+			for x := start; x < end; x++ {
+				si := x * step
+				var v float64
+				alpha := 1.0
+				if is8 {
+					v = jxrByteToFloat64[byte(g0[si])]
+					if a0 != nil {
+						alpha = jxrByteToFloat64[byte(a0[si])]
+					}
+				} else {
+					v = float64(g0[si]) / 65535.0
+					if a0 != nil {
+						alpha = float64(a0[si]) / 65535.0
+					}
+				}
+				di := x * 4
+				if srcLinear {
+					if premul && unpremultiply {
+						if !(alpha > 0) {
+							dst[di], dst[di+1], dst[di+2], dst[di+3] = 0, 0, 0, alpha
+							continue
+						}
+						v /= alpha
+					}
+					dst[di], dst[di+1], dst[di+2], dst[di+3] = v, v, v, alpha
+					continue
+				}
+				if premul {
+					if !(alpha > 0) {
+						dst[di], dst[di+1], dst[di+2], dst[di+3] = 0, 0, 0, alpha
+						continue
+					}
+					v /= alpha
+				}
+				v = jxrCICPInverseTransfer(v, 13, true)
+				if repremul {
+					v *= alpha
+				}
+				dst[di], dst[di+1], dst[di+2], dst[di+3] = v, v, v, alpha
+			}
+		}
+	case ColorRGB:
+		r0, g0, b0, a0, step := jxrExtractRGBRowSlices(raster, interleaved, row, width)
+		last := (width - 1) * step
+		_ = r0[last]
+		_ = g0[last]
+		_ = b0[last]
+		if a0 != nil {
+			_ = a0[last]
+		}
+		for start := 0; start < width; start += 1024 {
+			if start > 0 {
+				if err := ctx.Err(); err != nil {
+					return err
+				}
+			}
+			end := min(start+1024, width)
+			if is8 && !premul {
+				table := &jxrSRGB8ToLinear
+				if srcLinear {
+					table = &jxrByteToFloat64
+				}
+				if step == 1 {
+					if a0 == nil {
+						for x := start; x < end; x++ {
+							di := x * 4
+							dst[di], dst[di+1], dst[di+2], dst[di+3] = table[byte(r0[x])], table[byte(g0[x])], table[byte(b0[x])], 1
+						}
+						continue
+					}
+					for x := start; x < end; x++ {
+						di := x * 4
+						dst[di], dst[di+1], dst[di+2], dst[di+3] = table[byte(r0[x])], table[byte(g0[x])], table[byte(b0[x])], jxrByteToFloat64[byte(a0[x])]
+					}
+					continue
+				}
+				if a0 == nil {
+					for x := start; x < end; x++ {
+						si, di := x*step, x*4
+						dst[di], dst[di+1], dst[di+2], dst[di+3] = table[byte(r0[si])], table[byte(g0[si])], table[byte(b0[si])], 1
+					}
+					continue
+				}
+				for x := start; x < end; x++ {
+					si, di := x*step, x*4
+					dst[di], dst[di+1], dst[di+2], dst[di+3] = table[byte(r0[si])], table[byte(g0[si])], table[byte(b0[si])], jxrByteToFloat64[byte(a0[si])]
+				}
+				continue
+			}
+			for x := start; x < end; x++ {
+				si := x * step
+				var rv, gv, bv float64
+				alpha := 1.0
+				if is8 {
+					rv, gv, bv = jxrByteToFloat64[byte(r0[si])], jxrByteToFloat64[byte(g0[si])], jxrByteToFloat64[byte(b0[si])]
+					if a0 != nil {
+						alpha = jxrByteToFloat64[byte(a0[si])]
+					}
+				} else {
+					rv, gv, bv = float64(r0[si])/65535.0, float64(g0[si])/65535.0, float64(b0[si])/65535.0
+					if a0 != nil {
+						alpha = float64(a0[si]) / 65535.0
+					}
+				}
+				di := x * 4
+				if srcLinear {
+					if premul && unpremultiply {
+						if !(alpha > 0) {
+							dst[di], dst[di+1], dst[di+2], dst[di+3] = 0, 0, 0, alpha
+							continue
+						}
+						rv, gv, bv = rv/alpha, gv/alpha, bv/alpha
+					}
+					dst[di], dst[di+1], dst[di+2], dst[di+3] = rv, gv, bv, alpha
+					continue
+				}
+				if premul {
+					if !(alpha > 0) {
+						dst[di], dst[di+1], dst[di+2], dst[di+3] = 0, 0, 0, alpha
+						continue
+					}
+					rv, gv, bv = rv/alpha, gv/alpha, bv/alpha
+				}
+				rv = jxrCICPInverseTransfer(rv, 13, true)
+				gv = jxrCICPInverseTransfer(gv, 13, true)
+				bv = jxrCICPInverseTransfer(bv, 13, true)
+				if repremul {
+					rv, gv, bv = rv*alpha, gv*alpha, bv*alpha
+				}
+				dst[di], dst[di+1], dst[di+2], dst[di+3] = rv, gv, bv, alpha
+			}
+		}
+	default:
+		var c0, m0, y0, k0, a0 []uint16
+		step := 1
+		if interleaved {
+			step = 4
+			if info.Alpha {
+				step = 5
+			}
+			src := raster.native.values[rowBase*step : (rowBase+width)*step]
+			c0, m0, y0, k0 = src, src[1:], src[2:], src[3:]
+			if info.Alpha {
+				a0 = src[4:]
+			}
+		} else {
+			c0, m0, y0, k0 = raster.planes[0].values[rowBase:rowBase+width], raster.planes[1].values[rowBase:rowBase+width], raster.planes[2].values[rowBase:rowBase+width], raster.planes[3].values[rowBase:rowBase+width]
+			if info.Alpha {
+				a0 = raster.planes[4].values[rowBase : rowBase+width]
+			}
+		}
+		last := (width - 1) * step
+		_ = c0[last]
+		_ = m0[last]
+		_ = y0[last]
+		_ = k0[last]
+		if a0 != nil {
+			_ = a0[last]
+		}
+		for start := 0; start < width; start += 1024 {
+			if start > 0 {
+				if err := ctx.Err(); err != nil {
+					return err
+				}
+			}
+			end := min(start+1024, width)
+			for x := start; x < end; x++ {
+				si := x * step
+				var cv, mv, yv, kv float64
+				alpha := 1.0
+				if is8 {
+					cv, mv, yv, kv = jxrByteToFloat64[byte(c0[si])], jxrByteToFloat64[byte(m0[si])], jxrByteToFloat64[byte(y0[si])], jxrByteToFloat64[byte(k0[si])]
+					if a0 != nil {
+						alpha = jxrByteToFloat64[byte(a0[si])]
+					}
+				} else {
+					cv, mv, yv, kv = float64(c0[si])/65535.0, float64(m0[si])/65535.0, float64(y0[si])/65535.0, float64(k0[si])/65535.0
+					if a0 != nil {
+						alpha = float64(a0[si]) / 65535.0
+					}
+				}
+				di := x * 4
+				if premul {
+					if !(alpha > 0) {
+						dst[di], dst[di+1], dst[di+2], dst[di+3] = 0, 0, 0, alpha
+						continue
+					}
+					cv, mv, yv, kv = cv/alpha, mv/alpha, yv/alpha, kv/alpha
+				}
+				invK := 1 - kv
+				rv := jxrCICPInverseTransfer((1-cv)*invK, 13, true)
+				gv := jxrCICPInverseTransfer((1-mv)*invK, 13, true)
+				bv := jxrCICPInverseTransfer((1-yv)*invK, 13, true)
+				if repremul {
+					rv, gv, bv = rv*alpha, gv*alpha, bv*alpha
+				}
+				dst[di], dst[di+1], dst[di+2], dst[di+3] = rv, gv, bv, alpha
+			}
+		}
+	}
+	return ctx.Err()
+}
+
+// jxrReadLinearYCCRow 对八位或十六位无符号标准SDR YCC单行执行色度上采样、矩阵融合、逆传递及基色矩阵线性化输出
+// 入参: ctx 已规范化Context, raster 源图像, info 图像元数据, display CICP显示参数, precision 分量位深, interleaved 是否交织存储, filter 重采样策略, unpremultiply 是否解除预乘, row 行号, width,height 尺寸, taps 可选水平采样表, dst 目标线性浮点切片
+// 返回: error 取消错误
+func jxrReadLinearYCCRow(ctx context.Context, raster *Raster, info Info, display *jxrCICPColorDisplay, precision uint8, interleaved bool, filter ResampleFilter, unpremultiply bool, row, width, height int, taps []jxrAxisTap, dst []float64) error {
+	_ = dst[width*4-1]
+	yr := jxrPrepareYCCFastRow(raster, info, interleaved, filter, row, width, height, taps)
+	off0, off1, off2 := display.offset[0], display.offset[1], display.offset[2]
+	sc0, sc1, sc2 := display.scale[0], display.scale[1], display.scale[2]
+	kr, kb := display.red, display.blue
+	kCr, kCb, invKg := 2*(1-kr), 2*(1-kb), 1-kr-kb
+	transfer := display.transfer
+	if transfer == jxrCICPDirectSRGB {
+		transfer = 13
+	}
+	m := display.linearMatrix
+	isIdent := m == [3][3]float64{{1, 0, 0}, {0, 1, 0}, {0, 0, 1}}
+	fy, wy0 := yr.fy, 1-yr.fy
+	is8 := precision == 8
+	premul := info.Premultiplied
+	repremul := premul && !unpremultiply
+	if is8 && !yr.directChroma && len(yr.taps) == width && !premul && yr.aRow == nil && isIdent {
+		yRow, cb0, cr0, rowTaps := yr.yRow[:width], yr.cb0, yr.cr0, yr.taps[:width]
+		if yr.nearest {
+			for start := 0; start < width; start += 1024 {
+				if start > 0 {
+					if err := ctx.Err(); err != nil {
+						return err
+					}
+				}
+				end := min(start+1024, width)
+				for x := start; x < end; x++ {
+					x0 := rowTaps[x].x0
+					y0 := (jxrByteToFloat64[byte(yRow[x])] - off0) * sc0
+					cb := (jxrByteToFloat64[byte(cb0[x0])] - off1) * sc1
+					cr := (jxrByteToFloat64[byte(cr0[x0])] - off2) * sc2
+					red := y0 + kCr*cr
+					blue := y0 + kCb*cb
+					green := (y0 - kr*red - kb*blue) / invKg
+					di := x * 4
+					dst[di] = jxrCICPInverseTransfer(red, transfer, true)
+					dst[di+1] = jxrCICPInverseTransfer(green, transfer, true)
+					dst[di+2] = jxrCICPInverseTransfer(blue, transfer, true)
+					dst[di+3] = 1
+				}
+			}
+			return ctx.Err()
+		}
+		if fy == 0 {
+			for start := 0; start < width; start += 1024 {
+				if start > 0 {
+					if err := ctx.Err(); err != nil {
+						return err
+					}
+				}
+				end := min(start+1024, width)
+				for x := start; x < end; x++ {
+					tap := rowTaps[x]
+					cbv := jxrByteToFloat64[byte(cb0[tap.x0])]
+					crv := jxrByteToFloat64[byte(cr0[tap.x0])]
+					if tap.fx != 0 {
+						wx0 := 1 - tap.fx
+						cbv = cbv*wx0 + jxrByteToFloat64[byte(cb0[tap.x1])]*tap.fx
+						crv = crv*wx0 + jxrByteToFloat64[byte(cr0[tap.x1])]*tap.fx
+					}
+					y0 := (jxrByteToFloat64[byte(yRow[x])] - off0) * sc0
+					cb := (cbv - off1) * sc1
+					cr := (crv - off2) * sc2
+					red := y0 + kCr*cr
+					blue := y0 + kCb*cb
+					green := (y0 - kr*red - kb*blue) / invKg
+					di := x * 4
+					dst[di] = jxrCICPInverseTransfer(red, transfer, true)
+					dst[di+1] = jxrCICPInverseTransfer(green, transfer, true)
+					dst[di+2] = jxrCICPInverseTransfer(blue, transfer, true)
+					dst[di+3] = 1
+				}
+			}
+			return ctx.Err()
+		}
+		cb1, cr1 := yr.cb1, yr.cr1
+		for start := 0; start < width; start += 1024 {
+			if start > 0 {
+				if err := ctx.Err(); err != nil {
+					return err
+				}
+			}
+			end := min(start+1024, width)
+			for x := start; x < end; x++ {
+				tap := rowTaps[x]
+				var cbv, crv float64
+				if tap.fx == 0 {
+					cbv = jxrByteToFloat64[byte(cb0[tap.x0])]*wy0 + jxrByteToFloat64[byte(cb1[tap.x0])]*fy
+					crv = jxrByteToFloat64[byte(cr0[tap.x0])]*wy0 + jxrByteToFloat64[byte(cr1[tap.x0])]*fy
+				} else {
+					wx0 := 1 - tap.fx
+					cbv = (jxrByteToFloat64[byte(cb0[tap.x0])]*wx0+jxrByteToFloat64[byte(cb0[tap.x1])]*tap.fx)*wy0 + (jxrByteToFloat64[byte(cb1[tap.x0])]*wx0+jxrByteToFloat64[byte(cb1[tap.x1])]*tap.fx)*fy
+					crv = (jxrByteToFloat64[byte(cr0[tap.x0])]*wx0+jxrByteToFloat64[byte(cr0[tap.x1])]*tap.fx)*wy0 + (jxrByteToFloat64[byte(cr1[tap.x0])]*wx0+jxrByteToFloat64[byte(cr1[tap.x1])]*tap.fx)*fy
+				}
+				y0 := (jxrByteToFloat64[byte(yRow[x])] - off0) * sc0
+				cb := (cbv - off1) * sc1
+				cr := (crv - off2) * sc2
+				red := y0 + kCr*cr
+				blue := y0 + kCb*cb
+				green := (y0 - kr*red - kb*blue) / invKg
+				di := x * 4
+				dst[di] = jxrCICPInverseTransfer(red, transfer, true)
+				dst[di+1] = jxrCICPInverseTransfer(green, transfer, true)
+				dst[di+2] = jxrCICPInverseTransfer(blue, transfer, true)
+				dst[di+3] = 1
+			}
+		}
+		return ctx.Err()
+	}
+	for start := 0; start < width; start += 1024 {
+		if start > 0 {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+		}
+		end := min(start+1024, width)
+		for x := start; x < end; x++ {
+			si := x * yr.step
+			var yv, cbv, crv float64
+			alpha := 1.0
+			if is8 {
+				yv = jxrByteToFloat64[byte(yr.yRow[si])]
+				if yr.aRow != nil {
+					alpha = jxrByteToFloat64[byte(yr.aRow[si])]
+				}
+				if yr.directChroma {
+					cbv = jxrByteToFloat64[byte(yr.cb0[si])]
+					crv = jxrByteToFloat64[byte(yr.cr0[si])]
+				} else {
+					x0, x1, fx := jxrYCCChromaTap(&yr, x, width)
+					if fx == 0 && fy == 0 {
+						cbv = jxrByteToFloat64[byte(yr.cb0[x0])]
+						crv = jxrByteToFloat64[byte(yr.cr0[x0])]
+					} else if fy == 0 {
+						wx0 := 1 - fx
+						cbv = jxrByteToFloat64[byte(yr.cb0[x0])]*wx0 + jxrByteToFloat64[byte(yr.cb0[x1])]*fx
+						crv = jxrByteToFloat64[byte(yr.cr0[x0])]*wx0 + jxrByteToFloat64[byte(yr.cr0[x1])]*fx
+					} else if fx == 0 {
+						cbv = jxrByteToFloat64[byte(yr.cb0[x0])]*wy0 + jxrByteToFloat64[byte(yr.cb1[x0])]*fy
+						crv = jxrByteToFloat64[byte(yr.cr0[x0])]*wy0 + jxrByteToFloat64[byte(yr.cr1[x0])]*fy
+					} else {
+						wx0 := 1 - fx
+						cbv = (jxrByteToFloat64[byte(yr.cb0[x0])]*wx0+jxrByteToFloat64[byte(yr.cb0[x1])]*fx)*wy0 + (jxrByteToFloat64[byte(yr.cb1[x0])]*wx0+jxrByteToFloat64[byte(yr.cb1[x1])]*fx)*fy
+						crv = (jxrByteToFloat64[byte(yr.cr0[x0])]*wx0+jxrByteToFloat64[byte(yr.cr0[x1])]*fx)*wy0 + (jxrByteToFloat64[byte(yr.cr1[x0])]*wx0+jxrByteToFloat64[byte(yr.cr1[x1])]*fx)*fy
+					}
+				}
+			} else {
+				yv = float64(yr.yRow[si]) / 65535.0
+				if yr.aRow != nil {
+					alpha = float64(yr.aRow[si]) / 65535.0
+				}
+				if yr.directChroma {
+					cbv = float64(yr.cb0[si]) / 65535.0
+					crv = float64(yr.cr0[si]) / 65535.0
+				} else {
+					x0, x1, fx := jxrYCCChromaTap(&yr, x, width)
+					if fx == 0 && fy == 0 {
+						cbv = float64(yr.cb0[x0]) / 65535.0
+						crv = float64(yr.cr0[x0]) / 65535.0
+					} else if fy == 0 {
+						wx0 := 1 - fx
+						cbv = (float64(yr.cb0[x0])/65535.0)*wx0 + (float64(yr.cb0[x1])/65535.0)*fx
+						crv = (float64(yr.cr0[x0])/65535.0)*wx0 + (float64(yr.cr0[x1])/65535.0)*fx
+					} else if fx == 0 {
+						cbv = (float64(yr.cb0[x0])/65535.0)*wy0 + (float64(yr.cb1[x0])/65535.0)*fy
+						crv = (float64(yr.cr0[x0])/65535.0)*wy0 + (float64(yr.cr1[x0])/65535.0)*fy
+					} else {
+						wx0 := 1 - fx
+						cbv = ((float64(yr.cb0[x0])/65535.0)*wx0+(float64(yr.cb0[x1])/65535.0)*fx)*wy0 + ((float64(yr.cb1[x0])/65535.0)*wx0+(float64(yr.cb1[x1])/65535.0)*fx)*fy
+						crv = ((float64(yr.cr0[x0])/65535.0)*wx0+(float64(yr.cr0[x1])/65535.0)*fx)*wy0 + ((float64(yr.cr1[x0])/65535.0)*wx0+(float64(yr.cr1[x1])/65535.0)*fx)*fy
+					}
+				}
+			}
+			di := x * 4
+			if premul {
+				if !(alpha > 0) {
+					dst[di], dst[di+1], dst[di+2], dst[di+3] = 0, 0, 0, alpha
+					continue
+				}
+				yv, cbv, crv = yv/alpha, cbv/alpha, crv/alpha
+			}
+			y0 := (yv - off0) * sc0
+			cb := (cbv - off1) * sc1
+			cr := (crv - off2) * sc2
+			red := y0 + kCr*cr
+			blue := y0 + kCb*cb
+			green := (y0 - kr*red - kb*blue) / invKg
+			rl := jxrCICPInverseTransfer(red, transfer, true)
+			gl := jxrCICPInverseTransfer(green, transfer, true)
+			bl := jxrCICPInverseTransfer(blue, transfer, true)
+			var o0, o1, o2 float64
+			if isIdent {
+				o0, o1, o2 = rl, gl, bl
+			} else {
+				o0 = m[0][0]*rl + m[0][1]*gl + m[0][2]*bl
+				o1 = m[1][0]*rl + m[1][1]*gl + m[1][2]*bl
+				o2 = m[2][0]*rl + m[2][1]*gl + m[2][2]*bl
+			}
+			if repremul {
+				o0, o1, o2 = o0*alpha, o1*alpha, o2*alpha
+			}
+			dst[di], dst[di+1], dst[di+2], dst[di+3] = o0, o1, o2, alpha
+		}
+	}
+	return ctx.Err()
 }
 
 // colorClamp 将显示或透明度分量安全裁剪到单位闭区间并将NaN归一化为零

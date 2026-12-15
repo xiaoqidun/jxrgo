@@ -205,11 +205,12 @@ func (parser *jxrParser) streamView(data []byte, input *jxrReaderAt, base, maxPi
 // 入参: data 只读码流字节切片, base 码流在完整输入中的起始偏移, parser 可选共享解析器
 // 返回: jxrBits 位读取器
 func jxrNewSliceBits(data []byte, base uint64, parser *jxrParser) jxrBits {
-	var safeEnd uint64
+	var safeEnd, dataLimit uint64
 	if uint64(len(data)) >= 8 && uint64(len(data)) <= ^uint64(0)/8 {
 		safeEnd = uint64(len(data))
+		dataLimit = safeEnd - 7
 	}
-	return jxrBits{data: data, base: base, safeEnd: safeEnd, parser: parser}
+	return jxrBits{data: data, base: base, dataLimit: dataLimit, safeEnd: safeEnd, parser: parser}
 }
 
 // streamReader 共用切片及随机输入解析头部、索引和平面，包边界按逻辑范围校验而不下载包数据
