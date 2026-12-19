@@ -753,20 +753,44 @@ func (s *jxrScan) place(position int) uint8 {
 	return at
 }
 
-// gather 按当前扫描顺序收集非零变长系数，并更新对应位置的累计数量
-// 入参: values 已校验的十六项系数, bits 已校验的细化位数
-// 返回: [15]jxrRunValue 游程系数, int 非零数量
-func (s *jxrScan) gather(values []int64, bits uint8) ([15]jxrRunValue, int) {
-	var runs [15]jxrRunValue
+// gatherInto 按当前扫描顺序将非零变长系数直接写入调用方缓冲并更新累计数量，避免数组值拷贝与正负分支预测失误
+// 入参: values 长度不少于十六的系数切片, bits 已校验的细化位数, runs 接收游程系数的目标数组指针
+// 返回: int 非零数量
+func (s *jxrScan) gatherInto(values []int64, bits uint8, runs *[15]jxrRunValue) int {
+	_ = values[15]
+	order := &s.order
+	totals := &s.totals
 	count, run := 0, uint8(0)
-	for k := 1; k < 16; k++ {
-		value := values[s.order[k]]
-		coarse := jxrAbs(value) >> bits
-		if coarse != 0 {
-			s.place(k)
-			if value < 0 {
-				coarse = -coarse
+	if bits == 0 {
+		for k := 1; k < 16; k++ {
+			value := values[order[k]&15]
+			if value != 0 {
+				totals[k]++
+				if k > 1 && totals[k] > totals[k-1] {
+					totals[k], totals[k-1] = totals[k-1], totals[k]
+					order[k], order[k-1] = order[k-1], order[k]
+				}
+				runs[count] = jxrRunValue{run: run, value: value}
+				count++
+				run = 0
+			} else {
+				run++
 			}
+		}
+		return count
+	}
+	thresh := int64(1) << bits
+	for k := 1; k < 16; k++ {
+		value := values[order[k]&15]
+		sign := value >> 63
+		mag := (value ^ sign) - sign
+		if mag >= thresh {
+			totals[k]++
+			if k > 1 && totals[k] > totals[k-1] {
+				totals[k], totals[k-1] = totals[k-1], totals[k]
+				order[k], order[k-1] = order[k-1], order[k]
+			}
+			coarse := ((mag >> bits) ^ sign) - sign
 			runs[count] = jxrRunValue{run: run, value: coarse}
 			count++
 			run = 0
@@ -774,7 +798,7 @@ func (s *jxrScan) gather(values []int64, bits uint8) ([15]jxrRunValue, int) {
 			run++
 		}
 	}
-	return runs, count
+	return count
 }
 
 // componentViews 创建实际分量的二维视图，不另行复制整幅图像
@@ -1642,7 +1666,7 @@ func (img *jxrCoefficientImage) writeTile(ctx context.Context, s *jxrStream, til
 				}
 				if p.plane.bands < 2 {
 					pattern := current.pattern
-					if err := makeJXRHighPattern(&p.plane, scratch.high, hp[n].model.bits, pattern); err != nil {
+					if err := makeJXRHighPatternChecked(&p.plane, scratch.high, hp[n].model.bits, pattern); err != nil {
 						return offsets, err
 					}
 					residual := row.residual

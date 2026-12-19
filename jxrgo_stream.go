@@ -18,6 +18,7 @@ import (
 	"cmp"
 	"context"
 	"fmt"
+	"math/bits"
 	"slices"
 )
 
@@ -1445,6 +1446,274 @@ func quantJXRLow(ctx context.Context, p *jxrPlane, values []int64, dc, lp []uint
 	return ctx.Err()
 }
 
+// quantJXRHighChannel 使用预计算边界与无分支无除法乘法逆元原地量化单通道高通块残差
+// 入参: values 单通道长度二百五十六的系数切片, blocks 有效块数, factor 不小于二的正量化倍率, low, high 字长上下界, exact 是否要求精确恢复
+// 返回: error 精度或数值范围错误
+func quantJXRHighChannel(values []int64, blocks int, factor, low, high int64, exact bool) error {
+	minQ, maxQ := low/factor, high/factor
+	half := factor >> 1
+	if factor&(factor-1) == 0 {
+		shift := uint(bits.TrailingZeros64(uint64(factor)))
+		mask := factor - 1
+		if !exact {
+			bias := half - 1
+			for block := range blocks {
+				blk := values[block*16 : block*16+16]
+				_ = blk[15]
+				for at := 1; at < 16; at++ {
+					value := blk[at]
+					sign := value >> 63
+					mag := (value ^ sign) - sign
+					q := (mag + bias + ((mag >> shift) & 1)) >> shift
+					res := (q ^ sign) - sign
+					if res > maxQ {
+						res = maxQ
+					}
+					blk[at] = res
+				}
+			}
+			return nil
+		}
+		for block := range blocks {
+			blk := values[block*16 : block*16+16]
+			_ = blk[15]
+			for at := 1; at < 16; at++ {
+				value := blk[at]
+				if value == 0 {
+					continue
+				}
+				sign := value >> 63
+				mag := (value ^ sign) - sign
+				if mag&mask != 0 {
+					return fmt.Errorf("%w: JPEG XR quantization precision", ErrUnsupported)
+				}
+				res := ((mag >> shift) ^ sign) - sign
+				if res < minQ || res > maxQ {
+					return fmt.Errorf("%w: JPEG XR dequantized coefficient range", ErrInvalid)
+				}
+				blk[at] = res
+			}
+		}
+		return nil
+	}
+	inv := ^uint64(0)/uint64(factor) + 1
+	useMul := uint64(factor) <= 1<<32
+	if !exact && useMul {
+		evenMask := int64(1 - factor&1)
+		for block := range blocks {
+			blk := values[block*16 : block*16+16]
+			_ = blk[15]
+			for at := 1; at < 16; at++ {
+				value := blk[at]
+				sign := value >> 63
+				mag := (value ^ sign) - sign
+				q, _ := bits.Mul64(uint64(mag), inv)
+				quotient := int64(q)
+				rem := mag - quotient*factor
+				quotient += (half - rem - (quotient & evenMask)) >> 63 & 1
+				res := (quotient ^ sign) - sign
+				if res < minQ {
+					res = minQ
+				} else if res > maxQ {
+					res = maxQ
+				}
+				blk[at] = res
+			}
+		}
+		return nil
+	}
+	even := factor&1 == 0
+	for block := range blocks {
+		blk := values[block*16 : block*16+16]
+		_ = blk[15]
+		for at := 1; at < 16; at++ {
+			value := blk[at]
+			if value == 0 {
+				continue
+			}
+			sign := value >> 63
+			mag := (value ^ sign) - sign
+			if !exact && mag <= half {
+				blk[at] = 0
+				continue
+			}
+			var quotient, remainder int64
+			if useMul {
+				q, _ := bits.Mul64(uint64(mag), inv)
+				quotient = int64(q)
+				remainder = mag - quotient*factor
+			} else {
+				quotient, remainder = mag/factor, mag%factor
+			}
+			if exact && remainder != 0 {
+				return fmt.Errorf("%w: JPEG XR quantization precision", ErrUnsupported)
+			}
+			if !exact && (remainder > half || remainder == half && even && quotient&1 != 0) {
+				quotient++
+			}
+			result := (quotient ^ sign) - sign
+			if result < minQ || result > maxQ {
+				if exact {
+					return fmt.Errorf("%w: JPEG XR dequantized coefficient range", ErrInvalid)
+				}
+				if result < 0 {
+					result++
+				} else if result > 0 {
+					result--
+				}
+			}
+			blk[at] = result
+		}
+	}
+	return nil
+}
+
+// quantJXRLowValue 使用预计算边界与乘法逆元量化单个低通或直流系数
+// 入参: value 已校验原始系数, factor 不小于二的正量化倍率, minQ, maxQ 预计算商上下界, exact 是否要求精确恢复
+// 返回: int64 量化系数, error 精度或范围错误
+func quantJXRLowValue(value, factor, minQ, maxQ int64, exact bool) (int64, error) {
+	sign := value >> 63
+	mag := (value ^ sign) - sign
+	half := factor >> 1
+	if !exact && mag <= half {
+		return 0, nil
+	}
+	quotient, remainder := mag/factor, mag%factor
+	if exact && remainder != 0 {
+		return 0, fmt.Errorf("%w: JPEG XR quantization precision", ErrUnsupported)
+	}
+	if !exact && (remainder > half || remainder == half && factor&1 == 0 && quotient&1 != 0) {
+		quotient++
+	}
+	result := (quotient ^ sign) - sign
+	if result < minQ || result > maxQ {
+		if exact {
+			return 0, fmt.Errorf("%w: JPEG XR dequantized coefficient range", ErrInvalid)
+		}
+		if result < 0 {
+			result++
+		} else if result > 0 {
+			result--
+		}
+	}
+	return result, nil
+}
+
+// quantJXRLowChecked 在平面布局与系数范围已校验前提下原地量化宏块DC及低通系数
+// 入参: ctx Context, p 已校验平面格式, values 分量步长为16的系数缓冲, dc, lp 逐分量量化参数, longWord 是否使用三十二位范围, exact 是否要求精确恢复
+// 返回: error 精度、范围或取消错误
+func quantJXRLowChecked(ctx context.Context, p *jxrPlane, values []int64, dc, lp []uint8, longWord, exact bool) error {
+	low, high := jxrWordBounds(longWord)
+	checkCancel := p.channels >= 8
+	for index := range p.channels {
+		if checkCancel {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+		}
+		count, shift := 16, uint8(0)
+		if index == 0 {
+			shift = 1
+		} else if p.color == 1 {
+			count = 4
+		} else if p.color == 2 {
+			count = 8
+		}
+		dcFactor := jxrQuantScale(dc[index], p.scaled, shift)
+		lpFactor := jxrQuantScale(lp[index], p.scaled, shift)
+		if dcFactor == 1 && lpFactor == 1 {
+			continue
+		}
+		base := index * 16
+		if dcFactor != 1 {
+			v, err := quantJXRLowValue(values[base], dcFactor, low/dcFactor, high/dcFactor, exact)
+			if err != nil {
+				return err
+			}
+			values[base] = v
+		}
+		if lpFactor == 1 {
+			continue
+		}
+		minQ, maxQ := low/lpFactor, high/lpFactor
+		if !exact && lpFactor&(lpFactor-1) == 0 {
+			sh := uint(bits.TrailingZeros64(uint64(lpFactor)))
+			bias := (lpFactor >> 1) - 1
+			for at := 1; at < count; at++ {
+				value := values[base+at]
+				sign := value >> 63
+				mag := (value ^ sign) - sign
+				q := (mag + bias + ((mag >> sh) & 1)) >> sh
+				res := (q ^ sign) - sign
+				if res > maxQ {
+					res = maxQ
+				}
+				values[base+at] = res
+			}
+			continue
+		}
+		if !exact && uint64(lpFactor) <= 1<<32 {
+			inv := ^uint64(0)/uint64(lpFactor) + 1
+			half := lpFactor >> 1
+			evenMask := int64(1 - lpFactor&1)
+			for at := 1; at < count; at++ {
+				value := values[base+at]
+				sign := value >> 63
+				mag := (value ^ sign) - sign
+				q, _ := bits.Mul64(uint64(mag), inv)
+				quotient := int64(q)
+				rem := mag - quotient*lpFactor
+				quotient += (half - rem - (quotient & evenMask)) >> 63 & 1
+				res := (quotient ^ sign) - sign
+				if res < minQ {
+					res = minQ
+				} else if res > maxQ {
+					res = maxQ
+				}
+				values[base+at] = res
+			}
+			continue
+		}
+		for at := 1; at < count; at++ {
+			v, err := quantJXRLowValue(values[base+at], lpFactor, minQ, maxQ, exact)
+			if err != nil {
+				return err
+			}
+			values[base+at] = v
+		}
+	}
+	return nil
+}
+
+// quantJXRHighChecked 在平面布局与系数范围已校验前提下原地量化各有效块高通残差
+// 入参: ctx Context, p 已校验平面格式, values 分量步长为256的残差缓冲, hp 逐分量量化参数, longWord 是否使用三十二位范围, exact 是否要求精确恢复
+// 返回: error 精度、范围或取消错误
+func quantJXRHighChecked(ctx context.Context, p *jxrPlane, values []int64, hp []uint8, longWord, exact bool) error {
+	low, high := jxrWordBounds(longWord)
+	checkCancel := p.channels >= 8
+	for index := range p.channels {
+		if checkCancel {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+		}
+		factor := jxrQuantScale(hp[index], p.scaled, 1)
+		if factor == 1 {
+			continue
+		}
+		blocks := 16
+		if index != 0 && p.color == 1 {
+			blocks = 4
+		} else if index != 0 && p.color == 2 {
+			blocks = 8
+		}
+		if err := quantJXRHighChannel(values[index*256:(index+1)*256], blocks, factor, low, high, exact); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 // quantJXRHigh 量化各有效块的高通残差，不修改块直流位置或子采样填充位置
 // 入参: ctx Context, p 平面格式, values 分量步长为256的残差缓冲, hp 逐分量量化参数, longWord 是否使用三十二位范围, exact 是否要求精确恢复
 // 返回: error 格式、缓冲、精度、范围或取消错误
@@ -1458,6 +1727,7 @@ func quantJXRHigh(ctx context.Context, p *jxrPlane, values []int64, hp []uint8, 
 	if err := checkJXRWordsContext(ctx, values[:p.channels*256], longWord); err != nil {
 		return err
 	}
+	low, high := jxrWordBounds(longWord)
 	for index := range p.channels {
 		if err := ctx.Err(); err != nil {
 			return err
@@ -1472,15 +1742,8 @@ func quantJXRHigh(ctx context.Context, p *jxrPlane, values []int64, hp []uint8, 
 		} else if index != 0 && p.color == 2 {
 			blocks = 8
 		}
-		for block := range blocks {
-			for at := 1; at < 16; at++ {
-				position := index*256 + block*16 + at
-				value, err := quantJXRValueChecked(values[position], factor, longWord, exact)
-				if err != nil {
-					return err
-				}
-				values[position] = value
-			}
+		if err := quantJXRHighChannel(values[index*256:(index+1)*256], blocks, factor, low, high, exact); err != nil {
+			return err
 		}
 	}
 	return ctx.Err()

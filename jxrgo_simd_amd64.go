@@ -38,6 +38,19 @@ func jxrInverse4Int32AVX2(v *[16]int32)
 //go:noescape
 func jxrInverse4Batch8Int32AVX2(dst, src, dc *int32, limit uint32) bool
 
+// jxrForward4Int32AVX2 使用AVX2指令原地执行单个四乘四块的纯三十二位整数正变换
+// 入参: v 处于安全范围的十六个三十二位样本指针
+//
+//go:noescape
+func jxrForward4Int32AVX2(v *[16]int32)
+
+// jxrForward4Batch8Int32AVX2 使用AVX2八路并发校验并执行八个连续四乘四块的整数正变换
+// 入参: dst 目标系数首元素指针, src 源样本首元素指针, dc 非空时接收八个直流并将目标块首位置零, limit 安全上界偏移
+// 返回: bool 全部八块均在安全范围内并完成写入时为真
+//
+//go:noescape
+func jxrForward4Batch8Int32AVX2(dst, src, dc *int32, limit uint32) bool
+
 // jxrOverlap4x4Int32AVX2 使用AVX2指令原地执行单个四乘四块的纯三十二位重叠后滤波
 // 入参: v 处于安全范围的十六个三十二位输入值指针
 //
@@ -64,6 +77,33 @@ func jxrOverlap4x4BandInt32AVX2(topBase, botBase *int32, strideBytes, startSub, 
 //
 //go:noescape
 func jxrOverlap2x2BandInt32AVX2(top, bot *int32, strideBytes, count int, limit uint32) int
+
+// jxrPrefilter4x4Int32AVX2 使用AVX2指令原地执行单个四乘四块的纯三十二位重叠预滤波
+// 入参: v 处于安全范围的十六个三十二位输入值指针
+//
+//go:noescape
+func jxrPrefilter4x4Int32AVX2(v *[16]int32)
+
+// jxrPrefilter4x4PatchInt32AVX2 使用AVX2指令直接对四个二乘二微块执行安全检测与原地重叠预滤波
+// 入参: s00, s01, s10, s11 四个二乘二微块起始元素指针, limit 安全上界偏移
+// 返回: bool 处于安全范围内并完成原地写入时为真
+//
+//go:noescape
+func jxrPrefilter4x4PatchInt32AVX2(s00, s01, s10, s11 *int32, limit uint32) bool
+
+// jxrPrefilter4x4BandInt32AVX2 使用AVX2单次调用扫完一整行条带的全部安全四乘四重叠预滤波块，遇超界块立即停止返回已完成块数
+// 入参: topBase 上半行首宏块基址指针, botBase 下半行首宏块基址指针, strideBytes 宏块字节步长, startSub 起始子块号, blocksPerMB 每宏块子块数, count 总块数, limit 安全上界偏移
+// 返回: int 已成功完成的重叠块数
+//
+//go:noescape
+func jxrPrefilter4x4BandInt32AVX2(topBase, botBase *int32, strideBytes, startSub, blocksPerMB, count int, limit uint32) int
+
+// jxrPrefilter2x2BandInt32AVX2 使用AVX2四路向量化扫描整行子采样色度二乘二重叠预滤波条带，遇超界块立即停止返回已完成块数
+// 入参: top 上行首宏块指针, bot 下行首宏块指针, strideBytes 宏块字节步长, count 总块数, limit 安全上界偏移
+// 返回: int 已成功完成的色度重叠块数
+//
+//go:noescape
+func jxrPrefilter2x2BandInt32AVX2(top, bot *int32, strideBytes, count int, limit uint32) int
 
 // jxrPackGrayPlanar8AVX2 使用AVX2指令将同宏块相邻两微块共八像素安全打包为单平面无符号十六位样本
 // 入参: src 首微块起始元素指针, dst0 目标平面切片首元素指针, offRound 偏置与舍入之和, high 裁剪上限, scale 右移位数
@@ -147,6 +187,45 @@ func jxrInverse4Batch4Int32(dst, src, dc []int32, longWord bool) bool {
 	return jxrInverse4BatchScalar(dst, src, dc, 4, longWord)
 }
 
+// jxrForward4Int32 执行单个四乘四块的纯三十二位正变换，优先分派至AVX2路径
+// 入参: v 处于安全范围的十六个三十二位样本指针
+func jxrForward4Int32(v *[16]int32) {
+	if jxrUseAVX2 {
+		jxrForward4Int32AVX2(v)
+		return
+	}
+	jxrForward4Int32Scalar(v)
+}
+
+// jxrForward4Batch8Int32 校验并执行八个连续四乘四块的纯三十二位正变换，优先分派至AVX2路径
+// 入参: dst 长度不少于一百二十八的目标切片, src 长度不少于一百二十八的源样本切片, dc 非空时长度不少于八并接收各块直流, longWord 是否使用三十二位范围
+// 返回: bool 全部八块均处于安全范围内并完成写入时为真
+func jxrForward4Batch8Int32(dst, src, dc []int32, longWord bool) bool {
+	_ = dst[127]
+	_ = src[127]
+	var dcPtr *int32
+	if dc != nil {
+		_ = dc[7]
+		dcPtr = &dc[0]
+	}
+	if jxrUseAVX2 {
+		return jxrForward4Batch8Int32AVX2(&dst[0], &src[0], dcPtr, jxrSafeLimitInt32(longWord))
+	}
+	return jxrForward4BatchScalar(dst, src, dc, 8, longWord)
+}
+
+// jxrForward4Batch4Int32 校验并执行四个连续四乘四块的纯三十二位正变换
+// 入参: dst 长度不少于六十四的目标切片, src 长度不少于六十四的源样本切片, dc 非空时长度不少于四并接收各块直流, longWord 是否使用三十二位范围
+// 返回: bool 全部四块均处于安全范围内并完成写入时为真
+func jxrForward4Batch4Int32(dst, src, dc []int32, longWord bool) bool {
+	_ = dst[63]
+	_ = src[63]
+	if dc != nil {
+		_ = dc[3]
+	}
+	return jxrForward4BatchScalar(dst, src, dc, 4, longWord)
+}
+
 // jxrOverlap4x4Int32 执行单个四乘四块的纯三十二位重叠后滤波，优先分派至AVX2路径
 // 入参: v 处于安全范围的十六个三十二位输入值指针
 func jxrOverlap4x4Int32(v *[16]int32) {
@@ -208,6 +287,69 @@ func jxrOverlap2x2BandInt32(top, bot []int32, stride, count int, longWord bool) 
 		return jxrOverlap2x2BandInt32AVX2(&top[0], &bot[0], stride*4, count, jxrSafeLimitInt32(longWord))
 	}
 	return jxrOverlap2x2BandInt32Scalar(top, bot, stride, count, longWord)
+}
+
+// jxrPrefilter4x4Int32 执行单个四乘四块的纯三十二位重叠预滤波，优先分派至AVX2路径
+// 入参: v 处于安全范围的十六个三十二位输入值指针
+func jxrPrefilter4x4Int32(v *[16]int32) {
+	if jxrUseAVX2 {
+		jxrPrefilter4x4Int32AVX2(v)
+		return
+	}
+	jxrPrefilter4x4Int32Scalar(v)
+}
+
+// jxrPrefilter4x4PatchInt32 对四个二乘二微块执行安全检测与纯三十二位原地重叠预滤波，优先分派至AVX2路径
+// 入参: s00, s01, s10, s11 四个长度不少于六的三十二位子块切片, longWord 是否使用三十二位范围
+// 返回: bool 处于安全范围内并完成原地滤波时为真
+func jxrPrefilter4x4PatchInt32(s00, s01, s10, s11 []int32, longWord bool) bool {
+	_ = s00[5]
+	_ = s01[5]
+	_ = s10[5]
+	_ = s11[5]
+	if jxrUseAVX2 {
+		return jxrPrefilter4x4PatchInt32AVX2(&s00[0], &s01[0], &s10[0], &s11[0], jxrSafeLimitInt32(longWord))
+	}
+	return jxrPrefilter4x4PatchInt32Scalar(s00, s01, s10, s11, longWord)
+}
+
+// jxrPrefilter4x4BandInt32 校验首末边界后单次调用AVX2扫完整行四乘四重叠预滤波条带
+// 入参: topBase 上半行首宏块切片, botBase 下半行首宏块切片, stride 宏块步长, startSub 起始子块号, blocksPerMB 每宏块子块数, count 总块数, longWord 是否使用三十二位范围
+// 返回: int 已完成的重叠块数
+func jxrPrefilter4x4BandInt32(topBase, botBase []int32, stride, startSub, blocksPerMB, count int, longWord bool) int {
+	if count <= 0 {
+		return 0
+	}
+	endPos := startSub + count - 1
+	lastMB := endPos / blocksPerMB
+	lastSub := endPos % blocksPerMB
+	lastOff0 := lastMB*stride + lastSub*16 + 2
+	lastOff1 := lastOff0 + 14
+	if lastSub+1 == blocksPerMB {
+		lastOff1 = (lastMB + 1) * stride
+	}
+	maxOff := max(lastOff0, lastOff1) + 5
+	_ = topBase[maxOff]
+	_ = botBase[maxOff]
+	if jxrUseAVX2 {
+		return jxrPrefilter4x4BandInt32AVX2(&topBase[0], &botBase[0], stride*4, startSub, blocksPerMB, count, jxrSafeLimitInt32(longWord))
+	}
+	return jxrPrefilter4x4BandInt32Scalar(topBase, botBase, stride, startSub, blocksPerMB, count, longWord)
+}
+
+// jxrPrefilter2x2BandInt32 校验首末边界后调用AVX2扫完整行子采样色度二乘二重叠预滤波条带
+// 入参: top 上行首宏块切片, bot 下行首宏块切片, stride 宏块步长, count 总块数, longWord 是否使用三十二位范围
+// 返回: int 已完成的色度重叠块数
+func jxrPrefilter2x2BandInt32(top, bot []int32, stride, count int, longWord bool) int {
+	if count <= 0 || stride < 2 {
+		return 0
+	}
+	_ = top[count*stride]
+	_ = bot[count*stride]
+	if jxrUseAVX2 {
+		return jxrPrefilter2x2BandInt32AVX2(&top[0], &bot[0], stride*4, count, jxrSafeLimitInt32(longWord))
+	}
+	return jxrPrefilter2x2BandInt32Scalar(top, bot, stride, count, longWord)
 }
 
 // jxrPackGrayPlanar8 将同宏块相邻两微块共八像素安全打包为单平面无符号十六位样本，优先分派至AVX2路径

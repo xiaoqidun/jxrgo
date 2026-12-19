@@ -34,6 +34,19 @@ func jxrInverse4Batch4Int32NEON(dst, src, dc *int32, limit uint32) bool
 //go:noescape
 func jxrInverse4Batch4Int32UncheckedNEON(dst, src, dc *int32)
 
+// jxrForward4Batch4Int32NEON 使用ARM64 NEON四路并发校验并执行四个连续四乘四块的整数正变换
+// 入参: dst 目标系数首元素指针, src 源样本首元素指针, dc 非空时接收四个直流并将目标块首位置零, limit 安全上界偏移
+// 返回: bool 全部四块均在安全范围内并完成写入时为真
+//
+//go:noescape
+func jxrForward4Batch4Int32NEON(dst, src, dc *int32, limit uint32) bool
+
+// jxrForward4Batch4Int32UncheckedNEON 使用ARM64 NEON对已校验安全的四个连续四乘四块执行整数正变换
+// 入参: dst 目标系数首元素指针, src 源样本首元素指针, dc 非空时接收四个直流并将目标块首位置零
+//
+//go:noescape
+func jxrForward4Batch4Int32UncheckedNEON(dst, src, dc *int32)
+
 // jxrOverlap4x4Int32NEON 使用ARM64 NEON指令原地执行单个四乘四块的纯三十二位重叠后滤波
 // 入参: v 处于安全范围的十六个三十二位输入值指针
 //
@@ -60,6 +73,33 @@ func jxrOverlap4x4BandInt32NEON(topBase, botBase *int32, strideBytes, startSub, 
 //
 //go:noescape
 func jxrOverlap2x2BandInt32NEON(top, bot *int32, strideBytes, count int, limit uint32) int
+
+// jxrPrefilter4x4Int32NEON 使用ARM64 NEON指令原地执行单个四乘四块的纯三十二位重叠预滤波
+// 入参: v 处于安全范围的十六个三十二位输入值指针
+//
+//go:noescape
+func jxrPrefilter4x4Int32NEON(v *[16]int32)
+
+// jxrPrefilter4x4PatchInt32NEON 使用ARM64 NEON指令直接对四个二乘二微块执行安全检测与原地重叠预滤波
+// 入参: s00, s01, s10, s11 四个二乘二微块起始元素指针, limit 安全上界偏移
+// 返回: bool 处于安全范围内并完成原地写入时为真
+//
+//go:noescape
+func jxrPrefilter4x4PatchInt32NEON(s00, s01, s10, s11 *int32, limit uint32) bool
+
+// jxrPrefilter4x4BandInt32NEON 使用ARM64 NEON单次调用扫完一整行条带的全部安全四乘四重叠预滤波块，遇超界块立即停止返回已完成块数
+// 入参: topBase 上半行首宏块基址指针, botBase 下半行首宏块基址指针, strideBytes 宏块字节步长, startSub 起始子块号, blocksPerMB 每宏块子块数, count 总块数, limit 安全上界偏移
+// 返回: int 已成功完成的重叠块数
+//
+//go:noescape
+func jxrPrefilter4x4BandInt32NEON(topBase, botBase *int32, strideBytes, startSub, blocksPerMB, count int, limit uint32) int
+
+// jxrPrefilter2x2BandInt32NEON 使用ARM64 NEON四路向量化扫描整行子采样色度二乘二重叠预滤波条带，遇超界块立即停止返回已完成块数
+// 入参: top 上行首宏块指针, bot 下行首宏块指针, strideBytes 宏块字节步长, count 总块数, limit 安全上界偏移
+// 返回: int 已成功完成的色度重叠块数
+//
+//go:noescape
+func jxrPrefilter2x2BandInt32NEON(top, bot *int32, strideBytes, count int, limit uint32) int
 
 // jxrPackGrayPlanar4NEON 使用ARM64 NEON指令将单个四像素微块安全打包为单平面无符号十六位样本
 // 入参: src 源样本首元素指针, dst 目标平面首元素指针, offRound 偏置与舍入之和, high 裁剪上限, scale 右移位数
@@ -143,6 +183,54 @@ func jxrInverse4Batch4Int32(dst, src, dc []int32, longWord bool) bool {
 	return jxrInverse4Batch4Int32NEON(&dst[0], &src[0], &dc[0], jxrSafeLimitInt32(longWord))
 }
 
+// jxrForward4Int32 执行单个四乘四块的纯三十二位正变换
+// 入参: v 处于安全范围的十六个三十二位样本指针
+func jxrForward4Int32(v *[16]int32) {
+	jxrForward4Int32Scalar(v)
+}
+
+// jxrForward4Batch8Int32 校验并执行八个连续四乘四块的纯三十二位正变换，失败时保持目标与直流未改
+// 入参: dst 长度不少于一百二十八的目标切片, src 长度不少于一百二十八的源样本切片, dc 非空时长度不少于八并接收各块直流, longWord 是否使用三十二位范围
+// 返回: bool 全部八块均处于安全范围内并完成写入时为真
+func jxrForward4Batch8Int32(dst, src, dc []int32, longWord bool) bool {
+	_ = dst[127]
+	_ = src[127]
+	var dc0, dc1 *int32
+	if dc != nil {
+		_ = dc[7]
+		dc0, dc1 = &dc[0], &dc[4]
+	}
+	offset := jxrSafeLimitInt32(longWord)
+	var acc uint32
+	for b := range 8 {
+		s := src[b*16 : b*16+16]
+		acc |= (uint32(s[0]) + offset) | (uint32(s[1]) + offset) | (uint32(s[2]) + offset) | (uint32(s[3]) + offset) |
+			(uint32(s[4]) + offset) | (uint32(s[5]) + offset) | (uint32(s[6]) + offset) | (uint32(s[7]) + offset) |
+			(uint32(s[8]) + offset) | (uint32(s[9]) + offset) | (uint32(s[10]) + offset) | (uint32(s[11]) + offset) |
+			(uint32(s[12]) + offset) | (uint32(s[13]) + offset) | (uint32(s[14]) + offset) | (uint32(s[15]) + offset)
+	}
+	if acc >= offset<<1 {
+		return false
+	}
+	jxrForward4Batch4Int32UncheckedNEON(&dst[0], &src[0], dc0)
+	jxrForward4Batch4Int32UncheckedNEON(&dst[64], &src[64], dc1)
+	return true
+}
+
+// jxrForward4Batch4Int32 校验并执行四个连续四乘四块的纯三十二位正变换，使用ARM64 NEON四路并发
+// 入参: dst 长度不少于六十四的目标切片, src 长度不少于六十四的源样本切片, dc 非空时长度不少于四并接收各块直流, longWord 是否使用三十二位范围
+// 返回: bool 全部四块均处于安全范围内并完成写入时为真
+func jxrForward4Batch4Int32(dst, src, dc []int32, longWord bool) bool {
+	_ = dst[63]
+	_ = src[63]
+	var dcPtr *int32
+	if dc != nil {
+		_ = dc[3]
+		dcPtr = &dc[0]
+	}
+	return jxrForward4Batch4Int32NEON(&dst[0], &src[0], dcPtr, jxrSafeLimitInt32(longWord))
+}
+
 // jxrOverlap4x4Int32 执行单个四乘四块的纯三十二位重叠后滤波，使用ARM64 NEON路径
 // 入参: v 处于安全范围的十六个三十二位输入值指针
 func jxrOverlap4x4Int32(v *[16]int32) {
@@ -191,6 +279,56 @@ func jxrOverlap2x2BandInt32(top, bot []int32, stride, count int, longWord bool) 
 	_ = top[count*stride]
 	_ = bot[count*stride]
 	return jxrOverlap2x2BandInt32NEON(&top[0], &bot[0], stride*4, count, jxrSafeLimitInt32(longWord))
+}
+
+// jxrPrefilter4x4Int32 执行单个四乘四块的纯三十二位重叠预滤波，使用ARM64 NEON路径
+// 入参: v 处于安全范围的十六个三十二位输入值指针
+func jxrPrefilter4x4Int32(v *[16]int32) {
+	jxrPrefilter4x4Int32NEON(v)
+}
+
+// jxrPrefilter4x4PatchInt32 对四个二乘二微块执行安全检测与纯三十二位原地重叠预滤波，使用ARM64 NEON路径
+// 入参: s00, s01, s10, s11 四个长度不少于六的三十二位子块切片, longWord 是否使用三十二位范围
+// 返回: bool 处于安全范围内并完成原地滤波时为真
+func jxrPrefilter4x4PatchInt32(s00, s01, s10, s11 []int32, longWord bool) bool {
+	_ = s00[5]
+	_ = s01[5]
+	_ = s10[5]
+	_ = s11[5]
+	return jxrPrefilter4x4PatchInt32NEON(&s00[0], &s01[0], &s10[0], &s11[0], jxrSafeLimitInt32(longWord))
+}
+
+// jxrPrefilter4x4BandInt32 校验首末边界后单次调用ARM64 NEON扫完整行四乘四重叠预滤波条带
+// 入参: topBase 上半行首宏块切片, botBase 下半行首宏块切片, stride 宏块步长, startSub 起始子块号, blocksPerMB 每宏块子块数, count 总块数, longWord 是否使用三十二位范围
+// 返回: int 已完成的重叠块数
+func jxrPrefilter4x4BandInt32(topBase, botBase []int32, stride, startSub, blocksPerMB, count int, longWord bool) int {
+	if count <= 0 {
+		return 0
+	}
+	endPos := startSub + count - 1
+	lastMB := endPos / blocksPerMB
+	lastSub := endPos % blocksPerMB
+	lastOff0 := lastMB*stride + lastSub*16 + 2
+	lastOff1 := lastOff0 + 14
+	if lastSub+1 == blocksPerMB {
+		lastOff1 = (lastMB + 1) * stride
+	}
+	maxOff := max(lastOff0, lastOff1) + 5
+	_ = topBase[maxOff]
+	_ = botBase[maxOff]
+	return jxrPrefilter4x4BandInt32NEON(&topBase[0], &botBase[0], stride*4, startSub, blocksPerMB, count, jxrSafeLimitInt32(longWord))
+}
+
+// jxrPrefilter2x2BandInt32 校验首末边界后调用ARM64 NEON扫完整行子采样色度二乘二重叠预滤波条带
+// 入参: top 上行首宏块切片, bot 下行首宏块切片, stride 宏块步长, count 总块数, longWord 是否使用三十二位范围
+// 返回: int 已完成的色度重叠块数
+func jxrPrefilter2x2BandInt32(top, bot []int32, stride, count int, longWord bool) int {
+	if count <= 0 || stride < 2 {
+		return 0
+	}
+	_ = top[count*stride]
+	_ = bot[count*stride]
+	return jxrPrefilter2x2BandInt32NEON(&top[0], &bot[0], stride*4, count, jxrSafeLimitInt32(longWord))
 }
 
 // jxrPackGrayPlanar8 将同宏块相邻两微块共八像素安全打包为单平面无符号十六位样本

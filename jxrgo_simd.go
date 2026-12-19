@@ -48,6 +48,24 @@ func jxrSafeBlock16Int32(v *[16]int32, longWord bool) bool {
 	return acc < offset<<1
 }
 
+// jxrSafeValues4Int32 用单次位掩码或汇总判断四个三十二位值是否均处于纯三十二位零溢出快路径安全范围内
+// 入参: a, b, c, d 待检查的四个三十二位值, longWord 是否使用三十二位范围
+// 返回: bool 全部值处于安全范围内时为真
+func jxrSafeValues4Int32(a, b, c, d int32, longWord bool) bool {
+	offset := jxrSafeLimitInt32(longWord)
+	return ((uint32(a) + offset) | (uint32(b) + offset) | (uint32(c) + offset) | (uint32(d) + offset)) < offset<<1
+}
+
+// jxrSafeBlock8Int32 用单次位掩码或汇总判断八个三十二位值是否均处于纯三十二位零溢出快路径安全范围内
+// 入参: v 待检查的八个三十二位系数, longWord 是否使用三十二位范围
+// 返回: bool 全部值处于安全范围内时为真
+func jxrSafeBlock8Int32(v *[8]int32, longWord bool) bool {
+	offset := jxrSafeLimitInt32(longWord)
+	acc := (uint32(v[0]) + offset) | (uint32(v[1]) + offset) | (uint32(v[2]) + offset) | (uint32(v[3]) + offset) |
+		(uint32(v[4]) + offset) | (uint32(v[5]) + offset) | (uint32(v[6]) + offset) | (uint32(v[7]) + offset)
+	return acc < offset<<1
+}
+
 // jxrT2x2FastInt32 执行纯三十二位无校验带舍入量四点整数变换
 // 入参: a, b, c, d 处于安全范围的三十二位输入值, round 零或一的舍入量
 // 返回: int32 四个变换值
@@ -69,6 +87,133 @@ func jxrT2FastInt32(a, b int32) (int32, int32) {
 	a -= (b + 1) >> 1
 	b += a
 	return a, b
+}
+
+// jxrForward2FastInt32 执行纯三十二位无校验两点整数正变换
+// 入参: a, b 处于安全范围的三十二位输入值
+// 返回: int32 两个变换值
+func jxrForward2FastInt32(a, b int32) (int32, int32) {
+	b -= a
+	a += (b + 1) >> 1
+	return a, b
+}
+
+// jxrForward4Int32Scalar 执行纯三十二位标量四乘四整数正变换，原地替换样本为系数
+// 入参: values 处于安全范围的十六个三十二位样本
+func jxrForward4Int32Scalar(values *[16]int32) {
+	v0, v1, v2, v3 := values[0], values[1], values[2], values[3]
+	v4, v5, v6, v7 := values[4], values[5], values[6], values[7]
+	v8, v9, v10, v11 := values[8], values[9], values[10], values[11]
+	v12, v13, v14, v15 := values[12], values[13], values[14], values[15]
+	v0 += v15
+	v3 -= v12
+	t := (v0 - v3) >> 1
+	oldC := v12
+	v12, v15 = t-v15, t-oldC
+	v0 -= v15
+	v3 += v12
+	v5 += v10
+	v6 -= v9
+	t = (v5 - v6) >> 1
+	oldC = v9
+	v9, v10 = t-v10, t-oldC
+	v5 -= v10
+	v6 += v9
+	v1 += v14
+	v2 -= v13
+	t = (v1 - v2) >> 1
+	oldC = v13
+	v13, v14 = t-v14, t-oldC
+	v1 -= v14
+	v2 += v13
+	v4 += v11
+	v7 -= v8
+	t = (v4 - v7) >> 1
+	oldC = v8
+	v8, v11 = t-v11, t-oldC
+	v4 -= v11
+	v7 += v8
+	v0 += v5
+	v1 -= v4
+	t = (v0 - v1 + 1) >> 1
+	oldC = v4
+	v4, v5 = t-v5, t-oldC
+	v0 -= v5
+	v1 += v4
+	v3 -= v6
+	v2 += v7
+	v6 += (v3 + 1) >> 1
+	v7 = ((v2 + 1) >> 1) - v7
+	v3 -= (3*v2 + 4) >> 3
+	v2 += (3*v3 + 4) >> 3
+	v7 -= (3*v6 + 4) >> 3
+	v6 += (3*v7 + 4) >> 3
+	v7 += v3 >> 1
+	v6 -= (v2 + 1) >> 1
+	v3 -= v7
+	v2 += v6
+	v12 -= v9
+	v8 += v13
+	v9 += (v12 + 1) >> 1
+	v13 = ((v8 + 1) >> 1) - v13
+	v12 -= (3*v8 + 4) >> 3
+	v8 += (3*v12 + 4) >> 3
+	v13 -= (3*v9 + 4) >> 3
+	v9 += (3*v13 + 4) >> 3
+	v13 += v12 >> 1
+	v9 -= (v8 + 1) >> 1
+	v12 -= v13
+	v8 += v9
+	v11, v14 = -v11, -v14
+	v15 += v10
+	v14 -= v11
+	t1, t2 := v15>>1, v14>>1
+	v10 -= t1
+	v11 += t2
+	v10 += (v11*3 + 4) >> 3
+	v11 -= (v10*3 + 3) >> 2
+	v10 += (v11*3 + 3) >> 3
+	v11 -= t2
+	v10 += t1
+	v14 += v11
+	v15 -= v10
+	values[0], values[1], values[2], values[3] = v0, v8, v4, v13
+	values[4], values[5], values[6], values[7] = v2, v15, v3, v14
+	values[8], values[9], values[10], values[11] = v1, v12, v5, v9
+	values[12], values[13], values[14], values[15] = v7, v11, v6, v10
+}
+
+// jxrForward4BatchScalar 按批校验并执行count个连续四乘四块的纯三十二位标量正变换，任一块超界时保持目标与直流未改并返回假
+// 入参: dst 目标连续系数切片, src 源连续样本切片, dc 非空时接收各块直流并将目标块首位置零, count 批块数, longWord 是否使用三十二位范围
+// 返回: bool 全部块均在安全范围内并完成写入时为真
+func jxrForward4BatchScalar(dst, src, dc []int32, count int, longWord bool) bool {
+	offset := jxrSafeLimitInt32(longWord)
+	limit2 := offset << 1
+	var acc uint32
+	for b := range count {
+		s := src[b*16 : b*16+16]
+		acc |= (uint32(s[0]) + offset) | (uint32(s[1]) + offset) | (uint32(s[2]) + offset) | (uint32(s[3]) + offset) |
+			(uint32(s[4]) + offset) | (uint32(s[5]) + offset) | (uint32(s[6]) + offset) | (uint32(s[7]) + offset) |
+			(uint32(s[8]) + offset) | (uint32(s[9]) + offset) | (uint32(s[10]) + offset) | (uint32(s[11]) + offset) |
+			(uint32(s[12]) + offset) | (uint32(s[13]) + offset) | (uint32(s[14]) + offset) | (uint32(s[15]) + offset)
+	}
+	if acc >= limit2 {
+		return false
+	}
+	extractDC := len(dc) != 0
+	for b := range count {
+		s := src[b*16 : b*16+16]
+		d := dst[b*16 : b*16+16]
+		var block [16]int32
+		copy(block[:], s)
+		jxrForward4Int32Scalar(&block)
+		if extractDC {
+			dc[b] = block[0]
+			block[0] = 0
+		}
+		copy(d, block[:])
+	}
+	return true
 }
 
 // jxrInverse4Int32Scalar 执行纯三十二位标量四乘四整数逆变换，原地替换系数
@@ -335,6 +480,163 @@ func jxrOverlap4x4BandInt32Scalar(topBase, botBase []int32, stride, startSub, bl
 			off1 = nextMB * stride
 		}
 		if !jxrOverlap4x4PatchInt32Scalar(topBase[off0:off0+6], topBase[off1:off1+6], botBase[off0:off0+6], botBase[off1:off1+6], longWord) {
+			return done
+		}
+		mb, sub = nextMB, nextSub
+	}
+	return count
+}
+
+// jxrPrefilter4x4Int32Scalar 执行纯三十二位标量四乘四重叠预滤波，原地替换输入
+// 入参: v 处于安全范围的十六个三十二位输入值
+func jxrPrefilter4x4Int32Scalar(v *[16]int32) {
+	v0, v1, v2, v3 := v[0], v[1], v[2], v[3]
+	v4, v5, v6, v7 := v[4], v[5], v[6], v[7]
+	v8, v9, v10, v11 := v[8], v[9], v[10], v[11]
+	v12, v13, v14, v15 := v[12], v[13], v[14], v[15]
+	v0 += v15
+	v3 -= v12
+	t1, t2 := v15, v12
+	v12 = ((v0 - v3) >> 1) - t1
+	v15 = t2 + (v3 >> 1)
+	v3 += v12
+	v0 -= (v15*3 + 4) >> 3
+	v1 += v14
+	v2 -= v13
+	t1, t2 = v14, v13
+	v13 = ((v1 - v2) >> 1) - t1
+	v14 = t2 + (v2 >> 1)
+	v2 += v13
+	v1 -= (v14*3 + 4) >> 3
+	v4 += v11
+	v7 -= v8
+	t1, t2 = v11, v8
+	v8 = ((v4 - v7) >> 1) - t1
+	v11 = t2 + (v7 >> 1)
+	v7 += v8
+	v4 -= (v11*3 + 4) >> 3
+	v5 += v10
+	v6 -= v9
+	t1, t2 = v10, v9
+	v9 = ((v5 - v6) >> 1) - t1
+	v10 = t2 + (v6 >> 1)
+	v6 += v9
+	v5 -= (v10*3 + 4) >> 3
+	v15 -= (v0 * 3) >> 4
+	v15 -= v0 >> 7
+	v15 += v0 >> 10
+	v0 -= (v15 * 3) >> 3
+	v15 = (v0 >> 1) - v15
+	v0 -= v15
+	v14 -= (v1 * 3) >> 4
+	v14 -= v1 >> 7
+	v14 += v1 >> 10
+	v1 -= (v14 * 3) >> 3
+	v14 = (v1 >> 1) - v14
+	v1 -= v14
+	v11 -= (v4 * 3) >> 4
+	v11 -= v4 >> 7
+	v11 += v4 >> 10
+	v4 -= (v11 * 3) >> 3
+	v11 = (v4 >> 1) - v11
+	v4 -= v11
+	v10 -= (v5 * 3) >> 4
+	v10 -= v5 >> 7
+	v10 += v5 >> 10
+	v5 -= (v10 * 3) >> 3
+	v10 = (v5 >> 1) - v10
+	v5 -= v10
+	v12 -= (v13 + 1) >> 1
+	v13 += (v12 + 1) >> 1
+	v8 -= (v9 + 1) >> 1
+	v9 += (v8 + 1) >> 1
+	v3 -= (v7 + 1) >> 1
+	v7 += (v3 + 1) >> 1
+	v2 -= (v6 + 1) >> 1
+	v6 += (v2 + 1) >> 1
+	v15 += v10
+	v14 -= v11
+	t1, t2 = v15>>1, v14>>1
+	v10 -= t1
+	v11 += t2
+	v10 += (v11*3 + 4) >> 3
+	v11 -= (v10*3 + 2) >> 2
+	v10 += (v11*3 + 6) >> 3
+	v11 -= t2
+	v10 += t1
+	v14 += v11
+	v15 -= v10
+	v0 += v15
+	v12 -= v3
+	t := (v0 - v12) >> 1
+	oldC := v3
+	v3, v15 = t-v15, t-oldC
+	v0 -= v15
+	v12 += v3
+	v1 += v14
+	v2 -= v13
+	t = (v1 - v2) >> 1
+	oldC = v13
+	v13, v14 = t-v14, t-oldC
+	v1 -= v14
+	v2 += v13
+	v4 += v11
+	v7 -= v8
+	t = (v4 - v7) >> 1
+	oldC = v8
+	v8, v11 = t-v11, t-oldC
+	v4 -= v11
+	v7 += v8
+	v5 += v10
+	v6 -= v9
+	t = (v5 - v6) >> 1
+	oldC = v9
+	v9, v10 = t-v10, t-oldC
+	v5 -= v10
+	v6 += v9
+	v[0], v[1], v[2], v[3] = v0, v1, v2, v3
+	v[4], v[5], v[6], v[7] = v4, v5, v6, v7
+	v[8], v[9], v[10], v[11] = v8, v9, v10, v11
+	v[12], v[13], v[14], v[15] = v12, v13, v14, v15
+}
+
+// jxrPrefilter4x4PatchInt32Scalar 从四个二乘二微块切片执行安全检测与纯三十二位标量重叠预滤波
+// 入参: s00, s01, s10, s11 四个长度不少于六的三十二位子块切片, longWord 是否使用三十二位范围
+// 返回: bool 处于安全范围内并完成原地滤波时为真
+func jxrPrefilter4x4PatchInt32Scalar(s00, s01, s10, s11 []int32, longWord bool) bool {
+	values := [16]int32{
+		s00[0], s00[1], s01[0], s01[1],
+		s00[4], s00[5], s01[4], s01[5],
+		s10[0], s10[1], s11[0], s11[1],
+		s10[4], s10[5], s11[4], s11[5],
+	}
+	if !jxrSafeBlock16Int32(&values, longWord) {
+		return false
+	}
+	jxrPrefilter4x4Int32Scalar(&values)
+	s00[0], s00[1], s00[4], s00[5] = values[0], values[1], values[4], values[5]
+	s01[0], s01[1], s01[4], s01[5] = values[2], values[3], values[6], values[7]
+	s10[0], s10[1], s10[4], s10[5] = values[8], values[9], values[12], values[13]
+	s11[0], s11[1], s11[4], s11[5] = values[10], values[11], values[14], values[15]
+	return true
+}
+
+// jxrPrefilter4x4BandInt32Scalar 标量扫描整行四乘四重叠预滤波条带，遇超界块立即停止并返回已完成块数
+// 入参: topBase 上半行首宏块起始切片, botBase 下半行首宏块起始切片, stride 宏块步长, startSub 起始子块下标, blocksPerMB 每宏块子块数, count 总块数, longWord 是否使用三十二位范围
+// 返回: int 已完成的重叠块数
+func jxrPrefilter4x4BandInt32Scalar(topBase, botBase []int32, stride, startSub, blocksPerMB, count int, longWord bool) int {
+	mb, sub := 0, startSub
+	for done := range count {
+		off0 := mb*stride + sub*16 + 2
+		off1 := off0 + 14
+		nextSub := sub + 1
+		nextMB := mb
+		if nextSub == blocksPerMB {
+			nextSub = 0
+			nextMB = mb + 1
+			off1 = nextMB * stride
+		}
+		if !jxrPrefilter4x4PatchInt32Scalar(topBase[off0:off0+6], topBase[off1:off1+6], botBase[off0:off0+6], botBase[off1:off1+6], longWord) {
 			return done
 		}
 		mb, sub = nextMB, nextSub

@@ -36,6 +36,26 @@ func jxrInverse4Batch4Int32(dst, src, dc []int32, longWord bool) bool {
 	return jxrInverse4BatchScalar(dst, src, dc, 4, longWord)
 }
 
+// jxrForward4Int32 在无SIMD回退平台执行单个四乘四块的纯三十二位标量正变换
+// 入参: v 处于安全范围的十六个三十二位样本指针
+func jxrForward4Int32(v *[16]int32) {
+	jxrForward4Int32Scalar(v)
+}
+
+// jxrForward4Batch8Int32 在无SIMD回退平台校验并执行八个连续四乘四块的纯三十二位标量正变换
+// 入参: dst 目标系数切片, src 源样本切片, dc 非空时接收八个直流并将目标块首位置零, longWord 是否使用三十二位范围
+// 返回: bool 全部八块均处于安全范围内并完成写入时为真
+func jxrForward4Batch8Int32(dst, src, dc []int32, longWord bool) bool {
+	return jxrForward4BatchScalar(dst, src, dc, 8, longWord)
+}
+
+// jxrForward4Batch4Int32 在无SIMD回退平台校验并执行四个连续四乘四块的纯三十二位标量正变换
+// 入参: dst 目标系数切片, src 源样本切片, dc 非空时接收四个直流并将目标块首位置零, longWord 是否使用三十二位范围
+// 返回: bool 全部四块均处于安全范围内并完成写入时为真
+func jxrForward4Batch4Int32(dst, src, dc []int32, longWord bool) bool {
+	return jxrForward4BatchScalar(dst, src, dc, 4, longWord)
+}
+
 // jxrOverlap4x4Int32 在无SIMD回退平台执行单个四乘四块的纯三十二位标量重叠后滤波
 // 入参: v 处于安全范围的十六个三十二位输入值指针
 func jxrOverlap4x4Int32(v *[16]int32) {
@@ -61,6 +81,33 @@ func jxrOverlap4x4BandInt32(topBase, botBase []int32, stride, startSub, blocksPe
 // 返回: int 已完成的色度重叠块数
 func jxrOverlap2x2BandInt32(top, bot []int32, stride, count int, longWord bool) int {
 	return jxrOverlap2x2BandInt32Scalar(top, bot, stride, count, longWord)
+}
+
+// jxrPrefilter4x4Int32 在无SIMD回退平台执行单个四乘四块的纯三十二位标量重叠预滤波
+// 入参: v 处于安全范围的十六个三十二位输入值指针
+func jxrPrefilter4x4Int32(v *[16]int32) {
+	jxrPrefilter4x4Int32Scalar(v)
+}
+
+// jxrPrefilter4x4PatchInt32 在无SIMD回退平台对四个二乘二微块执行安全检测与纯三十二位标量原地重叠预滤波
+// 入参: s00, s01, s10, s11 四个长度不少于六的三十二位子块切片, longWord 是否使用三十二位范围
+// 返回: bool 处于安全范围内并完成原地滤波时为真
+func jxrPrefilter4x4PatchInt32(s00, s01, s10, s11 []int32, longWord bool) bool {
+	return jxrPrefilter4x4PatchInt32Scalar(s00, s01, s10, s11, longWord)
+}
+
+// jxrPrefilter4x4BandInt32 在无SIMD回退平台扫描整行四乘四重叠预滤波条带
+// 入参: topBase 上半行首宏块切片, botBase 下半行首宏块切片, stride 宏块步长, startSub 起始子块号, blocksPerMB 每宏块子块数, count 总块数, longWord 是否使用三十二位范围
+// 返回: int 已完成的重叠块数
+func jxrPrefilter4x4BandInt32(topBase, botBase []int32, stride, startSub, blocksPerMB, count int, longWord bool) int {
+	return jxrPrefilter4x4BandInt32Scalar(topBase, botBase, stride, startSub, blocksPerMB, count, longWord)
+}
+
+// jxrPrefilter2x2BandInt32 在无SIMD回退平台扫描整行子采样色度二乘二重叠预滤波条带
+// 入参: top 上行首宏块切片, bot 下行首宏块切片, stride 宏块步长, count 总块数, longWord 是否使用三十二位范围
+// 返回: int 已完成的色度重叠块数
+func jxrPrefilter2x2BandInt32(top, bot []int32, stride, count int, longWord bool) int {
+	return jxrPrefilter2x2BandInt32Scalar(top, bot, stride, count, longWord)
 }
 
 // jxrPackGrayPlanar8 在无SIMD回退平台将同宏块相邻两微块共八像素安全打包为单平面无符号十六位样本

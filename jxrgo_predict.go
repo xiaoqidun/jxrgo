@@ -636,11 +636,30 @@ func (c *jxrCoefficients) prepareMacroChecked(ctx context.Context, q *jxrTileQua
 	}
 	low, high := c.lowMacro(m.at), c.highMacro(m.at)
 	values := output.workLow
-	for i, v := range low {
-		values[i] = int64(v)
-	}
-	for i, v := range high {
-		output.high[i] = int64(v)
+	if c.longWord {
+		for i, v := range low {
+			values[i] = int64(v)
+		}
+		for i, v := range high {
+			output.high[i] = int64(v)
+		}
+	} else {
+		var lowOv uint32
+		for i, v := range low {
+			lowOv |= uint32(v) + 32768
+			values[i] = int64(v)
+		}
+		if lowOv >= 65536 {
+			return fmt.Errorf("%w: JPEG XR 16-bit coefficient range", ErrInvalid)
+		}
+		var highOv uint32
+		for i, v := range high {
+			highOv |= uint32(v) + 32768
+			output.high[i] = int64(v)
+		}
+		if highOv >= 65536 {
+			return fmt.Errorf("%w: JPEG XR 16-bit coefficient range", ErrInvalid)
+		}
 	}
 	for index := range p.channels {
 		count, blocks := 16, 16
@@ -669,7 +688,7 @@ func (c *jxrCoefficients) prepareMacroChecked(ctx context.Context, q *jxrTileQua
 			}
 		}
 	}
-	if err := quantJXRLow(ctx, p, values, q.dc[:p.channels], q.lp[lpIndex][:p.channels], c.longWord, exact); err != nil {
+	if err := quantJXRLowChecked(ctx, p, values, q.dc[:p.channels], q.lp[lpIndex][:p.channels], c.longWord, exact); err != nil {
 		return err
 	}
 	clear(output.dc)
@@ -731,7 +750,7 @@ func (c *jxrCoefficients) prepareHighpass(ctx context.Context, q *jxrTileQuant, 
 	output.scanMode = mode
 	hp := q.hp[hpIndex]
 	if !p.legacyHighpassPrediction {
-		if err := quantJXRHigh(ctx, p, output.high, hp, c.longWord, exact); err != nil {
+		if err := quantJXRHighChecked(ctx, p, output.high, hp, c.longWord, exact); err != nil {
 			return err
 		}
 		if err := applyJXRHighPredictionChecked(p, output.high, mode, true); err != nil {
@@ -749,7 +768,12 @@ func (c *jxrCoefficients) prepareHighpass(ctx context.Context, q *jxrTileQuant, 
 	if err := applyJXRHighPredictionChecked(p, output.high, mode, true); err != nil {
 		return err
 	}
-	return quantJXRHigh(ctx, p, output.high, hp, c.longWord, exact)
+	if !c.longWord {
+		if err := checkJXRWords(output.high[:p.channels*256], false); err != nil {
+			return err
+		}
+	}
+	return quantJXRHighChecked(ctx, p, output.high, hp, c.longWord, exact)
 }
 
 // checkQuantizedHighResidual 确认参考顺序的残差可在声明的字长内反量化
@@ -759,14 +783,28 @@ func (c *jxrCoefficients) checkQuantizedHighResidual(ctx context.Context, values
 	low, high := jxrWordBounds(c.longWord)
 	for channel := range c.plane.channels {
 		factor := jxrQuantScale(hp[channel], c.plane.scaled, 1)
+		if c.longWord && factor == 1 {
+			continue
+		}
+		seg := values[channel*256 : (channel+1)*256]
+		if !c.longWord && factor == 1 {
+			var ov uint64
+			for _, value := range seg {
+				ov |= uint64(value) + 32768
+			}
+			if ov >= 65536 {
+				return fmt.Errorf("%w: JPEG XR dequantized highpass residual range", ErrInvalid)
+			}
+			continue
+		}
 		minimum, maximum := low/factor, high/factor
-		for _, value := range values[channel*256 : (channel+1)*256] {
+		for _, value := range seg {
 			if value < minimum || value > maximum {
 				return fmt.Errorf("%w: JPEG XR dequantized highpass residual range", ErrInvalid)
 			}
 		}
 	}
-	return ctx.Err()
+	return nil
 }
 
 // prepareLowStorage 首次为实际分量数建立独立残差和临时存储，后续宏块复用且不扩大已有缓冲

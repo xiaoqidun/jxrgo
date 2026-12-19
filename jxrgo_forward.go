@@ -143,7 +143,7 @@ func (c *jxrCoefficients) forwardFirstRegion(ctx context.Context, h *jxrHeader, 
 	return c.forwardFirstRange(ctx, h, region, 0, total)
 }
 
-// forwardFirstRange 对矩形内指定宏块区间执行首级四乘四正变换
+// forwardFirstRange 对矩形内指定宏块区间执行首级四乘四正变换，优先通过SIMD原地批处理消除六十四位拷贝
 // 入参: ctx Context, h 已校验布局, region 宏块坐标矩形, start 起始位置, end 结束位置
 // 返回: error 数值范围或取消错误
 func (c *jxrCoefficients) forwardFirstRange(ctx context.Context, h *jxrHeader, region image.Rectangle, start, end int) error {
@@ -154,7 +154,7 @@ func (c *jxrCoefficients) forwardFirstRange(ctx context.Context, h *jxrHeader, r
 	color := c.plane.color
 	noCancel := ctx == context.Background() || ctx == context.TODO()
 	for position := start; position < end; position++ {
-		if !noCancel {
+		if !noCancel && (position-start)&63 == 0 {
 			if err := ctx.Err(); err != nil {
 				return err
 			}
@@ -170,41 +170,64 @@ func (c *jxrCoefficients) forwardFirstRange(ctx context.Context, h *jxrHeader, r
 			}
 			lowBase := index * 16
 			highBase := index * 256
-			for block := range blocks {
+			block := 0
+			if jxrUseAVX2 {
+				for ; block+8 <= blocks; block += 8 {
+					offset := highBase + block*16
+					if !jxrForward4Batch8Int32(high[offset:offset+128], high[offset:offset+128], low[lowBase+block:lowBase+block+8], longWord) {
+						if err := jxrForwardFirstBlocksFallback(high[offset:], low[lowBase+block:], 8, longWord); err != nil {
+							return err
+						}
+					}
+				}
+			}
+			for ; block+4 <= blocks; block += 4 {
 				offset := highBase + block*16
-				src := high[offset : offset+16]
-				values := [16]int64{
-					int64(src[0]), int64(src[1]), int64(src[2]), int64(src[3]),
-					int64(src[4]), int64(src[5]), int64(src[6]), int64(src[7]),
-					int64(src[8]), int64(src[9]), int64(src[10]), int64(src[11]),
-					int64(src[12]), int64(src[13]), int64(src[14]), int64(src[15]),
-				}
-				if jxrSafeBlock16(&values, longWord) {
-					jxrForward4Fast(&values)
-					low[lowBase+block] = int32(values[0])
-					src[0], src[1], src[2], src[3] = 0, int32(values[1]), int32(values[2]), int32(values[3])
-					src[4], src[5], src[6], src[7] = int32(values[4]), int32(values[5]), int32(values[6]), int32(values[7])
-					src[8], src[9], src[10], src[11] = int32(values[8]), int32(values[9]), int32(values[10]), int32(values[11])
-					src[12], src[13], src[14], src[15] = int32(values[12]), int32(values[13]), int32(values[14]), int32(values[15])
-					continue
-				}
-				if err := checkJXRWords(values[:], longWord); err != nil {
-					return err
-				}
-				check := newJXRArithmetic(longWord)
-				jxrForward4(&values, &check)
-				if err := check.error(); err != nil {
-					return err
-				}
-				low[lowBase+block] = int32(values[0])
-				src[0] = 0
-				for j := 1; j < 16; j++ {
-					src[j] = int32(values[j])
+				if !jxrForward4Batch4Int32(high[offset:offset+64], high[offset:offset+64], low[lowBase+block:lowBase+block+4], longWord) {
+					if err := jxrForwardFirstBlocksFallback(high[offset:], low[lowBase+block:], 4, longWord); err != nil {
+						return err
+					}
 				}
 			}
 		}
 	}
 	return ctx.Err()
+}
+
+// jxrForwardFirstBlocksFallback 在正向首级批处理触发安全边界回退时逐块执行三十二位快路或六十四位精确范围校验
+// 入参: high 源与目标连续高通切片, low 接收块直流的连续低通切片, count 块数, longWord 是否使用三十二位范围
+// 返回: error 数值范围错误
+func jxrForwardFirstBlocksFallback(high, low []int32, count int, longWord bool) error {
+	for b := range count {
+		src := high[b*16 : b*16+16]
+		block := (*[16]int32)(src)
+		if jxrSafeBlock16Int32(block, longWord) {
+			jxrForward4Int32(block)
+			low[b] = block[0]
+			block[0] = 0
+			continue
+		}
+		values := [16]int64{
+			int64(src[0]), int64(src[1]), int64(src[2]), int64(src[3]),
+			int64(src[4]), int64(src[5]), int64(src[6]), int64(src[7]),
+			int64(src[8]), int64(src[9]), int64(src[10]), int64(src[11]),
+			int64(src[12]), int64(src[13]), int64(src[14]), int64(src[15]),
+		}
+		if err := checkJXRWords(values[:], longWord); err != nil {
+			return err
+		}
+		check := newJXRArithmetic(longWord)
+		jxrForward4(&values, &check)
+		if err := check.error(); err != nil {
+			return err
+		}
+		low[b] = int32(values[0])
+		src[0] = 0
+		for j := 1; j < 16; j++ {
+			src[j] = int32(values[j])
+		}
+	}
+	return nil
 }
 
 // forwardSecond 对宏块低通网格执行正变换，按标准色度编码布局组织系数
@@ -231,7 +254,7 @@ func (c *jxrCoefficients) forwardSecondRegion(ctx context.Context, h *jxrHeader,
 	return c.forwardSecondRange(ctx, h, region, 0, total)
 }
 
-// forwardSecondRange 对矩形内指定宏块区间执行二级低通正变换
+// forwardSecondRange 对矩形内指定宏块区间执行二级低通正变换，连续安全块聚合为4/8块SIMD批处理并节流检查取消
 // 入参: ctx Context, h 已校验布局, region 宏块坐标矩形, start 起始位置, end 结束位置
 // 返回: error 数值范围或取消错误
 func (c *jxrCoefficients) forwardSecondRange(ctx context.Context, h *jxrHeader, region image.Rectangle, start, end int) error {
@@ -242,8 +265,89 @@ func (c *jxrCoefficients) forwardSecondRange(ctx context.Context, h *jxrHeader, 
 	color := c.plane.color
 	scaled := c.plane.scaled
 	noCancel := ctx == context.Background() || ctx == context.TODO()
+	if color != 1 && color != 2 && region.Min.X == 0 && width == columns && (jxrUseAVX2 || jxrUseNEON) {
+		baseMB := region.Min.Y * columns
+		needScale := scaled && channels > 1
+		var scratch [128]int32
+		for segStart := start; segStart < end; segStart += 64 {
+			if !noCancel {
+				if err := ctx.Err(); err != nil {
+					return err
+				}
+			}
+			segEnd := min(segStart+64, end)
+			totalBlocks := (segEnd - segStart) * channels
+			segLow := c.low[(baseMB+segStart)*channels*16 : (baseMB+segEnd)*channels*16]
+			b := 0
+			if jxrUseAVX2 {
+				for ; b+8 <= totalBlocks; b += 8 {
+					chunk := segLow[b*16 : b*16+128]
+					if !needScale {
+						if jxrForward4Batch8Int32(chunk, chunk, nil, longWord) {
+							continue
+						}
+					} else {
+						for k := range 8 {
+							blk := (*[16]int32)(chunk[k*16 : k*16+16])
+							dst := (*[16]int32)(scratch[k*16 : k*16+16])
+							if (b+k)%channels != 0 {
+								for j := range 16 {
+									dst[j] = blk[j] >> 1
+								}
+							} else {
+								*dst = *blk
+							}
+						}
+						if jxrForward4Batch8Int32(chunk, scratch[:], nil, longWord) {
+							continue
+						}
+					}
+					for k := range 8 {
+						if err := jxrForwardSecondBlock(chunk[k*16:k*16+16], (b+k)%channels, color, scaled, longWord); err != nil {
+							return err
+						}
+					}
+				}
+			} else if jxrUseNEON {
+				for ; b+4 <= totalBlocks; b += 4 {
+					chunk := segLow[b*16 : b*16+64]
+					if !needScale {
+						if jxrForward4Batch4Int32(chunk, chunk, nil, longWord) {
+							continue
+						}
+					} else {
+						for k := range 4 {
+							blk := (*[16]int32)(chunk[k*16 : k*16+16])
+							dst := (*[16]int32)(scratch[k*16 : k*16+16])
+							if (b+k)%channels != 0 {
+								for j := range 16 {
+									dst[j] = blk[j] >> 1
+								}
+							} else {
+								*dst = *blk
+							}
+						}
+						if jxrForward4Batch4Int32(chunk, scratch[:64], nil, longWord) {
+							continue
+						}
+					}
+					for k := range 4 {
+						if err := jxrForwardSecondBlock(chunk[k*16:k*16+16], (b+k)%channels, color, scaled, longWord); err != nil {
+							return err
+						}
+					}
+				}
+			}
+			for ; b < totalBlocks; b++ {
+				if err := jxrForwardSecondBlock(segLow[b*16:b*16+16], b%channels, color, scaled, longWord); err != nil {
+					return err
+				}
+			}
+		}
+		return ctx.Err()
+	}
 	for position := start; position < end; position++ {
-		if !noCancel {
+		if !noCancel && (position-start)&63 == 0 {
 			if err := ctx.Err(); err != nil {
 				return err
 			}
@@ -251,85 +355,91 @@ func (c *jxrCoefficients) forwardSecondRange(ctx context.Context, h *jxrHeader, 
 		at := (region.Min.Y+position/width)*columns + region.Min.X + position%width
 		low := c.lowMacro(at)
 		for index := range channels {
-			src := low[index*16 : index*16+16]
-			count := 16
-			if index != 0 && color == 1 {
-				count = 4
-			} else if index != 0 && color == 2 {
-				count = 8
-			}
-			if count == 4 {
-				v0, v1, v2, v3 := int64(src[0]), int64(src[1]), int64(src[2]), int64(src[3])
-				if jxrSafeValues4(v0, v1, v2, v3, longWord) {
-					if index != 0 && scaled {
-						v0, v1, v2, v3 = v0>>1, v1>>1, v2>>1, v3>>1
-					}
-					v0, v1, v2, v3 = jxrT2x2Fast(v0, v2, v1, v3, 0)
-					src[0], src[1], src[2], src[3] = int32(v0), int32(v1), int32(v2), int32(v3)
-					continue
-				}
-			} else {
-				var values [16]int64
-				for j := range count {
-					values[j] = int64(src[j])
-				}
-				if jxrSafeBlock16(&values, longWord) {
-					if index != 0 && scaled {
-						for j := range count {
-							values[j] >>= 1
-						}
-					}
-					if count == 8 {
-						values[4], values[6], values[5], values[7] = jxrT2x2Fast(values[4], values[5], values[6], values[7], 0)
-						values[0], values[1], values[2], values[3] = jxrT2x2Fast(values[0], values[2], values[1], values[3], 0)
-						values[0], values[4] = jxrForward2Fast(values[0], values[4])
-						for j := range 8 {
-							src[j] = int32(values[j])
-						}
-					} else {
-						jxrForward4Fast(&values)
-						src[0], src[1], src[2], src[3] = int32(values[0]), int32(values[1]), int32(values[2]), int32(values[3])
-						src[4], src[5], src[6], src[7] = int32(values[4]), int32(values[5]), int32(values[6]), int32(values[7])
-						src[8], src[9], src[10], src[11] = int32(values[8]), int32(values[9]), int32(values[10]), int32(values[11])
-						src[12], src[13], src[14], src[15] = int32(values[12]), int32(values[13]), int32(values[14]), int32(values[15])
-					}
-					continue
-				}
-			}
-			var values [16]int64
-			for j := range count {
-				values[j] = int64(src[j])
-			}
-			if err := checkJXRWords(values[:count], longWord); err != nil {
+			if err := jxrForwardSecondBlock(low[index*16:index*16+16], index, color, scaled, longWord); err != nil {
 				return err
-			}
-			if index != 0 && scaled {
-				for j := range count {
-					values[j] >>= 1
-				}
-			}
-			check := newJXRArithmetic(longWord)
-			if count == 4 {
-				values[1], values[2] = values[2], values[1]
-				values[0], values[1], values[2], values[3] = jxrT2x2(values[0], values[1], values[2], values[3], 0, &check)
-			} else if count == 8 {
-				values[5], values[6] = values[6], values[5]
-				values[4], values[6], values[5], values[7] = jxrT2x2(values[4], values[6], values[5], values[7], 0, &check)
-				values[1], values[2] = values[2], values[1]
-				values[0], values[1], values[2], values[3] = jxrT2x2(values[0], values[1], values[2], values[3], 0, &check)
-				values[0], values[4] = jxrForward2(values[0], values[4], &check)
-			} else {
-				jxrForward4(&values, &check)
-			}
-			if err := check.error(); err != nil {
-				return err
-			}
-			for j := range count {
-				src[j] = int32(values[j])
 			}
 		}
 	}
 	return ctx.Err()
+}
+
+// jxrForwardSecondBlock 原地执行单个通道块的二级低通正变换，安全范围内走三十二位快路，超界回退六十四位精确校验路径
+// 入参: src 长度十六的低通切片, index 通道下标, color 内部颜色格式, scaled 是否存在色度缩放, longWord 是否使用三十二位范围
+// 返回: error 数值范围错误
+func jxrForwardSecondBlock(src []int32, index int, color uint8, scaled, longWord bool) error {
+	count := 16
+	if index != 0 && color == 1 {
+		count = 4
+	} else if index != 0 && color == 2 {
+		count = 8
+	}
+	if count == 4 {
+		v0, v1, v2, v3 := src[0], src[1], src[2], src[3]
+		if jxrSafeValues4Int32(v0, v1, v2, v3, longWord) {
+			if index != 0 && scaled {
+				v0, v1, v2, v3 = v0>>1, v1>>1, v2>>1, v3>>1
+			}
+			v0, v1, v2, v3 = jxrT2x2FastInt32(v0, v2, v1, v3, 0)
+			src[0], src[1], src[2], src[3] = v0, v1, v2, v3
+			return nil
+		}
+	} else if count == 8 {
+		block8 := (*[8]int32)(src)
+		if jxrSafeBlock8Int32(block8, longWord) {
+			if index != 0 && scaled {
+				for j := range 8 {
+					block8[j] >>= 1
+				}
+			}
+			block8[4], block8[6], block8[5], block8[7] = jxrT2x2FastInt32(block8[4], block8[5], block8[6], block8[7], 0)
+			block8[0], block8[1], block8[2], block8[3] = jxrT2x2FastInt32(block8[0], block8[2], block8[1], block8[3], 0)
+			block8[0], block8[4] = jxrForward2FastInt32(block8[0], block8[4])
+			return nil
+		}
+	} else {
+		block := (*[16]int32)(src)
+		if jxrSafeBlock16Int32(block, longWord) {
+			if index != 0 && scaled {
+				for j := range 16 {
+					block[j] >>= 1
+				}
+			}
+			jxrForward4Int32(block)
+			return nil
+		}
+	}
+	var values [16]int64
+	for j := range count {
+		values[j] = int64(src[j])
+	}
+	if err := checkJXRWords(values[:count], longWord); err != nil {
+		return err
+	}
+	if index != 0 && scaled {
+		for j := range count {
+			values[j] >>= 1
+		}
+	}
+	check := newJXRArithmetic(longWord)
+	if count == 4 {
+		values[1], values[2] = values[2], values[1]
+		values[0], values[1], values[2], values[3] = jxrT2x2(values[0], values[1], values[2], values[3], 0, &check)
+	} else if count == 8 {
+		values[5], values[6] = values[6], values[5]
+		values[4], values[6], values[5], values[7] = jxrT2x2(values[4], values[6], values[5], values[7], 0, &check)
+		values[1], values[2] = values[2], values[1]
+		values[0], values[1], values[2], values[3] = jxrT2x2(values[0], values[1], values[2], values[3], 0, &check)
+		values[0], values[4] = jxrForward2(values[0], values[4], &check)
+	} else {
+		jxrForward4(&values, &check)
+	}
+	if err := check.error(); err != nil {
+		return err
+	}
+	for j := range count {
+		src[j] = int32(values[j])
+	}
+	return nil
 }
 
 // loadSamplesWindow 按图像头或显式样本窗将原生图像反映射到编码网格并以边缘样本填充窗口外区域

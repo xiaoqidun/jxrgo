@@ -15,6 +15,7 @@
 package jxrgo
 
 import (
+	"encoding/binary"
 	"fmt"
 	"math/bits"
 )
@@ -124,12 +125,30 @@ var jxrRunCombinedCode = jxrMakeRunWriteTable()
 // jxrAbsCodeTable 保存双表六位前缀索引的系数绝对值解码表
 var jxrAbsCodeTable = jxrMakeAbsCodeTable()
 
+// jxrAbsWriteTable 保存双表二至十七非逃逸绝对值的合并编码与判别增量查表
+var jxrAbsWriteTable = jxrMakeAbsWriteTable()
+
 // jxrAbsCode 保存绝对值六位前缀查表项的基值、位长、细化位数及判别增量
 type jxrAbsCode struct {
 	base  uint8
 	used  uint8
 	extra uint8
 	delta int8
+}
+
+// jxrAbsWriteCode 保存非逃逸绝对值的合并码字、总位数及判别增量
+type jxrAbsWriteCode struct {
+	value uint16
+	bits  uint8
+	delta int8
+}
+
+// jxrFastBits 保存单块或单通道快速位写入期间的六十四位局部累加寄存器与缓冲视图
+type jxrFastBits struct {
+	buf     []byte
+	bytePos uint64
+	acc     uint64
+	used    uint
 }
 
 // jxrPairVLC 保存双编码表选择及累积判别值
@@ -549,6 +568,98 @@ func writeJXRDCValue(b *jxrBitWriter, level *jxrPairVLC, modelBits uint8, value 
 	}
 }
 
+// jxrMakeAbsWriteTable 预计算二至十七非逃逸绝对值的合并编码与判别增量查找表
+// 返回: [2][18]jxrAbsWriteCode 双表合并编码查表
+func jxrMakeAbsWriteTable() [2][18]jxrAbsWriteCode {
+	var table [2][18]jxrAbsWriteCode
+	for t := range 2 {
+		for at := range 6 {
+			prefix := jxrAbsoluteWriteCode[t][at]
+			extraBits := jxrLevelBits[at]
+			delta := int8(0)
+			if at == 0 {
+				delta = 1
+			} else if at > 1 {
+				delta = -1
+			}
+			span := 1 << extraBits
+			for off := range span {
+				val := int(jxrLevelBase[at]) + off
+				table[t][val] = jxrAbsWriteCode{
+					value: uint16(prefix.value)<<extraBits | uint16(off),
+					bits:  prefix.bits + extraBits,
+					delta: delta,
+				}
+			}
+		}
+	}
+	return table
+}
+
+// beginJXRFastBits 在剩余已分配容量及字节预算满足最坏需求时启动六十四位局部寄存器写位缓冲
+// 入参: b 位写入器, maxBytes 本次批量写入的最坏字节上限
+// 返回: jxrFastBits 局部写位寄存器, bool 是否满足快路径条件
+func beginJXRFastBits(b *jxrBitWriter, maxBytes uint64) (jxrFastBits, bool) {
+	if b.err != nil {
+		return jxrFastBits{}, false
+	}
+	pos := b.bit
+	if pos > ^uint64(0)-maxBytes*8-64 {
+		return jxrFastBits{}, false
+	}
+	bytePos := pos >> 3
+	if bytePos+maxBytes+4 > uint64(cap(b.data)) || bytePos+maxBytes > b.maxBytes {
+		return jxrFastBits{}, false
+	}
+	if !b.noCancel {
+		if b.checks < 4 || b.checks&255 == 0 {
+			if err := b.ctx.Err(); err != nil {
+				b.err = err
+				return jxrFastBits{}, false
+			}
+		}
+		b.checks++
+	}
+	shift := uint(pos & 7)
+	buf := b.data[:cap(b.data)]
+	var acc uint64
+	if shift != 0 {
+		acc = uint64(buf[bytePos]) >> (8 - shift)
+	}
+	return jxrFastBits{buf: buf, bytePos: bytePos, acc: acc, used: shift}, true
+}
+
+// put 将不超过三十二位的无符号码值压入局部六十四位寄存器，满三十二位即大端写出四字节
+// 入参: val 字段值, n 字段位数
+func (f *jxrFastBits) put(val uint32, n uint) {
+	f.acc = f.acc<<n | uint64(val)
+	f.used += n
+	if f.used >= 32 {
+		f.used -= 32
+		binary.BigEndian.PutUint32(f.buf[f.bytePos:], uint32(f.acc>>f.used))
+		f.bytePos += 4
+		f.acc &= uint64(1)<<f.used - 1
+	}
+}
+
+// commit 将局部寄存器中的残余位按高位优先写回位写入器并同步切片长度与位偏移
+// 入参: b 目标位写入器
+func (f *jxrFastBits) commit(b *jxrBitWriter) {
+	for f.used >= 8 {
+		f.used -= 8
+		f.buf[f.bytePos] = byte(f.acc >> f.used)
+		f.bytePos++
+	}
+	if f.used != 0 {
+		f.buf[f.bytePos] = byte(f.acc << (8 - f.used))
+		b.data = f.buf[:f.bytePos+1]
+		b.bit = f.bytePos*8 + uint64(f.used)
+	} else {
+		b.data = f.buf[:f.bytePos]
+		b.bit = f.bytePos * 8
+	}
+}
+
 // writeAbsolute 写入标准绝对值前缀、逃逸长度及细化位，再累计编码表判别值
 // 入参: b 位写入器, value 不小于2的绝对值
 func (v *jxrPairVLC) writeAbsolute(b *jxrBitWriter, value int64) {
@@ -563,38 +674,50 @@ func (v *jxrPairVLC) writeAbsolute(b *jxrBitWriter, value int64) {
 		b.err = fmt.Errorf("%w: JPEG XR absolute level escape range", ErrUnsupported)
 		return
 	}
-	index := uint8(6)
-	for at := range 6 {
-		if value >= jxrLevelBase[at] && value-jxrLevelBase[at] < int64(1)<<jxrLevelBits[at] {
-			index = uint8(at)
-			break
+	if value < 18 {
+		entry := jxrAbsWriteTable[v.table][value]
+		b.write(uint32(entry.value), uint(entry.bits))
+		if b.err == nil {
+			v.discriminant += int(entry.delta)
 		}
+		return
 	}
-	writeJXRVLC(b, &jxrAbsoluteWriteCode[v.table], index)
-	if index < 6 {
-		b.write(uint32(value-jxrLevelBase[index]), uint(jxrLevelBits[index]))
+	writeJXRVLC(b, &jxrAbsoluteWriteCode[v.table], 6)
+	width := uint(bits.Len64(uint64(value-2)) - 1)
+	if width < 19 {
+		b.write(uint32(width-4), 4)
+	} else if width < 22 {
+		b.write(uint32(15<<2|(width-19)), 6)
 	} else {
-		width := uint(bits.Len64(uint64(value-2)) - 1)
-		if width < 19 {
-			b.write(uint32(width-4), 4)
-		} else {
-			b.write(15, 4)
-			if width < 22 {
-				b.write(uint32(width-19), 2)
-			} else {
-				b.write(3, 2)
-				b.write(uint32(width-22), 3)
-			}
-		}
-		b.write(uint32(value-2-(int64(1)<<width)), width)
+		b.write(uint32(15<<5|3<<3|(width-22)), 9)
 	}
+	b.write(uint32(value-2-(int64(1)<<width)), width)
 	if b.err == nil {
-		if index == 0 {
-			v.discriminant++
-		} else if index > 1 {
-			v.discriminant--
-		}
+		v.discriminant--
 	}
+}
+
+// writeAbsoluteFast 在六十四位局部写位寄存器上快速写入已校验的绝对值并更新判别值
+// 入参: f 局部写位寄存器, value 处于二至二的三十次方加一范围内的绝对值
+func (v *jxrPairVLC) writeAbsoluteFast(f *jxrFastBits, value int64) {
+	if value < 18 {
+		entry := jxrAbsWriteTable[v.table][value]
+		f.put(uint32(entry.value), uint(entry.bits))
+		v.discriminant += int(entry.delta)
+		return
+	}
+	code := jxrAbsoluteWriteCode[v.table][6]
+	f.put(uint32(code.value), uint(code.bits))
+	width := uint(bits.Len64(uint64(value-2)) - 1)
+	if width < 19 {
+		f.put(uint32(width-4), 4)
+	} else if width < 22 {
+		f.put(uint32(15<<2|(width-19)), 6)
+	} else {
+		f.put(uint32(15<<5|3<<3|(width-22)), 9)
+	}
+	f.put(uint32(value-2-(int64(1)<<width)), width)
+	v.discriminant--
 }
 
 // writeJXRQPIndex 写入非零标志及量化索引细化字段，不生成保留索引值
@@ -898,13 +1021,14 @@ func (c *jxrLP) writeResidualChecked(b *jxrBitWriter, p *jxrPlane, values [][16]
 			b.flag(flags[n])
 		}
 	}
+	var runs [15]jxrRunValue
+	fastBlockOK := c.block.valid()
 	for n := range planes {
 		group := 0
 		if n != 0 {
 			group = 1
 		}
 		modelBits := c.model.bits[group]
-		var runs [15]jxrRunValue
 		count, run, start := 0, uint8(0), 1
 		if n != 0 && subsampled {
 			limit, transpose, offset := 14, 1, 0
@@ -915,12 +1039,10 @@ func (c *jxrLP) writeResidualChecked(b *jxrBitWriter, p *jxrPlane, values [][16]
 			for k := range limit {
 				at := jxrLPTranspose[transpose][jxrLPChromaRemap[(k>>1)+offset]]
 				value := values[(k&1)+1][at]
-				coarse := jxrAbs(value) >> modelBits
+				sign := value >> 63
+				coarse := ((value ^ sign) - sign) >> modelBits
 				if coarse != 0 {
-					if value < 0 {
-						coarse = -coarse
-					}
-					runs[count] = jxrRunValue{run: run, value: coarse}
+					runs[count] = jxrRunValue{run: run, value: (coarse ^ sign) - sign}
 					count++
 					run = 0
 				} else {
@@ -928,12 +1050,80 @@ func (c *jxrLP) writeResidualChecked(b *jxrBitWriter, p *jxrPlane, values [][16]
 				}
 			}
 		} else {
-			runs, count = c.scan.gather(values[n][:], modelBits)
+			count = c.scan.gatherInto(values[n][:], modelBits, &runs)
+		}
+		mean[group] += count
+		if fastBlockOK && modelBits <= 15 {
+			if fb, ok := beginJXRFastBits(b, 148); ok {
+				if count != 0 {
+					c.block.writeFast(&fb, n != 0, start, runs[:count])
+				}
+				if modelBits != 0 {
+					acc, used, bytePos, buf := fb.acc, fb.used, fb.bytePos, fb.buf
+					refMask := int64(1)<<modelBits - 1
+					thresh := int64(1) << modelBits
+					rem := uint(modelBits)
+					if n != 0 && subsampled {
+						limit, transpose := 8, 1
+						if p.color == 1 {
+							limit, transpose = 4, 2
+						}
+						for k := 1; k < limit; k++ {
+							at := jxrLPTranspose[transpose][k]
+							for ch := 1; ch <= 2; ch++ {
+								value := values[ch][at]
+								sign := value >> 63
+								mag := (value ^ sign) - sign
+								ref := uint64(mag & refMask)
+								if mag != 0 && mag < thresh {
+									acc = acc<<(rem+1) | ref<<1 | uint64(sign&1)
+									used += rem + 1
+								} else {
+									acc = acc<<rem | ref
+									used += rem
+								}
+								if used >= 32 {
+									used -= 32
+									binary.BigEndian.PutUint32(buf[bytePos:], uint32(acc>>used))
+									bytePos += 4
+									acc &= uint64(1)<<used - 1
+								}
+							}
+						}
+					} else {
+						src := &values[n]
+						for k := 1; k < 16; k++ {
+							value := src[jxrLPTranspose[0][k]]
+							sign := value >> 63
+							mag := (value ^ sign) - sign
+							ref := uint64(mag & refMask)
+							if mag != 0 && mag < thresh {
+								acc = acc<<(rem+1) | ref<<1 | uint64(sign&1)
+								used += rem + 1
+							} else {
+								acc = acc<<rem | ref
+								used += rem
+							}
+							if used >= 32 {
+								used -= 32
+								binary.BigEndian.PutUint32(buf[bytePos:], uint32(acc>>used))
+								bytePos += 4
+								acc &= uint64(1)<<used - 1
+							}
+						}
+					}
+					fb.acc, fb.used, fb.bytePos = acc, used, bytePos
+				}
+				fb.commit(b)
+				continue
+			}
+			if b.err != nil {
+				return mean
+			}
 		}
 		if count != 0 {
 			c.block.write(b, n != 0, start, runs[:count])
 		}
-		mean[group] += count
 		if modelBits != 0 {
 			if n != 0 && subsampled {
 				limit, transpose := 8, 1
@@ -1287,28 +1477,28 @@ func refineJXRHigh(b *jxrBits, p *jxrPlane, bits [2]uint8, trim uint8, values []
 // 入参: b 位写入器, p 已校验平面格式, pattern 已校验逐分量非零块标志, control 扫描及空间模式控制, values 完整高通残差, exact 是否拒绝细化位截断造成的精度损失
 // 返回: [2]uint8 当前宏块的亮度及其他分量细化位数，错误保存在写入器中
 func (c *jxrHP) writeChecked(b *jxrBitWriter, p *jxrPlane, pattern []uint16, control jxrHPControl, values []int64, exact bool) [2]uint8 {
-	bits := c.model.bits
+	modelBits := c.model.bits
 	if b.err != nil {
-		return bits
+		return modelBits
 	}
 	trim := control.trim
 	if p.bands != 0 {
 		trim = 15
 	}
-	if exact && trim != 0 && (control.spatial || p.bands != 0) && (bits[0] != 0 || bits[1] != 0) {
+	if exact && trim != 0 && (control.spatial || p.bands != 0) && (modelBits[0] != 0 || modelBits[1] != 0) {
 		for n := range p.channels {
 			group := 0
 			if n != 0 {
 				group = 1
 			}
-			mask := int64(1)<<min(bits[group], trim) - 1
+			mask := int64(1)<<min(modelBits[group], trim) - 1
 			if mask == 0 {
 				continue
 			}
 			for _, value := range values[n*256 : (n+1)*256] {
 				if value&mask != 0 {
 					b.err = fmt.Errorf("%w: JPEG XR omitted highpass refinement precision", ErrUnsupported)
-					return bits
+					return modelBits
 				}
 			}
 		}
@@ -1323,6 +1513,8 @@ func (c *jxrHP) writeChecked(b *jxrBitWriter, p *jxrPlane, pattern []uint16, con
 	}
 	scan := &c.scan[direction]
 	var mean [2]int
+	var runs [15]jxrRunValue
+	fastBlockOK := c.block.valid()
 	for n := range p.channels {
 		group, blocks := 0, 16
 		if n != 0 {
@@ -1333,15 +1525,73 @@ func (c *jxrHP) writeChecked(b *jxrBitWriter, p *jxrPlane, pattern []uint16, con
 				blocks = 8
 			}
 		}
-		width := bits[group]
+		width := modelBits[group]
 		chBase := n * 256
 		pat := pattern[n]
 		writeFlex := control.spatial && width > trim
 		remaining := uint(0)
 		refMask := int64(0)
+		flexBytes := uint64(0)
+		thresh := int64(1) << width
 		if writeFlex {
 			remaining = uint(width - trim)
-			refMask = int64(1)<<width - 1
+			refMask = thresh - 1
+			flexBytes = uint64((15*(remaining+1) + 7) >> 3)
+		}
+		if fastBlockOK {
+			nzBlocks := uint64(bits.OnesCount16(pat))
+			chMaxBytes := nzBlocks*112 + uint64(blocks)*flexBytes + 1
+			if chMaxBytes == 1 {
+				continue
+			}
+			if fb, ok := beginJXRFastBits(b, chMaxBytes); ok {
+				for block := range blocks {
+					mapped := block
+					if blocks == 16 {
+						mapped = int(jxrHPBlockOrder[block])
+					}
+					coefficients := values[chBase+mapped*16 : chBase+mapped*16+16]
+					if pat>>block&1 != 0 {
+						count := scan.gatherInto(coefficients, width, &runs)
+						if count == 0 {
+							fb.commit(b)
+							c.block.write(b, n != 0, 1, runs[:0])
+							return modelBits
+						}
+						c.block.writeFast(&fb, n != 0, 1, runs[:count])
+						mean[group] += count
+					}
+					if writeFlex {
+						_ = coefficients[15]
+						acc, used, bytePos, buf := fb.acc, fb.used, fb.bytePos, fb.buf
+						for k := 1; k < 16; k++ {
+							value := coefficients[jxrLPTranspose[0][k]]
+							sign := value >> 63
+							mag := (value ^ sign) - sign
+							ref := uint64((mag & refMask) >> trim)
+							if mag < thresh && ref != 0 {
+								acc = acc<<(remaining+1) | ref<<1 | uint64(sign&1)
+								used += remaining + 1
+							} else {
+								acc = acc<<remaining | ref
+								used += remaining
+							}
+							if used >= 32 {
+								used -= 32
+								binary.BigEndian.PutUint32(buf[bytePos:], uint32(acc>>used))
+								bytePos += 4
+								acc &= uint64(1)<<used - 1
+							}
+						}
+						fb.acc, fb.used, fb.bytePos = acc, used, bytePos
+					}
+				}
+				fb.commit(b)
+				continue
+			}
+			if b.err != nil {
+				return modelBits
+			}
 		}
 		for block := range blocks {
 			mapped := block
@@ -1349,8 +1599,53 @@ func (c *jxrHP) writeChecked(b *jxrBitWriter, p *jxrPlane, pattern []uint16, con
 				mapped = int(jxrHPBlockOrder[block])
 			}
 			coefficients := values[chBase+mapped*16 : chBase+mapped*16+16]
-			if pat>>block&1 != 0 {
-				runs, count := scan.gather(coefficients, width)
+			hasNZ := pat>>block&1 != 0
+			if !hasNZ && !writeFlex {
+				continue
+			}
+			count := 0
+			if hasNZ {
+				count = scan.gatherInto(coefficients, width, &runs)
+			}
+			if fastBlockOK && (!hasNZ || count > 0) {
+				blkMaxBytes := uint64(count)*8 + flexBytes + 1
+				if fb, ok := beginJXRFastBits(b, blkMaxBytes); ok {
+					if hasNZ {
+						c.block.writeFast(&fb, n != 0, 1, runs[:count])
+						mean[group] += count
+					}
+					if writeFlex {
+						_ = coefficients[15]
+						acc, used, bytePos, buf := fb.acc, fb.used, fb.bytePos, fb.buf
+						for k := 1; k < 16; k++ {
+							value := coefficients[jxrLPTranspose[0][k]]
+							sign := value >> 63
+							mag := (value ^ sign) - sign
+							ref := uint64((mag & refMask) >> trim)
+							if mag < thresh && ref != 0 {
+								acc = acc<<(remaining+1) | ref<<1 | uint64(sign&1)
+								used += remaining + 1
+							} else {
+								acc = acc<<remaining | ref
+								used += remaining
+							}
+							if used >= 32 {
+								used -= 32
+								binary.BigEndian.PutUint32(buf[bytePos:], uint32(acc>>used))
+								bytePos += 4
+								acc &= uint64(1)<<used - 1
+							}
+						}
+						fb.acc, fb.used, fb.bytePos = acc, used, bytePos
+					}
+					fb.commit(b)
+					continue
+				}
+				if b.err != nil {
+					return modelBits
+				}
+			}
+			if hasNZ {
 				c.block.write(b, n != 0, 1, runs[:count])
 				mean[group] += count
 			}
@@ -1369,7 +1664,7 @@ func (c *jxrHP) writeChecked(b *jxrBitWriter, p *jxrPlane, pattern []uint16, con
 				}
 			}
 			if b.err != nil {
-				return bits
+				return modelBits
 			}
 		}
 	}
@@ -1378,7 +1673,7 @@ func (c *jxrHP) writeChecked(b *jxrBitWriter, p *jxrPlane, pattern []uint16, con
 		c.block.adapt()
 		c.cbp.adapt()
 	}
-	return bits
+	return modelBits
 }
 
 // makeJXRHighPattern 按当前细化位数生成层次扫描顺序的非零块标志，并校验系数布局与数值范围
@@ -1426,6 +1721,63 @@ func makeJXRHighPattern(p *jxrPlane, values []int64, widths [2]uint8, pattern []
 				}
 				continue
 			}
+			if blockValues[0] != 0 {
+				return fmt.Errorf("%w: JPEG XR highpass output reserved coefficient", ErrInvalid)
+			}
+			if width == 0 {
+				for k := 1; k < 16; k++ {
+					value := blockValues[k]
+					if value == 0 {
+						continue
+					}
+					magnitude := value
+					if magnitude < 0 {
+						magnitude = -magnitude
+					}
+					if magnitude > 1<<30+1 {
+						return fmt.Errorf("%w: JPEG XR highpass absolute level escape range", ErrUnsupported)
+					}
+					pat |= 1 << block
+				}
+				continue
+			}
+			for k := 1; k < 16; k++ {
+				value := blockValues[k]
+				if value >= threshold || value <= -threshold {
+					pat |= 1 << block
+					break
+				}
+			}
+		}
+		pattern[n] = pat
+	}
+	return nil
+}
+
+// makeJXRHighPatternChecked 在平面布局与三十二位残差范围已由准备阶段校验前提下生成非零块标志，保留块首零位与逃逸上限检查
+// 入参: p 已校验平面格式, values 已校验完整高通残差, widths 亮度及其他分量细化位数, pattern 调用方提供的逐分量标志缓冲
+// 返回: error 保留位或逃逸范围错误
+func makeJXRHighPatternChecked(p *jxrPlane, values []int64, widths [2]uint8, pattern []uint16) error {
+	for n := range p.channels {
+		group, blocks := 0, 16
+		if n != 0 {
+			group = 1
+			if p.color == 1 {
+				blocks = 4
+			} else if p.color == 2 {
+				blocks = 8
+			}
+		}
+		width := widths[group]
+		threshold := int64(1) << width
+		chValues := values[n*256 : (n+1)*256]
+		var pat uint16
+		for block := range blocks {
+			mapped := block
+			if blocks == 16 {
+				mapped = int(jxrHPBlockOrder[block])
+			}
+			blockValues := chValues[mapped*16 : mapped*16+16]
 			if blockValues[0] != 0 {
 				return fmt.Errorf("%w: JPEG XR highpass output reserved coefficient", ErrInvalid)
 			}
@@ -2468,6 +2820,152 @@ func jxrMakeRunWriteTable() [15][15]jxrWriteCode {
 		}
 	}
 	return table
+}
+
+// valid 检查块级自适应编码器全部内部表索引是否处于合法状态
+// 返回: bool 全部内部编码表状态合法时为真
+func (c *jxrBlock) valid() bool {
+	return c.first[0].table < 5 && c.first[0].delta[0] < 4 && c.first[0].delta[1] < 4 &&
+		c.first[1].table < 5 && c.first[1].delta[0] < 4 && c.first[1].delta[1] < 4 &&
+		c.index[0][0].table < 4 && c.index[0][0].delta[0] < 3 && c.index[0][0].delta[1] < 3 &&
+		c.index[0][1].table < 4 && c.index[0][1].delta[0] < 3 && c.index[0][1].delta[1] < 3 &&
+		c.index[1][0].table < 4 && c.index[1][0].delta[0] < 3 && c.index[1][0].delta[1] < 3 &&
+		c.index[1][1].table < 4 && c.index[1][1].delta[0] < 3 && c.index[1][1].delta[1] < 3 &&
+		c.level[0].table <= 1 && c.level[1].table <= 1
+}
+
+// writeFast 在六十四位局部写位寄存器上快速写入已校验块的游程、符号与幅值并累计编码表判别值
+// 入参: f 局部写位寄存器, chroma 是否使用色度状态, start 起始扫描位置, values 非空已校验游程系数序列
+func (c *jxrBlock) writeFast(f *jxrFastBits, chroma bool, start int, values []jxrRunValue) {
+	group := 0
+	if chroma {
+		group = 1
+	}
+	indexTables := &c.index[group]
+	acc, used, bytePos, buf := f.acc, f.used, f.bytePos, f.buf
+	location, context := start, uint8(0)
+	last := len(values) - 1
+	for index, value := range values {
+		next := uint8(0)
+		if index < last {
+			next = 1
+			if values[index+1].run != 0 {
+				next = 2
+			}
+		}
+		sign64 := value.value >> 63
+		magnitude := (value.value ^ sign64) - sign64
+		sign := uint64(sign64 & 1)
+		if index == 0 {
+			symbol := next << 2
+			if value.run == 0 {
+				symbol |= 1
+				context = next & 1
+			}
+			if magnitude > 1 {
+				symbol |= 2
+			}
+			fv := &c.first[group]
+			fc := jxrFirstWriteCode[fv.table][symbol]
+			n := uint(fc.bits) + 1
+			acc = acc<<n | uint64(fc.value)<<1 | sign
+			used += n
+			fv.discriminant[0] += jxrFirstDelta[fv.delta[0]][symbol]
+			fv.discriminant[1] += jxrFirstDelta[fv.delta[1]][symbol]
+			if magnitude > 1 {
+				lv := &c.level[context]
+				if magnitude < 18 {
+					e := jxrAbsWriteTable[lv.table][magnitude]
+					eb := uint(e.bits)
+					acc = acc<<eb | uint64(e.value)
+					used += eb
+					lv.discriminant += int(e.delta)
+				} else {
+					f.acc, f.used, f.bytePos = acc, used, bytePos
+					if f.used >= 32 {
+						f.used -= 32
+						binary.BigEndian.PutUint32(buf[f.bytePos:], uint32(f.acc>>f.used))
+						f.bytePos += 4
+						f.acc &= uint64(1)<<f.used - 1
+					}
+					lv.writeAbsoluteFast(f, magnitude)
+					acc, used, bytePos = f.acc, f.used, f.bytePos
+				}
+			}
+			if value.run != 0 {
+				if rc := jxrRunCombinedCode[15-location][value.run]; rc.bits != 0 {
+					rb := uint(rc.bits)
+					acc = acc<<rb | uint64(rc.value)
+					used += rb
+				}
+			}
+			if used >= 32 {
+				used -= 32
+				binary.BigEndian.PutUint32(buf[bytePos:], uint32(acc>>used))
+				bytePos += 4
+				acc &= uint64(1)<<used - 1
+			}
+			location += int(value.run) + 1
+		} else {
+			if value.run != 0 {
+				if rc := jxrRunCombinedCode[15-location][value.run]; rc.bits != 0 {
+					rb := uint(rc.bits)
+					acc = acc<<rb | uint64(rc.value)
+					used += rb
+				}
+			}
+			location += int(value.run) + 1
+			symbol := next << 1
+			if magnitude > 1 {
+				symbol |= 1
+			}
+			if location < 15 {
+				iv := &indexTables[context]
+				ic := jxrIndexWriteCode[iv.table][symbol]
+				n := uint(ic.bits) + 1
+				acc = acc<<n | uint64(ic.value)<<1 | sign
+				used += n
+				iv.discriminant[0] += jxrIndexDelta[iv.delta[0]][symbol]
+				iv.discriminant[1] += jxrIndexDelta[iv.delta[1]][symbol]
+			} else if location == 15 {
+				lc := jxrLastIndexWriteCode[symbol]
+				n := uint(lc.bits) + 1
+				acc = acc<<n | uint64(lc.value)<<1 | sign
+				used += n
+			} else {
+				acc = acc<<2 | uint64(symbol&1)<<1 | sign
+				used += 2
+			}
+			context &= next
+			if magnitude > 1 {
+				lv := &c.level[context]
+				if magnitude < 18 {
+					e := jxrAbsWriteTable[lv.table][magnitude]
+					eb := uint(e.bits)
+					acc = acc<<eb | uint64(e.value)
+					used += eb
+					lv.discriminant += int(e.delta)
+				} else {
+					f.acc, f.used, f.bytePos = acc, used, bytePos
+					if f.used >= 32 {
+						f.used -= 32
+						binary.BigEndian.PutUint32(buf[f.bytePos:], uint32(f.acc>>f.used))
+						f.bytePos += 4
+						f.acc &= uint64(1)<<f.used - 1
+					}
+					lv.writeAbsoluteFast(f, magnitude)
+					acc, used, bytePos = f.acc, f.used, f.bytePos
+				}
+			}
+			if used >= 32 {
+				used -= 32
+				binary.BigEndian.PutUint32(buf[bytePos:], uint32(acc>>used))
+				bytePos += 4
+				acc &= uint64(1)<<used - 1
+			}
+		}
+	}
+	f.acc, f.used, f.bytePos = acc, used, bytePos
 }
 
 // write 写入非零系数的游程、符号及幅值，并累计自适应编码表状态
