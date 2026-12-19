@@ -18,7 +18,6 @@ import (
 	"context"
 	"fmt"
 	"image"
-	"image/color"
 	"io"
 	"math"
 	"sync"
@@ -1627,7 +1626,7 @@ func jxrRasterPosition(x, y, width, height int, transform uint8) (int, int) {
 	return x, y
 }
 
-// Decode 解码为标准图像，扩展范围及多通道图像应通过Decoder.Decode读取原生分量
+// Decode 解码为标准图像，八位无符号灰度、RGB及非预乘RGBA直出紧凑八位图像，高位深、浮点、CMYK及色彩管理图像输出十六位NRGBA64
 // 入参: r 输入流
 // 返回: image.Image 标准图像, error 输入、解码或颜色解释错误
 func Decode(r io.Reader) (image.Image, error) {
@@ -1638,10 +1637,10 @@ func Decode(r io.Reader) (image.Image, error) {
 	return img, nil
 }
 
-// DecodeContext 在资源上限内解码并转换为非预乘十六位sRGB图像，不关闭调用方输入流
-// 默认启用合法内嵌ICC、CICP、文件颜色提示及常规CMYK转换，BT.2100 PQ与HLG按BT.2446方法A映射到100 cd/m²
+// DecodeContext 在资源上限内解码为标准sRGB图像，不关闭调用方输入流
+// 八位无符号灰度、RGB与非预乘RGBA直出*image.Gray、*image.RGBA或*image.NRGBA；高位深、浮点、预乘、CMYK、ICC、CICP及HDR按十六位*image.NRGBA64输出
 // 入参: ctx Context，nil采用Background, r 输入流, opts 解码选项，nil采用默认上限
-// 返回: image.Image 非预乘十六位标准图像, error 输入、颜色、资源或取消错误
+// 返回: image.Image 标准图像, error 输入、颜色、资源或取消错误
 func DecodeContext(ctx context.Context, r io.Reader, opts *DecodeOptions) (image.Image, error) {
 	if ctx == nil {
 		ctx = context.Background()
@@ -1653,42 +1652,79 @@ func DecodeContext(ctx context.Context, r io.Reader, opts *DecodeOptions) (image
 	return img, nil
 }
 
+// Config 返回方向变换后的标准显示尺寸与颜色模型，与DecodeDisplay及DecodeConfigContext一致
+// 返回: image.Config 标准显示配置
+func (d *Decoder) Config() image.Config {
+	return image.Config{
+		ColorModel: jxrConfigColorModel(d.info),
+		Width:      d.info.Bounds.Dx(),
+		Height:     d.info.Bounds.Dy(),
+	}
+}
+
+// DecodeDisplay 在当前解码器资源上限内直接解码为标准sRGB显示图像
+// 八位无符号灰度、RGB与非预乘RGBA直出*image.Gray、*image.RGBA或*image.NRGBA；其余按十六位*image.NRGBA64输出
+// 入参: ctx Context，nil采用Background
+// 返回: image.Image 标准显示图像, error 解码、颜色、资源或取消错误
+func (d *Decoder) DecodeDisplay(ctx context.Context) (image.Image, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	img, err := d.decodeDisplayImage(ctx)
+	if err != nil {
+		return nil, wrapJXRError("DecodeDisplay", err)
+	}
+	return img, nil
+}
+
+// decodeDisplayImage 在已打开解码器上执行标准sRGB图像解码及显示映射
+// 入参: ctx 已规范化Context
+// 返回: image.Image 标准显示图像, error 解码、颜色、资源或取消错误
+func (d *Decoder) decodeDisplayImage(ctx context.Context) (image.Image, error) {
+	info := d.info
+	bounds := info.Bounds
+	count := uint64(bounds.Dx()) * uint64(bounds.Dy())
+	maxInt := uint64(^uint(0) >> 1)
+	target, bpp := jxrConfigDisplayTarget(info)
+	if count > maxInt/bpp {
+		return nil, &LimitError{Resource: "max memory bytes", Limit: maxInt, Required: jxrSaturatedMul(count, bpp), Detail: "display image memory"}
+	}
+	outBytes := count * bpp
+	if outBytes >= d.limits.MaxMemoryBytes {
+		return nil, &LimitError{Resource: "max memory bytes", Limit: d.limits.MaxMemoryBytes, Required: jxrSaturatedAdd(outBytes, 1), Detail: "display image memory"}
+	}
+	mapping, err := jxrManagedRasterDisplay(ctx, info, d.limits.MaxMemoryBytes-outBytes, 0, IntentRelative)
+	if err != nil {
+		return nil, err
+	}
+	if img, done, err := d.decodeDisplayDirect(ctx, mapping, target, outBytes); err != nil {
+		return nil, err
+	} else if done {
+		return img, nil
+	}
+	raster, err := d.decodeReserved(ctx, outBytes)
+	if err != nil {
+		return nil, err
+	}
+	if target != jxrDisplayTargetNRGBA64 {
+		return renderJXRDisplay8(ctx, raster, info, target)
+	}
+	return renderJXRDisplay(ctx, raster, info, mapping, ResampleNearest, nil)
+}
+
 // decodeContextImage 执行标准sRGB图像解码及显示映射，不修改解码器资源上限
 // 入参: ctx 已规范化Context, r 输入流, opts 解码选项
-// 返回: image.Image 非预乘十六位标准图像, error 输入、颜色、资源或取消错误
+// 返回: image.Image 标准图像, error 输入、颜色、资源或取消错误
 func decodeContextImage(ctx context.Context, r io.Reader, opts *DecodeOptions) (image.Image, error) {
 	d, err := newDecoder(ctx, r, opts)
 	if err != nil {
 		return nil, err
 	}
 	defer d.Close()
-	info := d.info
-	bounds := info.Bounds
-	count := uint64(bounds.Dx()) * uint64(bounds.Dy())
-	maxInt := uint64(^uint(0) >> 1)
-	if count > maxInt/8 {
-		return nil, &LimitError{Resource: "max memory bytes", Limit: maxInt, Required: jxrSaturatedMul(count, 8), Detail: "display image memory"}
-	}
-	if count*8 >= d.limits.MaxMemoryBytes {
-		return nil, &LimitError{Resource: "max memory bytes", Limit: d.limits.MaxMemoryBytes, Required: jxrSaturatedAdd(count*8, 1), Detail: "display image memory"}
-	}
-	mapping, err := jxrManagedRasterDisplay(ctx, info, d.limits.MaxMemoryBytes-count*8, 0, IntentRelative)
-	if err != nil {
-		return nil, err
-	}
-	if img, done, err := d.decodeDisplayDirect(ctx, mapping, count*8); err != nil {
-		return nil, err
-	} else if done {
-		return img, nil
-	}
-	raster, err := d.decodeReserved(ctx, count*8)
-	if err != nil {
-		return nil, err
-	}
-	return renderJXRDisplay(ctx, raster, info, mapping, ResampleNearest, nil)
+	return d.decodeDisplayImage(ctx)
 }
 
-// DecodeConfig 读取方向变换后的标准显示尺寸，不重建像素
+// DecodeConfig 读取方向变换后的标准显示尺寸与颜色模型，不重建像素
 // 入参: r 输入流
 // 返回: image.Config 标准显示配置, error 输入或头部错误
 func DecodeConfig(r io.Reader) (image.Config, error) {
@@ -1699,9 +1735,9 @@ func DecodeConfig(r io.Reader) (image.Config, error) {
 	return cfg, nil
 }
 
-// DecodeConfigContext 在资源上限内校验头部并返回十六位显示配置，不校验ICC或多通道显示转换支持
+// DecodeConfigContext 在资源上限内校验头部并返回与DecodeContext一致的显示配置，不校验ICC或多通道显示转换支持
 // 入参: ctx Context，nil采用Background, r 输入流, opts 解码选项，nil采用默认上限
-// 返回: image.Config 十六位显示配置, error 输入、头部、资源或取消错误
+// 返回: image.Config 标准显示配置, error 输入、头部、资源或取消错误
 func DecodeConfigContext(ctx context.Context, r io.Reader, opts *DecodeOptions) (image.Config, error) {
 	if ctx == nil {
 		ctx = context.Background()
@@ -1715,14 +1751,14 @@ func DecodeConfigContext(ctx context.Context, r io.Reader, opts *DecodeOptions) 
 
 // decodeConfigContext 执行头部校验与显示配置提取，由公开入口唯一归一化错误
 // 入参: ctx 已规范化Context, r 输入流, opts 解码选项
-// 返回: image.Config 十六位显示配置, error 输入、头部、资源或取消错误
+// 返回: image.Config 标准显示配置, error 输入、头部、资源或取消错误
 func decodeConfigContext(ctx context.Context, r io.Reader, opts *DecodeOptions) (image.Config, error) {
 	d, err := newDecoder(ctx, r, opts)
 	if err != nil {
 		return image.Config{}, err
 	}
 	defer d.Close()
-	return image.Config{ColorModel: color.NRGBA64Model, Width: d.info.Bounds.Dx(), Height: d.info.Bounds.Dy()}, nil
+	return d.Config(), nil
 }
 
 // displayLinear 将线性颜色分量转换为sRGB显示值，不修改原始分量

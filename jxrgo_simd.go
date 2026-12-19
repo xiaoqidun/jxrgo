@@ -508,3 +508,137 @@ func jxrPackCMYKPlanar8Scalar(src []int32, d0, d1, d2, d3 []uint16, halfOff, rou
 	return jxrPackCMYKPlanar4Scalar(src[0:4], src[256:260], src[512:516], src[768:772], d0[0:4], d1[0:4], d2[0:4], d3[0:4], halfOff, round, high, scale) &&
 		jxrPackCMYKPlanar4Scalar(src[16:20], src[272:276], src[528:532], src[784:788], d0[4:8], d1[4:8], d2[4:8], d3[4:8], halfOff, round, high, scale)
 }
+
+// jxrPackGray4Scalar 在纯三十二位安全范围内将单个四像素微块打包为八位灰度字节
+// 入参: src 长度不少于四的样本切片, dst 长度不少于四的目标字节切片, offRound 偏置与舍入之和, scale 右移位数
+// 返回: bool 全部输入处于安全范围内并完成写入时为真
+func jxrPackGray4Scalar(src []int32, dst []byte, offRound int32, scale uint8) bool {
+	a0, a1, a2, a3 := src[0], src[1], src[2], src[3]
+	if ((uint32(a0) + jxrSafePixelInt32Limit) | (uint32(a1) + jxrSafePixelInt32Limit) | (uint32(a2) + jxrSafePixelInt32Limit) | (uint32(a3) + jxrSafePixelInt32Limit)) >= jxrSafePixelInt32Limit<<1 {
+		return false
+	}
+	dst[0] = byte(min(255, max(0, (a0+offRound)>>scale)))
+	dst[1] = byte(min(255, max(0, (a1+offRound)>>scale)))
+	dst[2] = byte(min(255, max(0, (a2+offRound)>>scale)))
+	dst[3] = byte(min(255, max(0, (a3+offRound)>>scale)))
+	return true
+}
+
+// jxrPackRGB4Scalar 在纯三十二位安全范围内将单个四像素微块执行YCoCg到RGB逆变换并交织写入八位不透明RGBA字节
+// 入参: s0, s1, s2 长度不少于四的三分量样本切片, dst 长度不少于十六的目标字节切片, offRound 偏置与舍入之和, scale 右移位数
+// 返回: bool 全部输入处于安全范围内并完成写入时为真
+func jxrPackRGB4Scalar(s0, s1, s2 []int32, dst []byte, offRound int32, scale uint8) bool {
+	var ov uint32
+	for k := range 4 {
+		ov |= (uint32(s0[k]) + jxrSafePixelInt32Limit) | (uint32(s1[k]) + jxrSafePixelInt32Limit) | (uint32(s2[k]) + jxrSafePixelInt32Limit)
+	}
+	if ov >= jxrSafePixelInt32Limit<<1 {
+		return false
+	}
+	_ = dst[15]
+	for k := range 4 {
+		v0, v1, v2 := s0[k], s1[k], s2[k]
+		t := -v1
+		g := v0 - (t >> 1)
+		r := t + g - ((v2 + 1) >> 1)
+		b := v2 + r
+		di := k * 4
+		dst[di] = byte(min(255, max(0, (r+offRound)>>scale)))
+		dst[di+1] = byte(min(255, max(0, (g+offRound)>>scale)))
+		dst[di+2] = byte(min(255, max(0, (b+offRound)>>scale)))
+		dst[di+3] = 0xff
+	}
+	return true
+}
+
+// jxrPackRGBA4Scalar 在纯三十二位安全范围内将单个四像素微块及透明度执行YCoCg到RGB逆变换并交织写入八位非预乘RGBA字节
+// 入参: s0, s1, s2, a 长度不少于四的四分量样本切片, dst 长度不少于十六的目标字节切片, offRound 主平面偏置与舍入之和, aOffRound 透明度偏置与舍入之和, scale 主平面右移位数, aScale 透明度右移位数
+// 返回: bool 全部输入处于安全范围内并完成写入时为真
+func jxrPackRGBA4Scalar(s0, s1, s2, a []int32, dst []byte, offRound, aOffRound int32, scale, aScale uint8) bool {
+	var ov uint32
+	for k := range 4 {
+		ov |= (uint32(s0[k]) + jxrSafePixelInt32Limit) | (uint32(s1[k]) + jxrSafePixelInt32Limit) | (uint32(s2[k]) + jxrSafePixelInt32Limit) | (uint32(a[k]) + jxrSafePixelInt32Limit)
+	}
+	if ov >= jxrSafePixelInt32Limit<<1 {
+		return false
+	}
+	_ = dst[15]
+	for k := range 4 {
+		v0, v1, v2 := s0[k], s1[k], s2[k]
+		t := -v1
+		g := v0 - (t >> 1)
+		r := t + g - ((v2 + 1) >> 1)
+		b := v2 + r
+		di := k * 4
+		dst[di] = byte(min(255, max(0, (r+offRound)>>scale)))
+		dst[di+1] = byte(min(255, max(0, (g+offRound)>>scale)))
+		dst[di+2] = byte(min(255, max(0, (b+offRound)>>scale)))
+		dst[di+3] = byte(min(255, max(0, (a[k]+aOffRound)>>aScale)))
+	}
+	return true
+}
+
+// jxrPackGray8Scalar 在纯三十二位安全范围内将同宏块相邻两微块共八像素打包为八位灰度字节
+// 入参: src 首微块起始切片，次微块位于偏移十六处, dst 长度不少于八的目标字节切片, offRound 偏置与舍入之和, scale 右移位数
+// 返回: bool 全部输入处于安全范围内并完成写入时为真
+func jxrPackGray8Scalar(src []int32, dst []byte, offRound int32, scale uint8) bool {
+	return jxrPackGray4Scalar(src[0:4], dst[0:4], offRound, scale) &&
+		jxrPackGray4Scalar(src[16:20], dst[4:8], offRound, scale)
+}
+
+// jxrPackRGB8Scalar 在纯三十二位安全范围内将同宏块相邻两微块共八像素执行YCoCg到RGB逆变换并交织写入八位不透明RGBA字节
+// 入参: src 首微块分量零起始切片，分量一二位于偏移二百五十六与五百一十二处, dst 长度不少于三十二的目标字节切片, offRound 偏置与舍入之和, scale 右移位数
+// 返回: bool 全部输入处于安全范围内并完成写入时为真
+func jxrPackRGB8Scalar(src []int32, dst []byte, offRound int32, scale uint8) bool {
+	return jxrPackRGB4Scalar(src[0:4], src[256:260], src[512:516], dst[0:16], offRound, scale) &&
+		jxrPackRGB4Scalar(src[16:20], src[272:276], src[528:532], dst[16:32], offRound, scale)
+}
+
+// jxrPackRGBA8Scalar 在纯三十二位安全范围内将同宏块相邻两微块共八像素及透明度执行YCoCg到RGB逆变换并交织写入八位非预乘RGBA字节
+// 入参: src 主平面首微块分量零起始切片, alpha 透明度首微块起始切片, dst 长度不少于三十二的目标字节切片, offRound 主平面偏置与舍入之和, aOffRound 透明度偏置与舍入之和, scale 主平面右移位数, aScale 透明度右移位数
+// 返回: bool 全部输入处于安全范围内并完成写入时为真
+func jxrPackRGBA8Scalar(src, alpha []int32, dst []byte, offRound, aOffRound int32, scale, aScale uint8) bool {
+	return jxrPackRGBA4Scalar(src[0:4], src[256:260], src[512:516], alpha[0:4], dst[0:16], offRound, aOffRound, scale, aScale) &&
+		jxrPackRGBA4Scalar(src[16:20], src[272:276], src[528:532], alpha[16:20], dst[16:32], offRound, aOffRound, scale, aScale)
+}
+
+// jxrPackCMYK8NRGBA64Scalar 在纯三十二位安全范围内将同宏块相邻两微块共八像素执行YUVK到CMYK逆变换并写入大端十六位NRGBA64字节
+// 入参: src 首微块分量零起始切片，各分量间隔二百五十六, dst 长度不少于六十四的目标字节切片, halfOff 半偏置, round 舍入量, scale 右移位数
+// 返回: bool 全部输入处于安全范围内并完成写入时为真
+func jxrPackCMYK8NRGBA64Scalar(src []int32, dst []byte, halfOff, round int32, scale uint8) bool {
+	var ov uint32
+	for _, base := range [2]int{0, 16} {
+		for k := range 4 {
+			i := base + k
+			ov |= (uint32(src[i]) + jxrSafePixelInt32Limit) | (uint32(src[256+i]) + jxrSafePixelInt32Limit) | (uint32(src[512+i]) + jxrSafePixelInt32Limit) | (uint32(src[768+i]) + jxrSafePixelInt32Limit)
+		}
+	}
+	if ov >= jxrSafePixelInt32Limit<<1 {
+		return false
+	}
+	_ = dst[63]
+	posOff, negOff := halfOff+round, round-halfOff
+	outIdx := 0
+	for _, base := range [2]int{0, 16} {
+		for k := range 4 {
+			i := base + k
+			v0, v1, v2, v3 := src[i], src[256+i], src[512+i], src[768+i]
+			kv := v3 + (v0 >> 1)
+			mv := kv - v0 - (v1 >> 1)
+			cv := v1 + mv + (v2 >> 1)
+			yv := cv - v2
+			c8 := uint32(min(255, max(0, (cv+posOff)>>scale)))
+			m8 := uint32(min(255, max(0, (mv+posOff)>>scale)))
+			y8 := uint32(min(255, max(0, (yv+posOff)>>scale)))
+			k8 := uint32(min(255, max(0, (kv+negOff)>>scale)))
+			wf := (255 - k8) * 257
+			r16, g16, b16 := (255-c8)*wf/255, (255-m8)*wf/255, (255-y8)*wf/255
+			dst[outIdx], dst[outIdx+1] = byte(r16>>8), byte(r16)
+			dst[outIdx+2], dst[outIdx+3] = byte(g16>>8), byte(g16)
+			dst[outIdx+4], dst[outIdx+5] = byte(b16>>8), byte(b16)
+			dst[outIdx+6], dst[outIdx+7] = 0xff, 0xff
+			outIdx += 8
+		}
+	}
+	return true
+}

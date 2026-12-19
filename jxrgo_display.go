@@ -23,6 +23,14 @@ import (
 	"math"
 )
 
+// jxrDisplayTargetNRGBA64等常量标识标准解码直出目标图像格式
+const (
+	jxrDisplayTargetNRGBA64 uint8 = iota
+	jxrDisplayTargetGray8
+	jxrDisplayTargetRGBA8
+	jxrDisplayTargetNRGBA8
+)
+
 // srgbLinearWordLUT 等变量保存线性与sRGB十六位及八位精确查表，确保与逐像素浮点路径逐位一致
 var (
 	srgbLinearWordLUT = func() [4097]float64 {
@@ -2626,6 +2634,231 @@ func jxrWriteDirectCMYK8Row(c0, m0, y0, k0, a0 []uint16, step, width int, out64 
 	}
 }
 
+// jxrConfigDisplayTarget 判断标准解码可无损直出的目标图像格式及每像素字节数
+// 入参: info 方向变换后的图像元数据
+// 返回: uint8 目标图像格式常量, uint64 每像素字节数
+func jxrConfigDisplayTarget(info Info) (uint8, uint64) {
+	if len(info.ICCProfile) != 0 || info.ColorEncoding != nil || info.Linear || info.Premultiplied || info.ColorHint == ColorHintUnspecified {
+		return jxrDisplayTargetNRGBA64, 8
+	}
+	bounds := info.Bounds
+	if bounds.Empty() || bounds.Min != (image.Point{}) {
+		return jxrDisplayTargetNRGBA64, 8
+	}
+	var target uint8
+	var bpp uint64
+	switch info.ColorSpace {
+	case ColorGray:
+		if info.Channels != 1 {
+			return jxrDisplayTargetNRGBA64, 8
+		}
+		if info.Alpha {
+			target, bpp = jxrDisplayTargetNRGBA8, 4
+		} else {
+			target, bpp = jxrDisplayTargetGray8, 1
+		}
+	case ColorRGB:
+		if info.Channels != 3 {
+			return jxrDisplayTargetNRGBA64, 8
+		}
+		if info.Alpha {
+			target, bpp = jxrDisplayTargetNRGBA8, 4
+		} else {
+			target, bpp = jxrDisplayTargetRGBA8, 4
+		}
+	default:
+		return jxrDisplayTargetNRGBA64, 8
+	}
+	stride := info.Channels
+	if info.Alpha {
+		stride++
+	}
+	if len(info.Components) != stride {
+		return jxrDisplayTargetNRGBA64, 8
+	}
+	for _, comp := range info.Components {
+		if comp.Format != SampleUnsigned || comp.Inverted || comp.Precision != 8 ||
+			comp.XStep != 1 || comp.YStep != 1 ||
+			jxrEffectiveOffset(comp.XOffset, comp.XStep, comp.XPositionKnown) != 0 ||
+			jxrEffectiveOffset(comp.YOffset, comp.YStep, comp.YPositionKnown) != 0 ||
+			comp.Bounds != bounds {
+			return jxrDisplayTargetNRGBA64, 8
+		}
+	}
+	return target, bpp
+}
+
+// jxrConfigColorModel 返回与DecodeContext输出类型严格对应的标准颜色模型
+// 入参: info 方向变换后的图像元数据
+// 返回: color.Model 标准颜色模型
+func jxrConfigColorModel(info Info) color.Model {
+	target, _ := jxrConfigDisplayTarget(info)
+	switch target {
+	case jxrDisplayTargetGray8:
+		return color.GrayModel
+	case jxrDisplayTargetRGBA8:
+		return color.RGBAModel
+	case jxrDisplayTargetNRGBA8:
+		return color.NRGBAModel
+	default:
+		return color.NRGBA64Model
+	}
+}
+
+// renderJXRDisplay8 将已重建的八位无符号原生图像直接打包为紧凑八位标准图像，支持多核行带并行
+// 入参: ctx 已规范化Context, r 原生图像, info 图像元数据, target 目标八位格式常量
+// 返回: image.Image 紧凑八位标准图像, error 参数或取消错误
+func renderJXRDisplay8(ctx context.Context, r *Raster, info Info, target uint8) (image.Image, error) {
+	bounds := info.Bounds
+	width, height := bounds.Dx(), bounds.Dy()
+	stride := info.Channels
+	if info.Alpha {
+		stride++
+	}
+	pixels := width * height
+	interleaved := false
+	if r != nil && r.native != nil && len(r.planes) == 0 && r.native.words == nil && r.native.channels == info.Channels && r.native.alpha == info.Alpha && r.native.bounds == bounds && len(r.native.values) >= pixels*stride {
+		interleaved = true
+	} else if r != nil && r.native == nil && len(r.planes) == stride {
+		for index := range stride {
+			p := &r.planes[index]
+			if p.words != nil || p.channels != 1 || p.alpha || p.bounds != bounds || len(p.values) < pixels {
+				return renderJXRDisplay(ctx, r, info, jxrDisplayMapping{}, ResampleNearest, nil)
+			}
+		}
+	} else {
+		return renderJXRDisplay(ctx, r, info, jxrDisplayMapping{}, ResampleNearest, nil)
+	}
+	var img image.Image
+	var pix []byte
+	var rowStride int
+	switch target {
+	case jxrDisplayTargetGray8:
+		out := image.NewGray(bounds)
+		img, pix, rowStride = out, out.Pix, out.Stride
+	case jxrDisplayTargetRGBA8:
+		out := image.NewRGBA(bounds)
+		img, pix, rowStride = out, out.Pix, out.Stride
+	default:
+		out := image.NewNRGBA(bounds)
+		img, pix, rowStride = out, out.Pix, out.Stride
+	}
+	rowBytes := width * 4
+	if target == jxrDisplayTargetGray8 {
+		rowBytes = width
+	}
+	if height >= 64 && width*height >= 262144 {
+		minRows := max(16, 32768/max(width, 1))
+		workers, chunkRows, tasks := jxrMacroChunkPlan(height, minRows, normalizeJXRWorkers(0))
+		if workers > 1 {
+			if err := runJXRWorkers(ctx, workers, tasks, func(runCtx context.Context, task int) error {
+				startY := task * chunkRows
+				endY := min(startY+chunkRows, height)
+				for y := startY; y < endY; y++ {
+					if err := runCtx.Err(); err != nil {
+						return err
+					}
+					displayJXRDirectRow8(r, info, target, interleaved, y, width, pix[y*rowStride:y*rowStride+rowBytes])
+				}
+				return runCtx.Err()
+			}); err != nil {
+				return nil, err
+			}
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
+			return img, nil
+		}
+	}
+	for y := range height {
+		if y&63 == 0 {
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
+		}
+		displayJXRDirectRow8(r, info, target, interleaved, y, width, pix[y*rowStride:y*rowStride+rowBytes])
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	return img, nil
+}
+
+// displayJXRDirectRow8 将八位无符号原生图像单行直接写入紧凑八位灰度或RGBA字节缓冲
+// 入参: raster 源原生图像, info 图像元数据, target 目标八位格式常量, interleaved 是否交织存储, row 零起点行号, width 行宽, dst 目标字节切片
+func displayJXRDirectRow8(raster *Raster, info Info, target uint8, interleaved bool, row, width int, dst []byte) {
+	if width <= 0 {
+		return
+	}
+	rowBase := row * width
+	if target == jxrDisplayTargetGray8 {
+		dst = dst[:width]
+		_ = dst[width-1]
+		var src []uint16
+		if interleaved {
+			src = raster.native.values[rowBase : rowBase+width]
+		} else {
+			src = raster.planes[0].values[rowBase : rowBase+width]
+		}
+		for x, v := range src {
+			dst[x] = byte(v)
+		}
+		return
+	}
+	dst = dst[:width*4]
+	_ = dst[width*4-1]
+	if info.ColorSpace == ColorGray {
+		if interleaved {
+			src := raster.native.values[rowBase*2 : (rowBase+width)*2]
+			for x := range width {
+				g, a := byte(src[x*2]), byte(src[x*2+1])
+				di := x * 4
+				dst[di], dst[di+1], dst[di+2], dst[di+3] = g, g, g, a
+			}
+			return
+		}
+		g0 := raster.planes[0].values[rowBase : rowBase+width]
+		a0 := raster.planes[1].values[rowBase : rowBase+width]
+		for x := range width {
+			g, a := byte(g0[x]), byte(a0[x])
+			di := x * 4
+			dst[di], dst[di+1], dst[di+2], dst[di+3] = g, g, g, a
+		}
+		return
+	}
+	if interleaved {
+		if !info.Alpha {
+			src := raster.native.values[rowBase*3 : (rowBase+width)*3]
+			for x := range width {
+				si, di := x*3, x*4
+				dst[di], dst[di+1], dst[di+2], dst[di+3] = byte(src[si]), byte(src[si+1]), byte(src[si+2]), 0xff
+			}
+			return
+		}
+		src := raster.native.values[rowBase*4 : (rowBase+width)*4]
+		for x := range width {
+			si := x * 4
+			dst[si], dst[si+1], dst[si+2], dst[si+3] = byte(src[si]), byte(src[si+1]), byte(src[si+2]), byte(src[si+3])
+		}
+		return
+	}
+	r0 := raster.planes[0].values[rowBase : rowBase+width]
+	g0 := raster.planes[1].values[rowBase : rowBase+width]
+	b0 := raster.planes[2].values[rowBase : rowBase+width]
+	if !info.Alpha {
+		for x := range width {
+			di := x * 4
+			dst[di], dst[di+1], dst[di+2], dst[di+3] = byte(r0[x]), byte(g0[x]), byte(b0[x]), 0xff
+		}
+		return
+	}
+	a0 := raster.planes[3].values[rowBase : rowBase+width]
+	for x := range width {
+		di := x * 4
+		dst[di], dst[di+1], dst[di+2], dst[di+3] = byte(r0[x]), byte(g0[x]), byte(b0[x]), byte(a0[x])
+	}
+}
+
 // jxrDirectExpand16 将八位或十六位无符号样本转为大端十六位高低字节对
 // 入参: v 原始无符号样本, scale8 是否为八位输入
 // 返回: byte 高字节, byte 低字节
@@ -4369,10 +4602,10 @@ func colorClamp(value float64) float64 {
 	return value
 }
 
-// decodeDisplayDirect 在满足无旋转无子采样无ICC/CICP与非预乘条件时跳过中间Raster直接重建为非预乘十六位标准图像
-// 入参: ctx 已规范化Context, mapping 已选显示映射, outBytes 目标图像字节数
-// 返回: *image.NRGBA64 独立显示图像, bool 是否已由直出快路径完成, error 数据、数值、资源或取消错误
-func (d *Decoder) decodeDisplayDirect(ctx context.Context, mapping jxrDisplayMapping, outBytes uint64) (*image.NRGBA64, bool, error) {
+// decodeDisplayDirect 在满足无旋转无子采样无ICC/CICP与非预乘条件时跳过中间Raster直接重建为紧凑八位或十六位标准图像
+// 入参: ctx 已规范化Context, mapping 已选显示映射, target 目标图像格式常量, outBytes 目标图像字节数
+// 返回: image.Image 独立显示图像, bool 是否已由直出快路径完成, error 数据、数值、资源或取消错误
+func (d *Decoder) decodeDisplayDirect(ctx context.Context, mapping jxrDisplayMapping, target uint8, outBytes uint64) (image.Image, bool, error) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	if d.closed {
@@ -4508,9 +4741,385 @@ func (d *Decoder) decodeDisplayDirect(ctx context.Context, mapping jxrDisplayMap
 		return nil, false, nil
 	}
 	if mode == 1 {
+		if target != jxrDisplayTargetNRGBA64 {
+			return d.decodeDisplayDirect8(ctx, state, views, alphaView, alphaHeader, alphaPlane, target)
+		}
 		return d.decodeDisplayDirectUnsigned(ctx, state, views, alphaView, alphaHeader, alphaPlane, prec == 8)
 	}
 	return d.decodeDisplayDirectFloat32(ctx, state, views, alphaView, alphaHeader, alphaPlane, mapping.linear)
+}
+
+// decodeDisplayDirect8 将已重建的八位无符号整数系数视图直接融合输出为*image.Gray、*image.RGBA或*image.NRGBA图像
+// 入参: ctx Context, state 主码流重建状态, views 主分量视图, alphaView 可选透明度视图, alphaHeader 透明度头, alphaPlane 透明度平面, target 目标八位格式常量
+// 返回: image.Image 紧凑八位标准图像, bool 是否已由直出快路径完成, error 数值范围或取消错误
+func (d *Decoder) decodeDisplayDirect8(ctx context.Context, state *jxrCoefficientImage, views []jxrComponentView, alphaView *jxrComponentView, alphaHeader *jxrHeader, alphaPlane *jxrCoefficients, target uint8) (image.Image, bool, error) {
+	c := &d.source.container
+	h, p := &state.header, &state.primary.plane
+	w, ht := int(c.width), int(c.height)
+	left, top := int(h.left), int(h.top)
+	layout, ok := checkJXRUnsignedViews(views, p.channels, left, top, w, ht)
+	if !ok {
+		return nil, false, nil
+	}
+	var aLayout jxrUnsignedViewLayout
+	var aLeft, aTop int
+	var aOff, aRound, aHigh int64
+	var aScale uint8
+	if alphaView != nil {
+		if alphaPlane == nil || alphaHeader.depth != 1 || alphaPlane.plane.color != 0 || alphaPlane.plane.channels != 1 {
+			return nil, false, nil
+		}
+		aLeft, aTop = int(alphaHeader.left), int(alphaHeader.top)
+		var aOK bool
+		aLayout, aOK = checkJXRUnsignedViews([]jxrComponentView{*alphaView}, 1, aLeft, aTop, w, ht)
+		if !aOK {
+			return nil, false, nil
+		}
+		aOff, _, aRound, aHigh, aScale = jxrUnsignedFastParams(1, alphaPlane.plane.scaled)
+	}
+	off, _, round, high, scale := jxrUnsignedFastParams(1, p.scaled)
+	offRound32, aOffRound32 := int32(off+round), int32(aOff+aRound)
+	data, vStride, vCols, vOffset := layout.data, layout.stride, layout.cols, layout.offset
+	aData, aStride, aCols, aOffset := aLayout.data, aLayout.stride, aLayout.cols, aLayout.offset
+	rect := image.Rect(0, 0, w, ht)
+	var output image.Image
+	var pix []byte
+	var rowStride int
+	switch target {
+	case jxrDisplayTargetGray8:
+		out := image.NewGray(rect)
+		output, pix, rowStride = out, out.Pix, out.Stride
+	case jxrDisplayTargetRGBA8:
+		out := image.NewRGBA(rect)
+		output, pix, rowStride = out, out.Pix, out.Stride
+	default:
+		out := image.NewNRGBA(rect)
+		output, pix, rowStride = out, out.Pix, out.Stride
+	}
+	alignedAlpha := alphaView != nil && left&7 == aLeft&7
+	runRows := func(runCtx context.Context, startY, endY int) error {
+		for y := startY; y < endY; y++ {
+			if err := runCtx.Err(); err != nil {
+				return err
+			}
+			sy := y + top
+			rowBase := (sy>>4)*vCols*vStride + vOffset + (sy&12)<<4 + (sy&3)<<2
+			aRowBase := 0
+			if alphaView != nil {
+				ay := y + aTop
+				aRowBase = (ay>>4)*aCols*aStride + aOffset + (ay&12)<<4 + (ay&3)<<2
+			}
+			if target == jxrDisplayTargetGray8 {
+				pixRow := pix[y*rowStride : y*rowStride+w]
+				for start := 0; start < w; start += 1024 {
+					if start > 0 {
+						if err := runCtx.Err(); err != nil {
+							return err
+						}
+					}
+					end := min(start+1024, w)
+					n := end - start
+					dst := pixRow[start:end]
+					_ = dst[n-1]
+					xBase := start + left
+					i := 0
+					for ; i < n && (xBase+i)&3 != 0; i++ {
+						sx := xBase + i
+						y0 := int64(data[rowBase+(sx>>4)*vStride+(sx&12)<<2+(sx&3)]) + off
+						if (uint64(y0)+jxrInt32Bias)>>32 != 0 {
+							return fmt.Errorf("%w: JPEG XR 32-bit coefficient range", ErrInvalid)
+						}
+						dst[i] = byte(min(high, max(0, (y0+round)>>scale)))
+					}
+					for i+4 <= n {
+						sx := xBase + i
+						idx := rowBase + (sx>>4)*vStride + (sx&12)<<2
+						if sx&7 == 0 && i+8 <= n && jxrPackGray8(data[idx:], dst[i:i+8], offRound32, scale) {
+							i += 8
+							continue
+						}
+						if jxrPackGray4(data[idx:idx+4], dst[i:i+4], offRound32, scale) {
+							i += 4
+							continue
+						}
+						s := data[idx : idx+4]
+						for k := range 4 {
+							y0 := int64(s[k]) + off
+							if (uint64(y0)+jxrInt32Bias)>>32 != 0 {
+								return fmt.Errorf("%w: JPEG XR 32-bit coefficient range", ErrInvalid)
+							}
+							dst[i+k] = byte(min(high, max(0, (y0+round)>>scale)))
+						}
+						i += 4
+					}
+					for ; i < n; i++ {
+						sx := xBase + i
+						y0 := int64(data[rowBase+(sx>>4)*vStride+(sx&12)<<2+(sx&3)]) + off
+						if (uint64(y0)+jxrInt32Bias)>>32 != 0 {
+							return fmt.Errorf("%w: JPEG XR 32-bit coefficient range", ErrInvalid)
+						}
+						dst[i] = byte(min(high, max(0, (y0+round)>>scale)))
+					}
+				}
+				continue
+			}
+			pixRow := pix[y*rowStride : y*rowStride+w*4]
+			for start := 0; start < w; start += 1024 {
+				if start > 0 {
+					if err := runCtx.Err(); err != nil {
+						return err
+					}
+				}
+				end := min(start+1024, w)
+				n := end - start
+				dst := pixRow[start*4 : end*4]
+				_ = dst[n*4-1]
+				xBase := start + left
+				if h.color == 7 {
+					if alignedAlpha {
+						axBase := start + aLeft
+						i := 0
+						for ; i < n && (xBase+i)&3 != 0; i++ {
+							sx, ax := xBase+i, axBase+i
+							idx := rowBase + (sx>>4)*vStride + (sx&12)<<2 + (sx & 3)
+							v0, v1, v2 := int64(data[idx]), int64(data[idx+256]), int64(data[idx+512])
+							t := -v1
+							g := v0 - (t >> 1)
+							r := t + g - ((v2 + 1) >> 1)
+							b := v2 + r
+							r0, g0, b0 := r+off, g+off, b+off
+							av := int64(aData[aRowBase+(ax>>4)*aStride+(ax&12)<<2+(ax&3)]) + aOff
+							ov := (uint64(t) + jxrInt32Bias) | (uint64(g) + jxrInt32Bias) | (uint64(r) + jxrInt32Bias) | (uint64(b) + jxrInt32Bias) | (uint64(r0) + jxrInt32Bias) | (uint64(g0) + jxrInt32Bias) | (uint64(b0) + jxrInt32Bias) | (uint64(av) + jxrInt32Bias)
+							if ov>>32 != 0 {
+								return fmt.Errorf("%w: JPEG XR 32-bit coefficient range", ErrInvalid)
+							}
+							di := i * 4
+							dst[di], dst[di+1], dst[di+2], dst[di+3] = byte(min(high, max(0, (r0+round)>>scale))), byte(min(high, max(0, (g0+round)>>scale))), byte(min(high, max(0, (b0+round)>>scale))), byte(min(aHigh, max(0, (av+aRound)>>aScale)))
+						}
+						for i+4 <= n {
+							sx, ax := xBase+i, axBase+i
+							idx := rowBase + (sx>>4)*vStride + (sx&12)<<2
+							aIdx := aRowBase + (ax>>4)*aStride + (ax&12)<<2
+							if sx&7 == 0 && i+8 <= n && jxrPackRGBA8(data[idx:], aData[aIdx:], dst[i*4:i*4+32], offRound32, aOffRound32, scale, aScale) {
+								i += 8
+								continue
+							}
+							if jxrPackRGBA4(data[idx:idx+4], data[idx+256:idx+260], data[idx+512:idx+516], aData[aIdx:aIdx+4], dst[i*4:i*4+16], offRound32, aOffRound32, scale, aScale) {
+								i += 4
+								continue
+							}
+							s0, s1, s2, sa := data[idx:idx+4], data[idx+256:idx+260], data[idx+512:idx+516], aData[aIdx:aIdx+4]
+							var ov uint64
+							for k := range 4 {
+								v0, v1, v2 := int64(s0[k]), int64(s1[k]), int64(s2[k])
+								t := -v1
+								g := v0 - (t >> 1)
+								r := t + g - ((v2 + 1) >> 1)
+								b := v2 + r
+								r0, g0, b0 := r+off, g+off, b+off
+								av := int64(sa[k]) + aOff
+								ov |= (uint64(t) + jxrInt32Bias) | (uint64(g) + jxrInt32Bias) | (uint64(r) + jxrInt32Bias) | (uint64(b) + jxrInt32Bias) | (uint64(r0) + jxrInt32Bias) | (uint64(g0) + jxrInt32Bias) | (uint64(b0) + jxrInt32Bias) | (uint64(av) + jxrInt32Bias)
+								di := (i + k) * 4
+								dst[di], dst[di+1], dst[di+2], dst[di+3] = byte(min(high, max(0, (r0+round)>>scale))), byte(min(high, max(0, (g0+round)>>scale))), byte(min(high, max(0, (b0+round)>>scale))), byte(min(aHigh, max(0, (av+aRound)>>aScale)))
+							}
+							if ov>>32 != 0 {
+								return fmt.Errorf("%w: JPEG XR 32-bit coefficient range", ErrInvalid)
+							}
+							i += 4
+						}
+						for ; i < n; i++ {
+							sx, ax := xBase+i, axBase+i
+							idx := rowBase + (sx>>4)*vStride + (sx&12)<<2 + (sx & 3)
+							v0, v1, v2 := int64(data[idx]), int64(data[idx+256]), int64(data[idx+512])
+							t := -v1
+							g := v0 - (t >> 1)
+							r := t + g - ((v2 + 1) >> 1)
+							b := v2 + r
+							r0, g0, b0 := r+off, g+off, b+off
+							av := int64(aData[aRowBase+(ax>>4)*aStride+(ax&12)<<2+(ax&3)]) + aOff
+							ov := (uint64(t) + jxrInt32Bias) | (uint64(g) + jxrInt32Bias) | (uint64(r) + jxrInt32Bias) | (uint64(b) + jxrInt32Bias) | (uint64(r0) + jxrInt32Bias) | (uint64(g0) + jxrInt32Bias) | (uint64(b0) + jxrInt32Bias) | (uint64(av) + jxrInt32Bias)
+							if ov>>32 != 0 {
+								return fmt.Errorf("%w: JPEG XR 32-bit coefficient range", ErrInvalid)
+							}
+							di := i * 4
+							dst[di], dst[di+1], dst[di+2], dst[di+3] = byte(min(high, max(0, (r0+round)>>scale))), byte(min(high, max(0, (g0+round)>>scale))), byte(min(high, max(0, (b0+round)>>scale))), byte(min(aHigh, max(0, (av+aRound)>>aScale)))
+						}
+						continue
+					}
+					i := 0
+					for ; i < n && (xBase+i)&3 != 0; i++ {
+						sx := xBase + i
+						idx := rowBase + (sx>>4)*vStride + (sx&12)<<2 + (sx & 3)
+						v0, v1, v2 := int64(data[idx]), int64(data[idx+256]), int64(data[idx+512])
+						t := -v1
+						g := v0 - (t >> 1)
+						r := t + g - ((v2 + 1) >> 1)
+						b := v2 + r
+						r0, g0, b0 := r+off, g+off, b+off
+						ov := (uint64(t) + jxrInt32Bias) | (uint64(g) + jxrInt32Bias) | (uint64(r) + jxrInt32Bias) | (uint64(b) + jxrInt32Bias) | (uint64(r0) + jxrInt32Bias) | (uint64(g0) + jxrInt32Bias) | (uint64(b0) + jxrInt32Bias)
+						if ov>>32 != 0 {
+							return fmt.Errorf("%w: JPEG XR 32-bit coefficient range", ErrInvalid)
+						}
+						di := i * 4
+						dst[di], dst[di+1], dst[di+2], dst[di+3] = byte(min(high, max(0, (r0+round)>>scale))), byte(min(high, max(0, (g0+round)>>scale))), byte(min(high, max(0, (b0+round)>>scale))), 0xff
+					}
+					for i+4 <= n {
+						sx := xBase + i
+						idx := rowBase + (sx>>4)*vStride + (sx&12)<<2
+						if sx&7 == 0 && i+8 <= n && jxrPackRGB8(data[idx:], dst[i*4:i*4+32], offRound32, scale) {
+							i += 8
+							continue
+						}
+						if jxrPackRGB4(data[idx:idx+4], data[idx+256:idx+260], data[idx+512:idx+516], dst[i*4:i*4+16], offRound32, scale) {
+							i += 4
+							continue
+						}
+						s0, s1, s2 := data[idx:idx+4], data[idx+256:idx+260], data[idx+512:idx+516]
+						var ov uint64
+						for k := range 4 {
+							v0, v1, v2 := int64(s0[k]), int64(s1[k]), int64(s2[k])
+							t := -v1
+							g := v0 - (t >> 1)
+							r := t + g - ((v2 + 1) >> 1)
+							b := v2 + r
+							r0, g0, b0 := r+off, g+off, b+off
+							ov |= (uint64(t) + jxrInt32Bias) | (uint64(g) + jxrInt32Bias) | (uint64(r) + jxrInt32Bias) | (uint64(b) + jxrInt32Bias) | (uint64(r0) + jxrInt32Bias) | (uint64(g0) + jxrInt32Bias) | (uint64(b0) + jxrInt32Bias)
+							di := (i + k) * 4
+							dst[di], dst[di+1], dst[di+2], dst[di+3] = byte(min(high, max(0, (r0+round)>>scale))), byte(min(high, max(0, (g0+round)>>scale))), byte(min(high, max(0, (b0+round)>>scale))), 0xff
+						}
+						if ov>>32 != 0 {
+							return fmt.Errorf("%w: JPEG XR 32-bit coefficient range", ErrInvalid)
+						}
+						i += 4
+					}
+					for ; i < n; i++ {
+						sx := xBase + i
+						idx := rowBase + (sx>>4)*vStride + (sx&12)<<2 + (sx & 3)
+						v0, v1, v2 := int64(data[idx]), int64(data[idx+256]), int64(data[idx+512])
+						t := -v1
+						g := v0 - (t >> 1)
+						r := t + g - ((v2 + 1) >> 1)
+						b := v2 + r
+						r0, g0, b0 := r+off, g+off, b+off
+						ov := (uint64(t) + jxrInt32Bias) | (uint64(g) + jxrInt32Bias) | (uint64(r) + jxrInt32Bias) | (uint64(b) + jxrInt32Bias) | (uint64(r0) + jxrInt32Bias) | (uint64(g0) + jxrInt32Bias) | (uint64(b0) + jxrInt32Bias)
+						if ov>>32 != 0 {
+							return fmt.Errorf("%w: JPEG XR 32-bit coefficient range", ErrInvalid)
+						}
+						di := i * 4
+						dst[di], dst[di+1], dst[di+2], dst[di+3] = byte(min(high, max(0, (r0+round)>>scale))), byte(min(high, max(0, (g0+round)>>scale))), byte(min(high, max(0, (b0+round)>>scale))), 0xff
+					}
+				} else {
+					i := 0
+					for ; i < n && (xBase+i)&3 != 0; i++ {
+						sx := xBase + i
+						y0 := int64(data[rowBase+(sx>>4)*vStride+(sx&12)<<2+(sx&3)]) + off
+						if (uint64(y0)+jxrInt32Bias)>>32 != 0 {
+							return fmt.Errorf("%w: JPEG XR 32-bit coefficient range", ErrInvalid)
+						}
+						g := byte(min(high, max(0, (y0+round)>>scale)))
+						di := i * 4
+						dst[di], dst[di+1], dst[di+2], dst[di+3] = g, g, g, 0xff
+					}
+					for ; i+4 <= n; i += 4 {
+						sx := xBase + i
+						idx := rowBase + (sx>>4)*vStride + (sx&12)<<2
+						s := data[idx : idx+4]
+						a0, a1, a2, a3 := s[0], s[1], s[2], s[3]
+						if ((uint32(a0) + jxrSafePixelInt32Limit) | (uint32(a1) + jxrSafePixelInt32Limit) | (uint32(a2) + jxrSafePixelInt32Limit) | (uint32(a3) + jxrSafePixelInt32Limit)) < jxrSafePixelInt32Limit<<1 {
+							g0 := byte(min(255, max(0, (a0+offRound32)>>scale)))
+							g1 := byte(min(255, max(0, (a1+offRound32)>>scale)))
+							g2 := byte(min(255, max(0, (a2+offRound32)>>scale)))
+							g3 := byte(min(255, max(0, (a3+offRound32)>>scale)))
+							d := dst[i*4 : i*4+16]
+							d[0], d[1], d[2], d[3] = g0, g0, g0, 0xff
+							d[4], d[5], d[6], d[7] = g1, g1, g1, 0xff
+							d[8], d[9], d[10], d[11] = g2, g2, g2, 0xff
+							d[12], d[13], d[14], d[15] = g3, g3, g3, 0xff
+							continue
+						}
+						for k := range 4 {
+							y0 := int64(s[k]) + off
+							if (uint64(y0)+jxrInt32Bias)>>32 != 0 {
+								return fmt.Errorf("%w: JPEG XR 32-bit coefficient range", ErrInvalid)
+							}
+							g := byte(min(high, max(0, (y0+round)>>scale)))
+							di := (i + k) * 4
+							dst[di], dst[di+1], dst[di+2], dst[di+3] = g, g, g, 0xff
+						}
+					}
+					for ; i < n; i++ {
+						sx := xBase + i
+						y0 := int64(data[rowBase+(sx>>4)*vStride+(sx&12)<<2+(sx&3)]) + off
+						if (uint64(y0)+jxrInt32Bias)>>32 != 0 {
+							return fmt.Errorf("%w: JPEG XR 32-bit coefficient range", ErrInvalid)
+						}
+						g := byte(min(high, max(0, (y0+round)>>scale)))
+						di := i * 4
+						dst[di], dst[di+1], dst[di+2], dst[di+3] = g, g, g, 0xff
+					}
+				}
+				if alphaView != nil {
+					axBase := start + aLeft
+					i := 0
+					for ; i < n && (axBase+i)&3 != 0; i++ {
+						ax := axBase + i
+						y0 := int64(aData[aRowBase+(ax>>4)*aStride+(ax&12)<<2+(ax&3)]) + aOff
+						if (uint64(y0)+jxrInt32Bias)>>32 != 0 {
+							return fmt.Errorf("%w: JPEG XR 32-bit coefficient range", ErrInvalid)
+						}
+						dst[i*4+3] = byte(min(aHigh, max(0, (y0+aRound)>>aScale)))
+					}
+					for ; i+4 <= n; i += 4 {
+						ax := axBase + i
+						idx := aRowBase + (ax>>4)*aStride + (ax&12)<<2
+						s := aData[idx : idx+4]
+						a0, a1, a2, a3 := s[0], s[1], s[2], s[3]
+						if ((uint32(a0) + jxrSafePixelInt32Limit) | (uint32(a1) + jxrSafePixelInt32Limit) | (uint32(a2) + jxrSafePixelInt32Limit) | (uint32(a3) + jxrSafePixelInt32Limit)) < jxrSafePixelInt32Limit<<1 {
+							d := dst[i*4 : i*4+16]
+							d[3] = byte(min(255, max(0, (a0+aOffRound32)>>aScale)))
+							d[7] = byte(min(255, max(0, (a1+aOffRound32)>>aScale)))
+							d[11] = byte(min(255, max(0, (a2+aOffRound32)>>aScale)))
+							d[15] = byte(min(255, max(0, (a3+aOffRound32)>>aScale)))
+							continue
+						}
+						for k := range 4 {
+							y0 := int64(s[k]) + aOff
+							if (uint64(y0)+jxrInt32Bias)>>32 != 0 {
+								return fmt.Errorf("%w: JPEG XR 32-bit coefficient range", ErrInvalid)
+							}
+							dst[(i+k)*4+3] = byte(min(aHigh, max(0, (y0+aRound)>>aScale)))
+						}
+					}
+					for ; i < n; i++ {
+						ax := axBase + i
+						y0 := int64(aData[aRowBase+(ax>>4)*aStride+(ax&12)<<2+(ax&3)]) + aOff
+						if (uint64(y0)+jxrInt32Bias)>>32 != 0 {
+							return fmt.Errorf("%w: JPEG XR 32-bit coefficient range", ErrInvalid)
+						}
+						dst[i*4+3] = byte(min(aHigh, max(0, (y0+aRound)>>aScale)))
+					}
+				}
+			}
+		}
+		return runCtx.Err()
+	}
+	var err error
+	if d.workers > 1 && ht >= 32 && w*ht >= 16384 {
+		workers, chunkRows, tasks := jxrMacroChunkPlan(ht, 16, d.workers)
+		err = runJXRWorkers(ctx, workers, tasks, func(runCtx context.Context, task int) error {
+			startY := task * chunkRows
+			return runRows(runCtx, startY, min(startY+chunkRows, ht))
+		})
+	} else {
+		err = runRows(ctx, 0, ht)
+	}
+	if err != nil {
+		return nil, true, err
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, true, err
+	}
+	return output, true, nil
 }
 
 // decodeDisplayDirectUnsigned 将已重建的无符号整数系数视图直接融合输出为十六位大端NRGBA64图像
@@ -4745,9 +5354,13 @@ func (d *Decoder) decodeDisplayDirectUnsigned(ctx context.Context, state *jxrCoe
 						di := i * 8
 						dst[di], dst[di+1], dst[di+2], dst[di+3], dst[di+4], dst[di+5], dst[di+6], dst[di+7] = byte(r16>>8), byte(r16), byte(g16>>8), byte(g16), byte(b16>>8), byte(b16), 0xff, 0xff
 					}
-					for ; i+4 <= n; i += 4 {
+					for i+4 <= n {
 						sx := xBase + i
 						idx := rowBase + (sx>>4)*vStride + (sx&12)<<2
+						if jxrUseAVX2 && sx&7 == 0 && i+8 <= n && jxrPackCMYK8NRGBA64(data[idx:], dst[i*8:i*8+64], int32(halfOff), int32(round), scale) {
+							i += 8
+							continue
+						}
 						s0, s1, s2, s3 := data[idx:idx+4], data[idx+256:idx+260], data[idx+512:idx+516], data[idx+768:idx+772]
 						acc := (uint32(s0[0]) + jxrSafePixelInt32Limit) | (uint32(s0[1]) + jxrSafePixelInt32Limit) | (uint32(s0[2]) + jxrSafePixelInt32Limit) | (uint32(s0[3]) + jxrSafePixelInt32Limit) |
 							(uint32(s1[0]) + jxrSafePixelInt32Limit) | (uint32(s1[1]) + jxrSafePixelInt32Limit) | (uint32(s1[2]) + jxrSafePixelInt32Limit) | (uint32(s1[3]) + jxrSafePixelInt32Limit) |
@@ -4770,6 +5383,7 @@ func (d *Decoder) decodeDisplayDirectUnsigned(ctx context.Context, state *jxrCoe
 								di := k * 8
 								d[di], d[di+1], d[di+2], d[di+3], d[di+4], d[di+5], d[di+6], d[di+7] = byte(r16>>8), byte(r16), byte(g16>>8), byte(g16), byte(b16>>8), byte(b16), 0xff, 0xff
 							}
+							i += 4
 							continue
 						}
 						for k := range 4 {
@@ -4782,6 +5396,7 @@ func (d *Decoder) decodeDisplayDirectUnsigned(ctx context.Context, state *jxrCoe
 							di := (i + k) * 8
 							dst[di], dst[di+1], dst[di+2], dst[di+3], dst[di+4], dst[di+5], dst[di+6], dst[di+7] = byte(r16>>8), byte(r16), byte(g16>>8), byte(g16), byte(b16>>8), byte(b16), 0xff, 0xff
 						}
+						i += 4
 					}
 					for ; i < n; i++ {
 						sx := xBase + i

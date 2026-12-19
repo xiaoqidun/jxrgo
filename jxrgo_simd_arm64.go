@@ -82,6 +82,27 @@ func jxrPackRGBPlanar4NEON(s0, s1, s2 *int32, d0, d1, d2 *uint16, offRound, high
 //go:noescape
 func jxrPackCMYKPlanar4NEON(s0, s1, s2, s3 *int32, d0, d1, d2, d3 *uint16, halfOff, round, high int32, scale uint32) bool
 
+// jxrPackGray4NEON 使用ARM64 NEON指令将单个四像素微块安全打包为八位灰度字节
+// 入参: src 源样本首元素指针, dst 目标字节首元素指针, offRound 偏置与舍入之和, scale 右移位数
+// 返回: bool 全部输入处于安全范围内并完成写入时为真
+//
+//go:noescape
+func jxrPackGray4NEON(src *int32, dst *byte, offRound int32, scale uint32) bool
+
+// jxrPackRGB4NEON 使用ARM64 NEON指令将单个四像素微块执行YCoCg到RGB逆变换并交织写入八位不透明RGBA字节
+// 入参: s0, s1, s2 三分量源样本首元素指针, dst 目标字节首元素指针, offRound 偏置与舍入之和, scale 右移位数
+// 返回: bool 全部输入处于安全范围内并完成写入时为真
+//
+//go:noescape
+func jxrPackRGB4NEON(s0, s1, s2 *int32, dst *byte, offRound int32, scale uint32) bool
+
+// jxrPackRGBA4NEON 使用ARM64 NEON指令将单个四像素微块及透明度执行YCoCg到RGB逆变换并交织写入八位非预乘RGBA字节
+// 入参: s0, s1, s2, a 四分量源样本首元素指针, dst 目标字节首元素指针, offRound 主平面偏置与舍入之和, aOffRound 透明度偏置与舍入之和, scale 主平面右移位数, aScale 透明度右移位数
+// 返回: bool 全部输入处于安全范围内并完成写入时为真
+//
+//go:noescape
+func jxrPackRGBA4NEON(s0, s1, s2, a *int32, dst *byte, offRound, aOffRound int32, scale, aScale uint32) bool
+
 // jxrInverse4Int32 执行单个四乘四块的纯三十二位逆变换
 // 入参: v 处于安全范围的十六个三十二位变换系数指针
 func jxrInverse4Int32(v *[16]int32) {
@@ -242,4 +263,76 @@ func jxrPackCMYKPlanar4(s0, s1, s2, s3 []int32, d0, d1, d2, d3 []uint16, halfOff
 	_ = d2[3]
 	_ = d3[3]
 	return jxrPackCMYKPlanar4NEON(&s0[0], &s1[0], &s2[0], &s3[0], &d0[0], &d1[0], &d2[0], &d3[0], halfOff, round, high, uint32(scale))
+}
+
+// jxrPackGray8 将同宏块相邻两微块共八像素安全打包为八位灰度字节，使用ARM64 NEON路径
+// 入参: src 首微块起始切片, dst 目标字节切片, offRound 偏置与舍入之和, scale 右移位数
+// 返回: bool 全部输入处于安全范围内并完成写入时为真
+func jxrPackGray8(src []int32, dst []byte, offRound int32, scale uint8) bool {
+	_ = src[19]
+	_ = dst[7]
+	return jxrPackGray4NEON(&src[0], &dst[0], offRound, uint32(scale)) &&
+		jxrPackGray4NEON(&src[16], &dst[4], offRound, uint32(scale))
+}
+
+// jxrPackRGB8 将同宏块相邻两微块共八像素执行YCoCg到RGB逆变换并交织写入八位不透明RGBA字节，使用ARM64 NEON路径
+// 入参: src 首微块分量零起始切片, dst 目标字节切片, offRound 偏置与舍入之和, scale 右移位数
+// 返回: bool 全部输入处于安全范围内并完成写入时为真
+func jxrPackRGB8(src []int32, dst []byte, offRound int32, scale uint8) bool {
+	_ = src[531]
+	_ = dst[31]
+	return jxrPackRGB4NEON(&src[0], &src[256], &src[512], &dst[0], offRound, uint32(scale)) &&
+		jxrPackRGB4NEON(&src[16], &src[272], &src[528], &dst[16], offRound, uint32(scale))
+}
+
+// jxrPackRGBA8 将同宏块相邻两微块共八像素及透明度执行YCoCg到RGB逆变换并交织写入八位非预乘RGBA字节，使用ARM64 NEON路径
+// 入参: src 主平面首微块分量零起始切片, alpha 透明度首微块起始切片, dst 目标字节切片, offRound 主平面偏置与舍入之和, aOffRound 透明度偏置与舍入之和, scale 主平面右移位数, aScale 透明度右移位数
+// 返回: bool 全部输入处于安全范围内并完成写入时为真
+func jxrPackRGBA8(src, alpha []int32, dst []byte, offRound, aOffRound int32, scale, aScale uint8) bool {
+	_ = src[531]
+	_ = alpha[19]
+	_ = dst[31]
+	return jxrPackRGBA4NEON(&src[0], &src[256], &src[512], &alpha[0], &dst[0], offRound, aOffRound, uint32(scale), uint32(aScale)) &&
+		jxrPackRGBA4NEON(&src[16], &src[272], &src[528], &alpha[16], &dst[16], offRound, aOffRound, uint32(scale), uint32(aScale))
+}
+
+// jxrPackGray4 将单个四像素微块安全打包为八位灰度字节，使用ARM64 NEON路径
+// 入参: src 源样本切片, dst 目标字节切片, offRound 偏置与舍入之和, scale 右移位数
+// 返回: bool 全部输入处于安全范围内并完成写入时为真
+func jxrPackGray4(src []int32, dst []byte, offRound int32, scale uint8) bool {
+	_ = src[3]
+	_ = dst[3]
+	return jxrPackGray4NEON(&src[0], &dst[0], offRound, uint32(scale))
+}
+
+// jxrPackRGB4 将单个四像素微块执行YCoCg到RGB逆变换并交织写入八位不透明RGBA字节，使用ARM64 NEON路径
+// 入参: s0, s1, s2 三分量源样本切片, dst 目标字节切片, offRound 偏置与舍入之和, scale 右移位数
+// 返回: bool 全部输入处于安全范围内并完成写入时为真
+func jxrPackRGB4(s0, s1, s2 []int32, dst []byte, offRound int32, scale uint8) bool {
+	_ = s0[3]
+	_ = s1[3]
+	_ = s2[3]
+	_ = dst[15]
+	return jxrPackRGB4NEON(&s0[0], &s1[0], &s2[0], &dst[0], offRound, uint32(scale))
+}
+
+// jxrPackRGBA4 将单个四像素微块及透明度执行YCoCg到RGB逆变换并交织写入八位非预乘RGBA字节，使用ARM64 NEON路径
+// 入参: s0, s1, s2, a 四分量源样本切片, dst 目标字节切片, offRound 主平面偏置与舍入之和, aOffRound 透明度偏置与舍入之和, scale 主平面右移位数, aScale 透明度右移位数
+// 返回: bool 全部输入处于安全范围内并完成写入时为真
+func jxrPackRGBA4(s0, s1, s2, a []int32, dst []byte, offRound, aOffRound int32, scale, aScale uint8) bool {
+	_ = s0[3]
+	_ = s1[3]
+	_ = s2[3]
+	_ = a[3]
+	_ = dst[15]
+	return jxrPackRGBA4NEON(&s0[0], &s1[0], &s2[0], &a[0], &dst[0], offRound, aOffRound, uint32(scale), uint32(aScale))
+}
+
+// jxrPackCMYK8NRGBA64 将同宏块相邻两微块共八像素执行YUVK到CMYK逆变换并写入大端十六位NRGBA64字节
+// 入参: src 首微块分量零起始切片, dst 目标字节切片, halfOff 半偏置, round 舍入量, scale 右移位数
+// 返回: bool 全部输入处于安全范围内并完成写入时为真
+func jxrPackCMYK8NRGBA64(src []int32, dst []byte, halfOff, round int32, scale uint8) bool {
+	_ = src[787]
+	_ = dst[63]
+	return jxrPackCMYK8NRGBA64Scalar(src, dst, halfOff, round, scale)
 }

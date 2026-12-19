@@ -104,3 +104,52 @@ func jxrPackRGBPlanar4(s0, s1, s2 []int32, d0, d1, d2 []uint16, offRound, high i
 func jxrPackCMYKPlanar4(s0, s1, s2, s3 []int32, d0, d1, d2, d3 []uint16, halfOff, round, high int32, scale uint8) bool {
 	return jxrPackCMYKPlanar4Scalar(s0, s1, s2, s3, d0, d1, d2, d3, halfOff, round, high, scale)
 }
+
+// jxrPackGray8 在无SIMD回退平台将同宏块相邻两微块共八像素安全打包为八位灰度字节
+// 入参: src 首微块起始切片, dst 目标字节切片, offRound 偏置与舍入之和, scale 右移位数
+// 返回: bool 全部输入处于安全范围内并完成写入时为真
+func jxrPackGray8(src []int32, dst []byte, offRound int32, scale uint8) bool {
+	return jxrPackGray8Scalar(src, dst, offRound, scale)
+}
+
+// jxrPackRGB8 在无SIMD回退平台将同宏块相邻两微块共八像素执行YCoCg到RGB逆变换并交织写入八位不透明RGBA字节
+// 入参: src 首微块分量零起始切片, dst 目标字节切片, offRound 偏置与舍入之和, scale 右移位数
+// 返回: bool 全部输入处于安全范围内并完成写入时为真
+func jxrPackRGB8(src []int32, dst []byte, offRound int32, scale uint8) bool {
+	return jxrPackRGB8Scalar(src, dst, offRound, scale)
+}
+
+// jxrPackRGBA8 在无SIMD回退平台将同宏块相邻两微块共八像素及透明度执行YCoCg到RGB逆变换并交织写入八位非预乘RGBA字节
+// 入参: src 主平面首微块分量零起始切片, alpha 透明度首微块起始切片, dst 目标字节切片, offRound 主平面偏置与舍入之和, aOffRound 透明度偏置与舍入之和, scale 主平面右移位数, aScale 透明度右移位数
+// 返回: bool 全部输入处于安全范围内并完成写入时为真
+func jxrPackRGBA8(src, alpha []int32, dst []byte, offRound, aOffRound int32, scale, aScale uint8) bool {
+	return jxrPackRGBA8Scalar(src, alpha, dst, offRound, aOffRound, scale, aScale)
+}
+
+// jxrPackGray4 在无SIMD回退平台将单个四像素微块安全打包为八位灰度字节
+// 入参: src 源样本切片, dst 目标字节切片, offRound 偏置与舍入之和, scale 右移位数
+// 返回: bool 全部输入处于安全范围内并完成写入时为真
+func jxrPackGray4(src []int32, dst []byte, offRound int32, scale uint8) bool {
+	return jxrPackGray4Scalar(src, dst, offRound, scale)
+}
+
+// jxrPackRGB4 在无SIMD回退平台将单个四像素微块执行YCoCg到RGB逆变换并交织写入八位不透明RGBA字节
+// 入参: s0, s1, s2 三分量源样本切片, dst 目标字节切片, offRound 偏置与舍入之和, scale 右移位数
+// 返回: bool 全部输入处于安全范围内并完成写入时为真
+func jxrPackRGB4(s0, s1, s2 []int32, dst []byte, offRound int32, scale uint8) bool {
+	return jxrPackRGB4Scalar(s0, s1, s2, dst, offRound, scale)
+}
+
+// jxrPackRGBA4 在无SIMD回退平台将单个四像素微块及透明度执行YCoCg到RGB逆变换并交织写入八位非预乘RGBA字节
+// 入参: s0, s1, s2, a 四分量源样本切片, dst 目标字节切片, offRound 主平面偏置与舍入之和, aOffRound 透明度偏置与舍入之和, scale 主平面右移位数, aScale 透明度右移位数
+// 返回: bool 全部输入处于安全范围内并完成写入时为真
+func jxrPackRGBA4(s0, s1, s2, a []int32, dst []byte, offRound, aOffRound int32, scale, aScale uint8) bool {
+	return jxrPackRGBA4Scalar(s0, s1, s2, a, dst, offRound, aOffRound, scale, aScale)
+}
+
+// jxrPackCMYK8NRGBA64 在无SIMD回退平台将同宏块相邻两微块共八像素执行YUVK到CMYK逆变换并写入大端十六位NRGBA64字节
+// 入参: src 首微块分量零起始切片, dst 目标字节切片, halfOff 半偏置, round 舍入量, scale 右移位数
+// 返回: bool 全部输入处于安全范围内并完成写入时为真
+func jxrPackCMYK8NRGBA64(src []int32, dst []byte, halfOff, round int32, scale uint8) bool {
+	return jxrPackCMYK8NRGBA64Scalar(src, dst, halfOff, round, scale)
+}
