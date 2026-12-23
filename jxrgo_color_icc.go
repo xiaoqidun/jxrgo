@@ -2209,7 +2209,7 @@ func (curve jxrICCSegmentedCurve) value(input float64) float64 {
 	return curve.segments[index].value(input)
 }
 
-// value 计算公式或在含隐含左端点的均匀样本之间插值，并按ICC.1 §10.14对公式段执行定义域与溢出防护
+// value 计算公式或在含隐含左端点的均匀样本之间插值，并按ICC.1第10.14节对公式段执行定义域与溢出防护
 // 入参: input 分段内的有限输入
 // 返回: float64 有限分段结果
 func (segment jxrICCFloatSegment) value(input float64) float64 {
