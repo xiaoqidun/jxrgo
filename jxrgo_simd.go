@@ -26,6 +26,71 @@ var (
 	jxrUseNEON bool
 )
 
+// jxrUpsampleRowArgs 保存子采样宏块行融合上采样与颜色打包的Go切片参数
+type jxrUpsampleRowArgs struct {
+	data      []int32
+	aData     []int32
+	dst       []byte
+	dst0      []uint16
+	dst1      []uint16
+	dst2      []uint16
+	yOff      int
+	c0Off     int
+	c1Off     int
+	aOff      int
+	stride    int
+	aStride   int
+	mbCount   int
+	vW0       int32
+	vW1       int32
+	wEven0    int32
+	wEven1    int32
+	wOdd0     int32
+	wOdd1     int32
+	prevU     int32
+	prevV     int32
+	lastNextU int32
+	lastNextV int32
+	offRound  int32
+	aOffRound int32
+	high      int32
+	scale     uint8
+	aScale    uint8
+	singleRow bool
+	scale8    bool
+}
+
+// jxrUpsampleRowParams 保存子采样宏块行融合上采样与颜色打包汇编内核的只读参数布局
+type jxrUpsampleRowParams struct {
+	yBase        *int32
+	c0Base       *int32
+	c1Base       *int32
+	aBase        *int32
+	dst          *byte
+	dst0         *uint16
+	dst1         *uint16
+	dst2         *uint16
+	strideBytes  int64
+	aStrideBytes int64
+	mbCount      int64
+	vW0          int32
+	vW1          int32
+	wEven0       int32
+	wEven1       int32
+	wOdd0        int32
+	wOdd1        int32
+	prevU        int32
+	prevV        int32
+	lastNextU    int32
+	lastNextV    int32
+	offRound     int32
+	aOffRound    int32
+	high         int32
+	scale        uint32
+	aScale       uint32
+	flags        uint32
+}
+
 // jxrSafeLimitInt32 返回对应字长模式的纯三十二位零溢出安全上界
 // 入参: longWord 是否使用三十二位范围
 // 返回: uint32 纯三十二位安全偏移上界
@@ -943,4 +1008,347 @@ func jxrPackCMYK8NRGBA64Scalar(src []int32, dst []byte, halfOff, round int32, sc
 		}
 	}
 	return true
+}
+
+// jxrPackRGB16NRGBA64Scalar 在纯三十二位安全范围内对同宏块相邻两微块共八像素执行YCoCg到RGB逆变换并写入大端十六位NRGBA64字节
+// 入参: src 首微块分量零起始切片，各分量间隔二百五十六, dst 长度不少于六十四的目标字节切片, offRound 偏置与舍入之和, high 裁剪上限, scale 右移位数, scale8 是否按八位重复扩展至十六位
+// 返回: bool 全部输入处于安全范围内并完成写入时为真
+func jxrPackRGB16NRGBA64Scalar(src []int32, dst []byte, offRound, high int32, scale uint8, scale8 bool) bool {
+	var ov uint32
+	for _, base := range [2]int{0, 16} {
+		for k := range 4 {
+			i := base + k
+			ov |= (uint32(src[i]) + jxrSafePixelInt32Limit) | (uint32(src[256+i]) + jxrSafePixelInt32Limit) | (uint32(src[512+i]) + jxrSafePixelInt32Limit)
+		}
+	}
+	if ov >= jxrSafePixelInt32Limit<<1 {
+		return false
+	}
+	_ = dst[63]
+	outIdx := 0
+	for _, base := range [2]int{0, 16} {
+		for k := range 4 {
+			i := base + k
+			v0, v1, v2 := src[i], src[256+i], src[512+i]
+			t := -v1
+			g := v0 - (t >> 1)
+			r := t + g - ((v2 + 1) >> 1)
+			b := v2 + r
+			rv := uint16(min(high, max(0, (r+offRound)>>scale)))
+			gv := uint16(min(high, max(0, (g+offRound)>>scale)))
+			bv := uint16(min(high, max(0, (b+offRound)>>scale)))
+			if scale8 {
+				rb, gb, bb := byte(rv), byte(gv), byte(bv)
+				dst[outIdx], dst[outIdx+1], dst[outIdx+2], dst[outIdx+3], dst[outIdx+4], dst[outIdx+5], dst[outIdx+6], dst[outIdx+7] = rb, rb, gb, gb, bb, bb, 0xff, 0xff
+			} else {
+				dst[outIdx], dst[outIdx+1], dst[outIdx+2], dst[outIdx+3], dst[outIdx+4], dst[outIdx+5], dst[outIdx+6], dst[outIdx+7] = byte(rv>>8), byte(rv), byte(gv>>8), byte(gv), byte(bv>>8), byte(bv), 0xff, 0xff
+			}
+			outIdx += 8
+		}
+	}
+	return true
+}
+
+// jxrUpsampleSafePairScalar 在纯三十二位安全范围内加载并水平上采样单个宏块行的十六像素亮度与色度
+// 入参: args 行参数, mb 当前宏块序号, prevU, prevV 上一宏块末列色度, yOut, uOut, vOut 十六像素输出缓冲
+// 返回: int32 本宏块末列U, int32 本宏块末列V, bool 全部参与样本处于安全范围内时为真
+func jxrUpsampleSafePairScalar(args *jxrUpsampleRowArgs, mb int, prevU, prevV int32, yOut, uOut, vOut *[16]int32) (int32, int32, bool) {
+	data, stride := args.data, args.stride
+	yBase := args.yOff + mb*stride
+	c0Base := args.c0Off + mb*stride
+	c1Base := args.c1Off + mb*stride
+	var ov uint32
+	for grp := range 4 {
+		o := yBase + grp*16
+		y0, y1, y2, y3 := data[o], data[o+1], data[o+2], data[o+3]
+		ov |= (uint32(y0) + jxrSafePixelInt32Limit) | (uint32(y1) + jxrSafePixelInt32Limit) | (uint32(y2) + jxrSafePixelInt32Limit) | (uint32(y3) + jxrSafePixelInt32Limit)
+		yOut[grp*4], yOut[grp*4+1], yOut[grp*4+2], yOut[grp*4+3] = y0, y1, y2, y3
+	}
+	var uCur, vCur [8]int32
+	if args.singleRow {
+		for grp := range 2 {
+			co := c0Base + grp*16
+			for k := range 4 {
+				u := data[co+256+k]
+				v := data[co+512+k]
+				ov |= (uint32(u) + jxrSafePixelInt32Limit) | (uint32(v) + jxrSafePixelInt32Limit)
+				uCur[grp*4+k], vCur[grp*4+k] = u, v
+			}
+		}
+	} else {
+		vW0, vW1 := args.vW0, args.vW1
+		for grp := range 2 {
+			co0 := c0Base + grp*16
+			co1 := c1Base + grp*16
+			for k := range 4 {
+				u0, u1 := data[co0+256+k], data[co1+256+k]
+				v0, v1 := data[co0+512+k], data[co1+512+k]
+				ov |= (uint32(u0) + jxrSafePixelInt32Limit) | (uint32(u1) + jxrSafePixelInt32Limit) | (uint32(v0) + jxrSafePixelInt32Limit) | (uint32(v1) + jxrSafePixelInt32Limit)
+				uCur[grp*4+k] = (vW0*u0 + vW1*u1 + 4) >> 3
+				vCur[grp*4+k] = (vW0*v0 + vW1*v1 + 4) >> 3
+			}
+		}
+	}
+	nextU, nextV := args.lastNextU, args.lastNextV
+	if mb+1 < args.mbCount {
+		nc0 := c0Base + stride
+		if args.singleRow {
+			nextU, nextV = data[nc0+256], data[nc0+512]
+			ov |= (uint32(nextU) + jxrSafePixelInt32Limit) | (uint32(nextV) + jxrSafePixelInt32Limit)
+		} else {
+			nc1 := c1Base + stride
+			nu0, nu1 := data[nc0+256], data[nc1+256]
+			nv0, nv1 := data[nc0+512], data[nc1+512]
+			ov |= (uint32(nu0) + jxrSafePixelInt32Limit) | (uint32(nu1) + jxrSafePixelInt32Limit) | (uint32(nv0) + jxrSafePixelInt32Limit) | (uint32(nv1) + jxrSafePixelInt32Limit)
+			nextU = (args.vW0*nu0 + args.vW1*nu1 + 4) >> 3
+			nextV = (args.vW0*nv0 + args.vW1*nv1 + 4) >> 3
+		}
+	}
+	if ov >= jxrSafePixelInt32Limit<<1 {
+		return 0, 0, false
+	}
+	wE0, wE1, wO0, wO1 := args.wEven0, args.wEven1, args.wOdd0, args.wOdd1
+	pU, pV := prevU, prevV
+	for k := range 8 {
+		cU, cV := uCur[k], vCur[k]
+		nU, nV := nextU, nextV
+		if k < 7 {
+			nU, nV = uCur[k+1], vCur[k+1]
+		}
+		uOut[k*2] = (wE0*cU + wE1*pU + 4) >> 3
+		vOut[k*2] = (wE0*cV + wE1*pV + 4) >> 3
+		uOut[k*2+1] = (wO0*cU + wO1*nU + 4) >> 3
+		vOut[k*2+1] = (wO0*cV + wO1*nV + 4) >> 3
+		pU, pV = cU, cV
+	}
+	return uCur[7], vCur[7], true
+}
+
+// jxrPackUpsampledRGB8RowScalar 标量融合执行子采样宏块行的色度上采样、YCoCg逆变换与不透明RGBA8打包
+// 入参: args 子采样宏块行参数
+// 返回: int 已安全完成的完整宏块数
+func jxrPackUpsampledRGB8RowScalar(args *jxrUpsampleRowArgs) int {
+	if args.mbCount <= 0 {
+		return 0
+	}
+	prevU, prevV := args.prevU, args.prevV
+	offRound, scale := args.offRound, args.scale
+	dst := args.dst
+	var yBuf, uBuf, vBuf [16]int32
+	for mb := range args.mbCount {
+		nextPrevU, nextPrevV, ok := jxrUpsampleSafePairScalar(args, mb, prevU, prevV, &yBuf, &uBuf, &vBuf)
+		if !ok {
+			return mb
+		}
+		out := dst[mb*64 : mb*64+64]
+		for k := range 16 {
+			t := -uBuf[k]
+			g := yBuf[k] - (t >> 1)
+			r := t + g - ((vBuf[k] + 1) >> 1)
+			b := vBuf[k] + r
+			di := k * 4
+			out[di] = byte(min(255, max(0, (r+offRound)>>scale)))
+			out[di+1] = byte(min(255, max(0, (g+offRound)>>scale)))
+			out[di+2] = byte(min(255, max(0, (b+offRound)>>scale)))
+			out[di+3] = 0xff
+		}
+		prevU, prevV = nextPrevU, nextPrevV
+	}
+	return args.mbCount
+}
+
+// jxrPackUpsampledRGBA8RowScalar 标量融合执行子采样宏块行的色度上采样、YCoCg逆变换与含透明度NRGBA8打包
+// 入参: args 子采样宏块行参数
+// 返回: int 已安全完成的完整宏块数
+func jxrPackUpsampledRGBA8RowScalar(args *jxrUpsampleRowArgs) int {
+	if args.mbCount <= 0 {
+		return 0
+	}
+	prevU, prevV := args.prevU, args.prevV
+	offRound, aOffRound, scale, aScale := args.offRound, args.aOffRound, args.scale, args.aScale
+	aData, aOff, aStride, dst := args.aData, args.aOff, args.aStride, args.dst
+	var yBuf, uBuf, vBuf, aBuf [16]int32
+	for mb := range args.mbCount {
+		var aOv uint32
+		ab := aOff + mb*aStride
+		for grp := range 4 {
+			o := ab + grp*16
+			a0, a1, a2, a3 := aData[o], aData[o+1], aData[o+2], aData[o+3]
+			aOv |= (uint32(a0) + jxrSafePixelInt32Limit) | (uint32(a1) + jxrSafePixelInt32Limit) | (uint32(a2) + jxrSafePixelInt32Limit) | (uint32(a3) + jxrSafePixelInt32Limit)
+			aBuf[grp*4], aBuf[grp*4+1], aBuf[grp*4+2], aBuf[grp*4+3] = a0, a1, a2, a3
+		}
+		if aOv >= jxrSafePixelInt32Limit<<1 {
+			return mb
+		}
+		nextPrevU, nextPrevV, ok := jxrUpsampleSafePairScalar(args, mb, prevU, prevV, &yBuf, &uBuf, &vBuf)
+		if !ok {
+			return mb
+		}
+		out := dst[mb*64 : mb*64+64]
+		for k := range 16 {
+			t := -uBuf[k]
+			g := yBuf[k] - (t >> 1)
+			r := t + g - ((vBuf[k] + 1) >> 1)
+			b := vBuf[k] + r
+			di := k * 4
+			out[di] = byte(min(255, max(0, (r+offRound)>>scale)))
+			out[di+1] = byte(min(255, max(0, (g+offRound)>>scale)))
+			out[di+2] = byte(min(255, max(0, (b+offRound)>>scale)))
+			out[di+3] = byte(min(255, max(0, (aBuf[k]+aOffRound)>>aScale)))
+		}
+		prevU, prevV = nextPrevU, nextPrevV
+	}
+	return args.mbCount
+}
+
+// jxrPackUpsampledRGBPlanarRowScalar 标量融合执行子采样宏块行的色度上采样、YCoCg逆变换并写入三平面十六位切片
+// 入参: args 子采样宏块行参数
+// 返回: int 已安全完成的完整宏块数
+func jxrPackUpsampledRGBPlanarRowScalar(args *jxrUpsampleRowArgs) int {
+	if args.mbCount <= 0 {
+		return 0
+	}
+	prevU, prevV := args.prevU, args.prevV
+	offRound, high, scale := args.offRound, args.high, args.scale
+	d0, d1, d2 := args.dst0, args.dst1, args.dst2
+	var yBuf, uBuf, vBuf [16]int32
+	for mb := range args.mbCount {
+		nextPrevU, nextPrevV, ok := jxrUpsampleSafePairScalar(args, mb, prevU, prevV, &yBuf, &uBuf, &vBuf)
+		if !ok {
+			return mb
+		}
+		base := mb * 16
+		o0, o1, o2 := d0[base:base+16], d1[base:base+16], d2[base:base+16]
+		for k := range 16 {
+			t := -uBuf[k]
+			g := yBuf[k] - (t >> 1)
+			r := t + g - ((vBuf[k] + 1) >> 1)
+			b := vBuf[k] + r
+			o0[k] = uint16(min(high, max(0, (r+offRound)>>scale)))
+			o1[k] = uint16(min(high, max(0, (g+offRound)>>scale)))
+			o2[k] = uint16(min(high, max(0, (b+offRound)>>scale)))
+		}
+		prevU, prevV = nextPrevU, nextPrevV
+	}
+	return args.mbCount
+}
+
+// jxrPackUpsampledRGBNRGBA64RowScalar 标量融合执行子采样宏块行的色度上采样、YCoCg逆变换与大端NRGBA64打包
+// 入参: args 子采样宏块行参数
+// 返回: int 已安全完成的完整宏块数
+func jxrPackUpsampledRGBNRGBA64RowScalar(args *jxrUpsampleRowArgs) int {
+	if args.mbCount <= 0 {
+		return 0
+	}
+	prevU, prevV := args.prevU, args.prevV
+	offRound, high, scale, scale8 := args.offRound, args.high, args.scale, args.scale8
+	dst := args.dst
+	var yBuf, uBuf, vBuf [16]int32
+	for mb := range args.mbCount {
+		nextPrevU, nextPrevV, ok := jxrUpsampleSafePairScalar(args, mb, prevU, prevV, &yBuf, &uBuf, &vBuf)
+		if !ok {
+			return mb
+		}
+		out := dst[mb*128 : mb*128+128]
+		for k := range 16 {
+			t := -uBuf[k]
+			g := yBuf[k] - (t >> 1)
+			r := t + g - ((vBuf[k] + 1) >> 1)
+			b := vBuf[k] + r
+			rv := uint16(min(high, max(0, (r+offRound)>>scale)))
+			gv := uint16(min(high, max(0, (g+offRound)>>scale)))
+			bv := uint16(min(high, max(0, (b+offRound)>>scale)))
+			di := k * 8
+			if scale8 {
+				rb, gb, bb := byte(rv), byte(gv), byte(bv)
+				out[di], out[di+1], out[di+2], out[di+3], out[di+4], out[di+5], out[di+6], out[di+7] = rb, rb, gb, gb, bb, bb, 0xff, 0xff
+			} else {
+				out[di], out[di+1], out[di+2], out[di+3], out[di+4], out[di+5], out[di+6], out[di+7] = byte(rv>>8), byte(rv), byte(gv>>8), byte(gv), byte(bv>>8), byte(bv), 0xff, 0xff
+			}
+		}
+		prevU, prevV = nextPrevU, nextPrevV
+	}
+	return args.mbCount
+}
+
+// jxrBuildUpsampleRowParams 校验切片边界并构造传给汇编内核的子采样融合行参数
+// 入参: args Go切片参数, mode 输出模式常量（0为RGBA8，1为NRGBA8，2为Planar16，3为NRGBA64）
+// 返回: jxrUpsampleRowParams 汇编只读参数, bool 是否满足全部内存边界条件
+func jxrBuildUpsampleRowParams(args *jxrUpsampleRowArgs, mode int) (jxrUpsampleRowParams, bool) {
+	var p jxrUpsampleRowParams
+	n := args.mbCount
+	if n <= 0 || args.stride < 768 || args.yOff < 0 || args.c0Off < 0 || (!args.singleRow && args.c1Off < 0) {
+		return p, false
+	}
+	last := (n - 1) * args.stride
+	yMax := args.yOff + last + 51
+	c0Max := args.c0Off + last + 531
+	if yMax >= len(args.data) || c0Max >= len(args.data) {
+		return p, false
+	}
+	c1Ptr := &args.data[args.c0Off]
+	if !args.singleRow {
+		c1Max := args.c1Off + last + 531
+		if c1Max >= len(args.data) {
+			return p, false
+		}
+		c1Ptr = &args.data[args.c1Off]
+	}
+	var flags uint32
+	if args.singleRow {
+		flags |= 1
+	}
+	if args.scale8 {
+		flags |= 2
+	}
+	p = jxrUpsampleRowParams{
+		yBase:       &args.data[args.yOff],
+		c0Base:      &args.data[args.c0Off],
+		c1Base:      c1Ptr,
+		strideBytes: int64(args.stride) * 4,
+		mbCount:     int64(n),
+		vW0:         args.vW0,
+		vW1:         args.vW1,
+		wEven0:      args.wEven0,
+		wEven1:      args.wEven1,
+		wOdd0:       args.wOdd0,
+		wOdd1:       args.wOdd1,
+		prevU:       args.prevU,
+		prevV:       args.prevV,
+		lastNextU:   args.lastNextU,
+		lastNextV:   args.lastNextV,
+		offRound:    args.offRound,
+		aOffRound:   args.aOffRound,
+		high:        args.high,
+		scale:       uint32(args.scale),
+		aScale:      uint32(args.aScale),
+		flags:       flags,
+	}
+	switch mode {
+	case 0:
+		if len(args.dst) < n*64 {
+			return p, false
+		}
+		p.dst = &args.dst[0]
+	case 1:
+		if len(args.dst) < n*64 || args.aOff < 0 || args.aStride < 256 || args.aOff+(n-1)*args.aStride+51 >= len(args.aData) {
+			return p, false
+		}
+		p.dst = &args.dst[0]
+		p.aBase = &args.aData[args.aOff]
+		p.aStrideBytes = int64(args.aStride) * 4
+	case 2:
+		if len(args.dst0) < n*16 || len(args.dst1) < n*16 || len(args.dst2) < n*16 {
+			return p, false
+		}
+		p.dst0, p.dst1, p.dst2 = &args.dst0[0], &args.dst1[0], &args.dst2[0]
+	case 3:
+		if len(args.dst) < n*128 {
+			return p, false
+		}
+		p.dst = &args.dst[0]
+	default:
+		return p, false
+	}
+	return p, true
 }

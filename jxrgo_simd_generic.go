@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//go:build !amd64 && !arm64
+//go:build (!amd64 && !arm64) || purego
 
 package jxrgo
 
@@ -199,4 +199,39 @@ func jxrPackRGBA4(s0, s1, s2, a []int32, dst []byte, offRound, aOffRound int32, 
 // 返回: bool 全部输入处于安全范围内并完成写入时为真
 func jxrPackCMYK8NRGBA64(src []int32, dst []byte, halfOff, round int32, scale uint8) bool {
 	return jxrPackCMYK8NRGBA64Scalar(src, dst, halfOff, round, scale)
+}
+
+// jxrPackRGB16NRGBA64 在无SIMD回退平台对同宏块相邻两微块共八像素执行YCoCg到RGB逆变换并写入大端十六位NRGBA64字节
+// 入参: src 首微块分量零起始切片, dst 目标字节切片, offRound 偏置与舍入之和, high 裁剪上限, scale 右移位数, scale8 是否按八位重复扩展至十六位
+// 返回: bool 全部输入处于安全范围内并完成写入时为真
+func jxrPackRGB16NRGBA64(src []int32, dst []byte, offRound, high int32, scale uint8, scale8 bool) bool {
+	return jxrPackRGB16NRGBA64Scalar(src, dst, offRound, high, scale, scale8)
+}
+
+// jxrPackUpsampledRGB8Row 在无SIMD回退平台融合执行子采样宏块行的色度上采样、YCoCg逆变换与不透明RGBA8打包
+// 入参: args 子采样宏块行参数
+// 返回: int 已安全完成的完整宏块数
+func jxrPackUpsampledRGB8Row(args *jxrUpsampleRowArgs) int {
+	return jxrPackUpsampledRGB8RowScalar(args)
+}
+
+// jxrPackUpsampledRGBA8Row 在无SIMD回退平台融合执行子采样宏块行的色度上采样、YCoCg逆变换与含透明度NRGBA8打包
+// 入参: args 子采样宏块行参数
+// 返回: int 已安全完成的完整宏块数
+func jxrPackUpsampledRGBA8Row(args *jxrUpsampleRowArgs) int {
+	return jxrPackUpsampledRGBA8RowScalar(args)
+}
+
+// jxrPackUpsampledRGBPlanarRow 在无SIMD回退平台融合执行子采样宏块行的色度上采样、YCoCg逆变换并写入三平面十六位切片
+// 入参: args 子采样宏块行参数
+// 返回: int 已安全完成的完整宏块数
+func jxrPackUpsampledRGBPlanarRow(args *jxrUpsampleRowArgs) int {
+	return jxrPackUpsampledRGBPlanarRowScalar(args)
+}
+
+// jxrPackUpsampledRGBNRGBA64Row 在无SIMD回退平台融合执行子采样宏块行的色度上采样、YCoCg逆变换与大端NRGBA64打包
+// 入参: args 子采样宏块行参数
+// 返回: int 已安全完成的完整宏块数
+func jxrPackUpsampledRGBNRGBA64Row(args *jxrUpsampleRowArgs) int {
+	return jxrPackUpsampledRGBNRGBA64RowScalar(args)
 }

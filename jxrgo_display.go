@@ -203,6 +203,515 @@ type jxrYCCFastRow struct {
 	nearest      bool
 }
 
+// jxrDisplayStreamOutput 持有流式宏块行直出至标准显示图像所需的输出缓冲与缩放参数
+type jxrDisplayStreamOutput struct {
+	source    *jxrRasterSource
+	pix       []byte
+	rowStride int
+	w         int
+	ht        int
+	target    uint8
+	scale8    bool
+	aOff      int64
+	aRound    int64
+	aHigh     int64
+	aScale    uint8
+	hasAlpha  bool
+}
+
+// jxrCheckAlphaViewRing 校验全分辨率或三槽环形透明度单通道视图的边界与连续布局
+// 入参: v 透明度视图, left, top 采样起点, width, height 采样尺寸
+// 返回: jxrUnsignedViewLayout 视图基址与步长, uint8 环模式标志, [3]uint8 物理槽映射, bool 是否满足直访条件
+func jxrCheckAlphaViewRing(v *jxrComponentView, left, top, width, height int) (jxrUnsignedViewLayout, uint8, [3]uint8, bool) {
+	var layout jxrUnsignedViewLayout
+	if v == nil || width <= 0 || height <= 0 || left < 0 || top < 0 || len(v.data) == 0 {
+		return layout, 0, [3]uint8{}, false
+	}
+	if (v.ring != 0 && v.ring != 1) || v.xShift != 4 || v.yShift != 4 || v.micro != 4 || v.columns <= 0 || v.stride < 256 || v.offset < 0 {
+		return layout, 0, [3]uint8{}, false
+	}
+	if left+width > v.width || top+height > v.height {
+		return layout, 0, [3]uint8{}, false
+	}
+	maxRow := (top + height - 1) >> 4
+	if v.ring != 0 {
+		if maxRow >= 3 || v.ringRows[0] >= 3 || v.ringRows[1] >= 3 || v.ringRows[2] >= 3 {
+			return layout, 0, [3]uint8{}, false
+		}
+		maxRow = max(int(v.ringRows[0]), max(int(v.ringRows[1]), int(v.ringRows[2])))
+	}
+	maxCol := (left + width - 1) >> 4
+	if maxCol >= v.columns {
+		return layout, 0, [3]uint8{}, false
+	}
+	maxIdx := (maxRow*v.columns+maxCol)*v.stride + v.offset + 255
+	if maxIdx < 0 || maxIdx >= len(v.data) {
+		return layout, 0, [3]uint8{}, false
+	}
+	return jxrUnsignedViewLayout{data: v.data, stride: v.stride, cols: v.columns, offset: v.offset}, v.ring, v.ringRows, true
+}
+
+// jxrSafeChromaScalar 判断已垂直插值的单个色度值是否处于三十二位安全融合范围内
+// 入参: v 色度值
+// 返回: bool 位于安全范围内时为真
+func jxrSafeChromaScalar(v int64) bool {
+	return uint64(v+int64(jxrSafePixelInt32Limit)) < uint64(jxrSafePixelInt32Limit)<<1
+}
+
+// jxrWriteUpsampledDirect8Span 使用六十四位精确算术对子采样RGB单行指定水平区间执行色度上采样与八位RGBA打包
+// 入参: layout 上采样布局, lRowBase 亮度行基址, cRowBase0, cRowBase1 色度上下行基址, vW0, vW 垂直权重, singleRow 是否单行读取, wEven, wOdd 水平邻权重, sxStart 起始源列号, count 像素数, alignedAlpha 是否同步写入透明度, aData 透明度缓冲, aRowBase 透明度行基址, aStride 透明度宏块步长, aLeftStart 透明度起始源列号, aOff, aRound, aHigh, aScale 透明度缩放参数, dst 目标RGBA字节切片
+// 返回: error 三十二位数值范围错误
+func jxrWriteUpsampledDirect8Span(layout *jxrUpsampledViewLayout, lRowBase, cRowBase0, cRowBase1 int, vW0, vW int64, singleRow bool, wEven, wOdd int64, sxStart, count int, alignedAlpha bool, aData []int32, aRowBase, aStride, aLeftStart int, aOff, aRound, aHigh int64, aScale uint8, dst []byte) error {
+	if count <= 0 {
+		return nil
+	}
+	data, vStride, cWidth := layout.data, layout.stride, layout.cWidth
+	off, round, high, scale := layout.off, layout.round, layout.high, layout.scale
+	wEven0, wOdd0 := 8-wEven, 8-wOdd
+	k := sxStart >> 1
+	curU, curV := jxrLoadChromaSample(data, vStride, cRowBase0, cRowBase1, vW0, vW, singleRow, k)
+	prevU, prevV := curU, curV
+	if k > 0 && sxStart&1 == 0 {
+		prevU, prevV = jxrLoadChromaSample(data, vStride, cRowBase0, cRowBase1, vW0, vW, singleRow, k-1)
+	}
+	nextU, nextV := curU, curV
+	if (sxStart&1 != 0 || count > 1) && k+1 < cWidth {
+		nextU, nextV = jxrLoadChromaSample(data, vStride, cRowBase0, cRowBase1, vW0, vW, singleRow, k+1)
+	}
+	x := 0
+	if sxStart&1 != 0 {
+		lIdx := lRowBase + (sxStart>>4)*vStride + (sxStart&12)<<2 + (sxStart & 3)
+		u0 := (wOdd0*curU + wOdd*nextU + 4) >> 3
+		v0 := (wOdd0*curV + wOdd*nextV + 4) >> 3
+		r, g, b, ok := jxrFastUnsignedRGB3(int64(data[lIdx]), u0, v0, off, round, high, scale)
+		if !ok {
+			return fmt.Errorf("%w: JPEG XR 32-bit coefficient range", ErrInvalid)
+		}
+		ab := byte(0xff)
+		if alignedAlpha {
+			ax := aLeftStart
+			av, aOK := jxrFastUnsignedGray1(int64(aData[aRowBase+(ax>>4)*aStride+(ax&12)<<2+(ax&3)]), aOff, aRound, aHigh, aScale)
+			if !aOK {
+				return fmt.Errorf("%w: JPEG XR 32-bit coefficient range", ErrInvalid)
+			}
+			ab = byte(av)
+		}
+		dst[0], dst[1], dst[2], dst[3] = byte(r), byte(g), byte(b), ab
+		prevU, prevV = curU, curV
+		curU, curV = nextU, nextV
+		k++
+		x = 1
+		if x+1 < count {
+			if k+1 < cWidth {
+				nextU, nextV = jxrLoadChromaSample(data, vStride, cRowBase0, cRowBase1, vW0, vW, singleRow, k+1)
+			} else {
+				nextU, nextV = curU, curV
+			}
+		}
+	}
+	for ; x+2 <= count; x += 2 {
+		sx := sxStart + x
+		lIdx := lRowBase + (sx>>4)*vStride + (sx&12)<<2 + (sx & 3)
+		u0 := (wEven0*curU + wEven*prevU + 4) >> 3
+		v0 := (wEven0*curV + wEven*prevV + 4) >> 3
+		r0, g0, b0, ok0 := jxrFastUnsignedRGB3(int64(data[lIdx]), u0, v0, off, round, high, scale)
+		u1 := (wOdd0*curU + wOdd*nextU + 4) >> 3
+		v1 := (wOdd0*curV + wOdd*nextV + 4) >> 3
+		r1, g1, b1, ok1 := jxrFastUnsignedRGB3(int64(data[lIdx+1]), u1, v1, off, round, high, scale)
+		if !ok0 || !ok1 {
+			return fmt.Errorf("%w: JPEG XR 32-bit coefficient range", ErrInvalid)
+		}
+		a0, a1 := byte(0xff), byte(0xff)
+		if alignedAlpha {
+			ax0, ax1 := aLeftStart+x, aLeftStart+x+1
+			av0, aOK0 := jxrFastUnsignedGray1(int64(aData[aRowBase+(ax0>>4)*aStride+(ax0&12)<<2+(ax0&3)]), aOff, aRound, aHigh, aScale)
+			av1, aOK1 := jxrFastUnsignedGray1(int64(aData[aRowBase+(ax1>>4)*aStride+(ax1&12)<<2+(ax1&3)]), aOff, aRound, aHigh, aScale)
+			if !aOK0 || !aOK1 {
+				return fmt.Errorf("%w: JPEG XR 32-bit coefficient range", ErrInvalid)
+			}
+			a0, a1 = byte(av0), byte(av1)
+		}
+		di := x * 4
+		dst[di], dst[di+1], dst[di+2], dst[di+3] = byte(r0), byte(g0), byte(b0), a0
+		dst[di+4], dst[di+5], dst[di+6], dst[di+7] = byte(r1), byte(g1), byte(b1), a1
+		prevU, prevV = curU, curV
+		curU, curV = nextU, nextV
+		k++
+		if x+3 < count {
+			if k+1 < cWidth {
+				nextU, nextV = jxrLoadChromaSample(data, vStride, cRowBase0, cRowBase1, vW0, vW, singleRow, k+1)
+			} else {
+				nextU, nextV = curU, curV
+			}
+		}
+	}
+	if x < count {
+		sx := sxStart + x
+		lIdx := lRowBase + (sx>>4)*vStride + (sx&12)<<2 + (sx & 3)
+		u0 := (wEven0*curU + wEven*prevU + 4) >> 3
+		v0 := (wEven0*curV + wEven*prevV + 4) >> 3
+		r0, g0, b0, ok := jxrFastUnsignedRGB3(int64(data[lIdx]), u0, v0, off, round, high, scale)
+		if !ok {
+			return fmt.Errorf("%w: JPEG XR 32-bit coefficient range", ErrInvalid)
+		}
+		ab := byte(0xff)
+		if alignedAlpha {
+			ax := aLeftStart + x
+			av, aOK := jxrFastUnsignedGray1(int64(aData[aRowBase+(ax>>4)*aStride+(ax&12)<<2+(ax&3)]), aOff, aRound, aHigh, aScale)
+			if !aOK {
+				return fmt.Errorf("%w: JPEG XR 32-bit coefficient range", ErrInvalid)
+			}
+			ab = byte(av)
+		}
+		di := x * 4
+		dst[di], dst[di+1], dst[di+2], dst[di+3] = byte(r0), byte(g0), byte(b0), ab
+	}
+	return nil
+}
+
+// jxrWriteUpsampledDirect64Span 使用六十四位精确算术对子采样RGB单行指定水平区间执行色度上采样与大端NRGBA64打包
+// 入参: layout 上采样布局, lRowBase 亮度行基址, cRowBase0, cRowBase1 色度上下行基址, vW0, vW 垂直权重, singleRow 是否单行读取, wEven, wOdd 水平邻权重, sxStart 起始源列号, count 像素数, scale8 是否八位重复扩展, dst 目标NRGBA64字节切片
+// 返回: error 三十二位数值范围错误
+func jxrWriteUpsampledDirect64Span(layout *jxrUpsampledViewLayout, lRowBase, cRowBase0, cRowBase1 int, vW0, vW int64, singleRow bool, wEven, wOdd int64, sxStart, count int, scale8 bool, dst []byte) error {
+	if count <= 0 {
+		return nil
+	}
+	data, vStride, cWidth := layout.data, layout.stride, layout.cWidth
+	off, round, high, scale := layout.off, layout.round, layout.high, layout.scale
+	wEven0, wOdd0 := 8-wEven, 8-wOdd
+	k := sxStart >> 1
+	curU, curV := jxrLoadChromaSample(data, vStride, cRowBase0, cRowBase1, vW0, vW, singleRow, k)
+	prevU, prevV := curU, curV
+	if k > 0 && sxStart&1 == 0 {
+		prevU, prevV = jxrLoadChromaSample(data, vStride, cRowBase0, cRowBase1, vW0, vW, singleRow, k-1)
+	}
+	nextU, nextV := curU, curV
+	if (sxStart&1 != 0 || count > 1) && k+1 < cWidth {
+		nextU, nextV = jxrLoadChromaSample(data, vStride, cRowBase0, cRowBase1, vW0, vW, singleRow, k+1)
+	}
+	x := 0
+	if sxStart&1 != 0 {
+		lIdx := lRowBase + (sxStart>>4)*vStride + (sxStart&12)<<2 + (sxStart & 3)
+		u0 := (wOdd0*curU + wOdd*nextU + 4) >> 3
+		v0 := (wOdd0*curV + wOdd*nextV + 4) >> 3
+		r, g, b, ok := jxrFastUnsignedRGB3(int64(data[lIdx]), u0, v0, off, round, high, scale)
+		if !ok {
+			return fmt.Errorf("%w: JPEG XR 32-bit coefficient range", ErrInvalid)
+		}
+		rh, rl := jxrDirectExpand16(r, scale8)
+		gh, gl := jxrDirectExpand16(g, scale8)
+		bh, bl := jxrDirectExpand16(b, scale8)
+		dst[0], dst[1], dst[2], dst[3], dst[4], dst[5], dst[6], dst[7] = rh, rl, gh, gl, bh, bl, 0xff, 0xff
+		prevU, prevV = curU, curV
+		curU, curV = nextU, nextV
+		k++
+		x = 1
+		if x+1 < count {
+			if k+1 < cWidth {
+				nextU, nextV = jxrLoadChromaSample(data, vStride, cRowBase0, cRowBase1, vW0, vW, singleRow, k+1)
+			} else {
+				nextU, nextV = curU, curV
+			}
+		}
+	}
+	for ; x+2 <= count; x += 2 {
+		sx := sxStart + x
+		lIdx := lRowBase + (sx>>4)*vStride + (sx&12)<<2 + (sx & 3)
+		u0 := (wEven0*curU + wEven*prevU + 4) >> 3
+		v0 := (wEven0*curV + wEven*prevV + 4) >> 3
+		r0, g0, b0, ok0 := jxrFastUnsignedRGB3(int64(data[lIdx]), u0, v0, off, round, high, scale)
+		u1 := (wOdd0*curU + wOdd*nextU + 4) >> 3
+		v1 := (wOdd0*curV + wOdd*nextV + 4) >> 3
+		r1, g1, b1, ok1 := jxrFastUnsignedRGB3(int64(data[lIdx+1]), u1, v1, off, round, high, scale)
+		if !ok0 || !ok1 {
+			return fmt.Errorf("%w: JPEG XR 32-bit coefficient range", ErrInvalid)
+		}
+		di := x * 8
+		rh0, rl0 := jxrDirectExpand16(r0, scale8)
+		gh0, gl0 := jxrDirectExpand16(g0, scale8)
+		bh0, bl0 := jxrDirectExpand16(b0, scale8)
+		dst[di], dst[di+1], dst[di+2], dst[di+3], dst[di+4], dst[di+5], dst[di+6], dst[di+7] = rh0, rl0, gh0, gl0, bh0, bl0, 0xff, 0xff
+		rh1, rl1 := jxrDirectExpand16(r1, scale8)
+		gh1, gl1 := jxrDirectExpand16(g1, scale8)
+		bh1, bl1 := jxrDirectExpand16(b1, scale8)
+		dst[di+8], dst[di+9], dst[di+10], dst[di+11], dst[di+12], dst[di+13], dst[di+14], dst[di+15] = rh1, rl1, gh1, gl1, bh1, bl1, 0xff, 0xff
+		prevU, prevV = curU, curV
+		curU, curV = nextU, nextV
+		k++
+		if x+3 < count {
+			if k+1 < cWidth {
+				nextU, nextV = jxrLoadChromaSample(data, vStride, cRowBase0, cRowBase1, vW0, vW, singleRow, k+1)
+			} else {
+				nextU, nextV = curU, curV
+			}
+		}
+	}
+	if x < count {
+		sx := sxStart + x
+		lIdx := lRowBase + (sx>>4)*vStride + (sx&12)<<2 + (sx & 3)
+		u0 := (wEven0*curU + wEven*prevU + 4) >> 3
+		v0 := (wEven0*curV + wEven*prevV + 4) >> 3
+		r0, g0, b0, ok := jxrFastUnsignedRGB3(int64(data[lIdx]), u0, v0, off, round, high, scale)
+		if !ok {
+			return fmt.Errorf("%w: JPEG XR 32-bit coefficient range", ErrInvalid)
+		}
+		di := x * 8
+		rh, rl := jxrDirectExpand16(r0, scale8)
+		gh, gl := jxrDirectExpand16(g0, scale8)
+		bh, bl := jxrDirectExpand16(b0, scale8)
+		dst[di], dst[di+1], dst[di+2], dst[di+3], dst[di+4], dst[di+5], dst[di+6], dst[di+7] = rh, rl, gh, gl, bh, bl, 0xff, 0xff
+	}
+	return nil
+}
+
+// jxrWriteUpsampledDirect8Row 融合执行子采样RGB单行的SIMD色度上采样、YCoCg逆变换与八位RGBA/NRGBA打包
+// 入参: ctx Context, layout 上采样布局, sy 源亮度行号, left 源亮度列起点, w 行宽, hasAlpha 是否含透明度, alignedAlpha 透明度是否与亮度十六列对齐, aData 透明度样本切片, aRowBase 透明度行基址, aStride 透明度宏块步长, aLeft 透明度列起点, aOff, aRound, aHigh, aScale 透明度缩放参数, pixRow 目标行字节切片
+// 返回: error 三十二位数值范围或取消错误
+func jxrWriteUpsampledDirect8Row(ctx context.Context, layout *jxrUpsampledViewLayout, sy, left, w int, hasAlpha, alignedAlpha bool, aData []int32, aRowBase, aStride, aLeft int, aOff, aRound, aHigh int64, aScale uint8, pixRow []byte) error {
+	lRowBase, cRowBase0, cRowBase1, vW0, vW, singleRow, wEven, wOdd := jxrUpsampledRowSetup(layout, sy)
+	bodyStart := (16 - (left & 15)) & 15
+	if bodyStart > w {
+		bodyStart = w
+	}
+	if bodyStart > 0 {
+		if err := jxrWriteUpsampledDirect8Span(layout, lRowBase, cRowBase0, cRowBase1, vW0, vW, singleRow, wEven, wOdd, left, bodyStart, alignedAlpha, aData, aRowBase, aStride, aLeft, aOff, aRound, aHigh, aScale, pixRow[:bodyStart*4]); err != nil {
+			return err
+		}
+	}
+	mbTotal := (w - bodyStart) >> 4
+	if mbTotal > 0 {
+		data, vStride, cWidth := layout.data, layout.stride, layout.cWidth
+		offRound32, aOffRound32 := int32(layout.off+layout.round), int32(aOff+aRound)
+		sx0 := left + bodyStart
+		ck0 := sx0 >> 1
+		ax0 := aLeft + bodyStart
+		for mb := 0; mb < mbTotal; {
+			if mb > 0 && mb&63 == 0 {
+				if err := ctx.Err(); err != nil {
+					return err
+				}
+			}
+			chunk := min(64, mbTotal-mb)
+			curCk := ck0 + mb*8
+			prevU64, prevV64 := jxrLoadChromaSample(data, vStride, cRowBase0, cRowBase1, vW0, vW, singleRow, max(0, curCk-1))
+			lastCk := min(cWidth-1, curCk+chunk*8)
+			lastNextU64, lastNextV64 := jxrLoadChromaSample(data, vStride, cRowBase0, cRowBase1, vW0, vW, singleRow, lastCk)
+			runMBs := chunk
+			if !jxrSafeChromaScalar(lastNextU64) || !jxrSafeChromaScalar(lastNextV64) {
+				runMBs = chunk - 1
+			}
+			done := 0
+			if runMBs > 0 && jxrSafeChromaScalar(prevU64) && jxrSafeChromaScalar(prevV64) {
+				if runMBs < chunk {
+					lastNextU64, lastNextV64 = jxrLoadChromaSample(data, vStride, cRowBase0, cRowBase1, vW0, vW, singleRow, min(cWidth-1, curCk+runMBs*8))
+				}
+				if jxrSafeChromaScalar(lastNextU64) && jxrSafeChromaScalar(lastNextV64) {
+					dstOff := (bodyStart + mb*16) * 4
+					args := jxrUpsampleRowArgs{
+						data:      data,
+						aData:     aData,
+						dst:       pixRow[dstOff : dstOff+runMBs*64],
+						yOff:      lRowBase + ((sx0+mb*16)>>4)*vStride,
+						c0Off:     cRowBase0 + (curCk>>3)*vStride,
+						c1Off:     cRowBase1 + (curCk>>3)*vStride,
+						aOff:      aRowBase + ((ax0+mb*16)>>4)*aStride,
+						stride:    vStride,
+						aStride:   aStride,
+						mbCount:   runMBs,
+						vW0:       int32(vW0),
+						vW1:       int32(vW),
+						wEven0:    int32(8 - wEven),
+						wEven1:    int32(wEven),
+						wOdd0:     int32(8 - wOdd),
+						wOdd1:     int32(wOdd),
+						prevU:     int32(prevU64),
+						prevV:     int32(prevV64),
+						lastNextU: int32(lastNextU64),
+						lastNextV: int32(lastNextV64),
+						offRound:  offRound32,
+						aOffRound: aOffRound32,
+						high:      255,
+						scale:     layout.scale,
+						aScale:    aScale,
+						singleRow: singleRow,
+					}
+					if alignedAlpha {
+						done = jxrPackUpsampledRGBA8Row(&args)
+					} else {
+						done = jxrPackUpsampledRGB8Row(&args)
+					}
+				}
+			}
+			mb += done
+			if done < chunk {
+				xPos := bodyStart + mb*16
+				if err := jxrWriteUpsampledDirect8Span(layout, lRowBase, cRowBase0, cRowBase1, vW0, vW, singleRow, wEven, wOdd, left+xPos, 16, alignedAlpha, aData, aRowBase, aStride, aLeft+xPos, aOff, aRound, aHigh, aScale, pixRow[xPos*4:xPos*4+64]); err != nil {
+					return err
+				}
+				mb++
+			}
+		}
+	}
+	tailStart := bodyStart + mbTotal*16
+	if tailStart < w {
+		if err := jxrWriteUpsampledDirect8Span(layout, lRowBase, cRowBase0, cRowBase1, vW0, vW, singleRow, wEven, wOdd, left+tailStart, w-tailStart, alignedAlpha, aData, aRowBase, aStride, aLeft+tailStart, aOff, aRound, aHigh, aScale, pixRow[tailStart*4:w*4]); err != nil {
+			return err
+		}
+	}
+	if hasAlpha && !alignedAlpha {
+		aOffRound32 := int32(aOff + aRound)
+		for i := 0; i < w; {
+			ax := aLeft + i
+			if ax&3 == 0 && i+4 <= w {
+				idx := aRowBase + (ax>>4)*aStride + (ax&12)<<2
+				s := aData[idx : idx+4]
+				a0, a1, a2, a3 := s[0], s[1], s[2], s[3]
+				if ((uint32(a0) + jxrSafePixelInt32Limit) | (uint32(a1) + jxrSafePixelInt32Limit) | (uint32(a2) + jxrSafePixelInt32Limit) | (uint32(a3) + jxrSafePixelInt32Limit)) < jxrSafePixelInt32Limit<<1 {
+					d := pixRow[i*4 : i*4+16]
+					d[3] = byte(min(255, max(0, (a0+aOffRound32)>>aScale)))
+					d[7] = byte(min(255, max(0, (a1+aOffRound32)>>aScale)))
+					d[11] = byte(min(255, max(0, (a2+aOffRound32)>>aScale)))
+					d[15] = byte(min(255, max(0, (a3+aOffRound32)>>aScale)))
+					i += 4
+					continue
+				}
+			}
+			y0 := int64(aData[aRowBase+(ax>>4)*aStride+(ax&12)<<2+(ax&3)]) + aOff
+			if (uint64(y0)+jxrInt32Bias)>>32 != 0 {
+				return fmt.Errorf("%w: JPEG XR 32-bit coefficient range", ErrInvalid)
+			}
+			pixRow[i*4+3] = byte(min(aHigh, max(0, (y0+aRound)>>aScale)))
+			i++
+		}
+	}
+	return nil
+}
+
+// jxrWriteUpsampledDirect64Row 融合执行子采样RGB单行的SIMD色度上采样、YCoCg逆变换与大端NRGBA64打包
+// 入参: ctx Context, layout 上采样布局, sy 源亮度行号, left 源亮度列起点, w 行宽, scale8 是否八位重复扩展, hasAlpha 是否含透明度, aData 透明度样本切片, aRowBase 透明度行基址, aStride 透明度宏块步长, aLeft 透明度列起点, aOff, aRound, aHigh, aScale 透明度缩放参数, pixRow 目标行字节切片
+// 返回: error 三十二位数值范围或取消错误
+func jxrWriteUpsampledDirect64Row(ctx context.Context, layout *jxrUpsampledViewLayout, sy, left, w int, scale8, hasAlpha bool, aData []int32, aRowBase, aStride, aLeft int, aOff, aRound, aHigh int64, aScale uint8, pixRow []byte) error {
+	lRowBase, cRowBase0, cRowBase1, vW0, vW, singleRow, wEven, wOdd := jxrUpsampledRowSetup(layout, sy)
+	bodyStart := (16 - (left & 15)) & 15
+	if bodyStart > w {
+		bodyStart = w
+	}
+	if bodyStart > 0 {
+		if err := jxrWriteUpsampledDirect64Span(layout, lRowBase, cRowBase0, cRowBase1, vW0, vW, singleRow, wEven, wOdd, left, bodyStart, scale8, pixRow[:bodyStart*8]); err != nil {
+			return err
+		}
+	}
+	mbTotal := (w - bodyStart) >> 4
+	if mbTotal > 0 {
+		data, vStride, cWidth := layout.data, layout.stride, layout.cWidth
+		offRound32, high32 := int32(layout.off+layout.round), int32(layout.high)
+		sx0 := left + bodyStart
+		ck0 := sx0 >> 1
+		for mb := 0; mb < mbTotal; {
+			if mb > 0 && mb&63 == 0 {
+				if err := ctx.Err(); err != nil {
+					return err
+				}
+			}
+			chunk := min(64, mbTotal-mb)
+			curCk := ck0 + mb*8
+			prevU64, prevV64 := jxrLoadChromaSample(data, vStride, cRowBase0, cRowBase1, vW0, vW, singleRow, max(0, curCk-1))
+			lastCk := min(cWidth-1, curCk+chunk*8)
+			lastNextU64, lastNextV64 := jxrLoadChromaSample(data, vStride, cRowBase0, cRowBase1, vW0, vW, singleRow, lastCk)
+			runMBs := chunk
+			if !jxrSafeChromaScalar(lastNextU64) || !jxrSafeChromaScalar(lastNextV64) {
+				runMBs = chunk - 1
+			}
+			done := 0
+			if runMBs > 0 && jxrSafeChromaScalar(prevU64) && jxrSafeChromaScalar(prevV64) {
+				if runMBs < chunk {
+					lastNextU64, lastNextV64 = jxrLoadChromaSample(data, vStride, cRowBase0, cRowBase1, vW0, vW, singleRow, min(cWidth-1, curCk+runMBs*8))
+				}
+				if jxrSafeChromaScalar(lastNextU64) && jxrSafeChromaScalar(lastNextV64) {
+					dstOff := (bodyStart + mb*16) * 8
+					args := jxrUpsampleRowArgs{
+						data:      data,
+						dst:       pixRow[dstOff : dstOff+runMBs*128],
+						yOff:      lRowBase + ((sx0+mb*16)>>4)*vStride,
+						c0Off:     cRowBase0 + (curCk>>3)*vStride,
+						c1Off:     cRowBase1 + (curCk>>3)*vStride,
+						stride:    vStride,
+						mbCount:   runMBs,
+						vW0:       int32(vW0),
+						vW1:       int32(vW),
+						wEven0:    int32(8 - wEven),
+						wEven1:    int32(wEven),
+						wOdd0:     int32(8 - wOdd),
+						wOdd1:     int32(wOdd),
+						prevU:     int32(prevU64),
+						prevV:     int32(prevV64),
+						lastNextU: int32(lastNextU64),
+						lastNextV: int32(lastNextV64),
+						offRound:  offRound32,
+						high:      high32,
+						scale:     layout.scale,
+						singleRow: singleRow,
+						scale8:    scale8,
+					}
+					done = jxrPackUpsampledRGBNRGBA64Row(&args)
+				}
+			}
+			mb += done
+			if done < chunk {
+				xPos := bodyStart + mb*16
+				if err := jxrWriteUpsampledDirect64Span(layout, lRowBase, cRowBase0, cRowBase1, vW0, vW, singleRow, wEven, wOdd, left+xPos, 16, scale8, pixRow[xPos*8:xPos*8+128]); err != nil {
+					return err
+				}
+				mb++
+			}
+		}
+	}
+	tailStart := bodyStart + mbTotal*16
+	if tailStart < w {
+		if err := jxrWriteUpsampledDirect64Span(layout, lRowBase, cRowBase0, cRowBase1, vW0, vW, singleRow, wEven, wOdd, left+tailStart, w-tailStart, scale8, pixRow[tailStart*8:w*8]); err != nil {
+			return err
+		}
+	}
+	if hasAlpha {
+		aOffRound32, aHigh32 := int32(aOff+aRound), int32(aHigh)
+		for i := 0; i < w; {
+			ax := aLeft + i
+			if ax&3 == 0 && i+4 <= w {
+				idx := aRowBase + (ax>>4)*aStride + (ax&12)<<2
+				s := aData[idx : idx+4]
+				a0, a1, a2, a3 := s[0], s[1], s[2], s[3]
+				if ((uint32(a0) + jxrSafePixelInt32Limit) | (uint32(a1) + jxrSafePixelInt32Limit) | (uint32(a2) + jxrSafePixelInt32Limit) | (uint32(a3) + jxrSafePixelInt32Limit)) < jxrSafePixelInt32Limit<<1 {
+					d := pixRow[i*8 : i*8+32]
+					if scale8 {
+						b0 := byte(min(aHigh32, max(0, (a0+aOffRound32)>>aScale)))
+						b1 := byte(min(aHigh32, max(0, (a1+aOffRound32)>>aScale)))
+						b2 := byte(min(aHigh32, max(0, (a2+aOffRound32)>>aScale)))
+						b3 := byte(min(aHigh32, max(0, (a3+aOffRound32)>>aScale)))
+						d[6], d[7], d[14], d[15], d[22], d[23], d[30], d[31] = b0, b0, b1, b1, b2, b2, b3, b3
+					} else {
+						for k := range 4 {
+							aw := uint16(min(aHigh32, max(0, (s[k]+aOffRound32)>>aScale)))
+							di := k * 8
+							d[di+6], d[di+7] = byte(aw>>8), byte(aw)
+						}
+					}
+					i += 4
+					continue
+				}
+			}
+			y0 := int64(aData[aRowBase+(ax>>4)*aStride+(ax&12)<<2+(ax&3)]) + aOff
+			if (uint64(y0)+jxrInt32Bias)>>32 != 0 {
+				return fmt.Errorf("%w: JPEG XR 32-bit coefficient range", ErrInvalid)
+			}
+			ah, al := jxrDirectExpand16(uint16(min(aHigh, max(0, (y0+aRound)>>aScale))), scale8)
+			di := i * 8
+			pixRow[di+6], pixRow[di+7] = ah, al
+			i++
+		}
+	}
+	return nil
+}
+
 // Display 按分量相位将原生图像绘制为十六位非预乘sRGB图像，不修改原图也不构造整幅重采样中间图
 // 未知色度相位按ITU-T T.832默认居中相位处理；色彩按Transform优先、ApplyICC内建ICC或默认CICP与BT.2446方法A策略转换
 // 入参: ctx Context，nil采用Background, opts 显示策略及限制，nil采用默认值
@@ -4602,7 +5111,7 @@ func colorClamp(value float64) float64 {
 	return value
 }
 
-// decodeDisplayDirect 在满足无旋转无子采样无ICC/CICP与非预乘条件时跳过中间Raster直接重建为紧凑八位或十六位标准图像
+// decodeDisplayDirect 在满足无旋转无ICC/CICP与非预乘条件时跳过中间Raster直接重建为紧凑八位或十六位标准图像
 // 入参: ctx 已规范化Context, mapping 已选显示映射, target 目标图像格式常量, outBytes 目标图像字节数
 // 返回: image.Image 独立显示图像, bool 是否已由直出快路径完成, error 数据、数值、资源或取消错误
 func (d *Decoder) decodeDisplayDirect(ctx context.Context, mapping jxrDisplayMapping, target uint8, outBytes uint64) (image.Image, bool, error) {
@@ -4643,7 +5152,7 @@ func (d *Decoder) decodeDisplayDirect(ctx context.Context, mapping jxrDisplayMap
 				mode = 1
 			}
 		case ColorRGB:
-			if h.color == 7 && p.color == 3 && p.channels == 3 && info.Channels == 3 && (prec == 8 || prec == 16) {
+			if h.color == 7 && (p.color == 3 || p.color == 1 || p.color == 2) && p.channels == 3 && info.Channels == 3 && (prec == 8 || prec == 16) {
 				mode = 1
 			}
 		case ColorCMYK, ColorCMYKDirect:
@@ -4705,6 +5214,9 @@ func (d *Decoder) decodeDisplayDirect(ctx context.Context, mapping jxrDisplayMap
 		coeffWork += alphaWork
 	}
 	if coeffWork > jxrFullParallelMaxCoeffWork {
+		if mode == 1 {
+			return d.decodeDisplayDirectStreaming(ctx, target, outBytes, prec == 8)
+		}
 		return nil, false, nil
 	}
 	slack := budget - coeffWork
@@ -4755,6 +5267,9 @@ func (d *Decoder) decodeDisplayDirect(ctx context.Context, mapping jxrDisplayMap
 func (d *Decoder) decodeDisplayDirect8(ctx context.Context, state *jxrCoefficientImage, views []jxrComponentView, alphaView *jxrComponentView, alphaHeader *jxrHeader, alphaPlane *jxrCoefficients, target uint8) (image.Image, bool, error) {
 	c := &d.source.container
 	h, p := &state.header, &state.primary.plane
+	if h.color == 7 && (p.color == 1 || p.color == 2) {
+		return d.decodeDisplayDirect8Upsampled(ctx, state, views, alphaView, alphaHeader, alphaPlane, target)
+	}
 	w, ht := int(c.width), int(c.height)
 	left, top := int(h.left), int(h.top)
 	layout, ok := checkJXRUnsignedViews(views, p.channels, left, top, w, ht)
@@ -5128,6 +5643,9 @@ func (d *Decoder) decodeDisplayDirect8(ctx context.Context, state *jxrCoefficien
 func (d *Decoder) decodeDisplayDirectUnsigned(ctx context.Context, state *jxrCoefficientImage, views []jxrComponentView, alphaView *jxrComponentView, alphaHeader *jxrHeader, alphaPlane *jxrCoefficients, scale8 bool) (*image.NRGBA64, bool, error) {
 	c := &d.source.container
 	h, p := &state.header, &state.primary.plane
+	if h.color == 7 && (p.color == 1 || p.color == 2) {
+		return d.decodeDisplayDirectUnsignedUpsampled(ctx, state, views, alphaView, alphaHeader, alphaPlane, scale8)
+	}
 	w, ht := int(c.width), int(c.height)
 	left, top := int(h.left), int(h.top)
 	layout, ok := checkJXRUnsignedViews(views, p.channels, left, top, w, ht)
@@ -5264,9 +5782,13 @@ func (d *Decoder) decodeDisplayDirectUnsigned(ctx context.Context, state *jxrCoe
 						di := i * 8
 						dst[di], dst[di+1], dst[di+2], dst[di+3], dst[di+4], dst[di+5], dst[di+6], dst[di+7] = rh, rl, gh, gl, bh, bl, 0xff, 0xff
 					}
-					for ; i+4 <= n; i += 4 {
+					for i+4 <= n {
 						sx := xBase + i
 						idx := rowBase + (sx>>4)*vStride + (sx&12)<<2
+						if (jxrUseAVX2 || jxrUseNEON) && sx&7 == 0 && i+8 <= n && jxrPackRGB16NRGBA64(data[idx:], dst[i*8:i*8+64], offRound32, high32, scale, scale8) {
+							i += 8
+							continue
+						}
 						s0, s1, s2 := data[idx:idx+4], data[idx+256:idx+260], data[idx+512:idx+516]
 						acc := (uint32(s0[0]) + jxrSafePixelInt32Limit) | (uint32(s0[1]) + jxrSafePixelInt32Limit) | (uint32(s0[2]) + jxrSafePixelInt32Limit) | (uint32(s0[3]) + jxrSafePixelInt32Limit) |
 							(uint32(s1[0]) + jxrSafePixelInt32Limit) | (uint32(s1[1]) + jxrSafePixelInt32Limit) | (uint32(s1[2]) + jxrSafePixelInt32Limit) | (uint32(s1[3]) + jxrSafePixelInt32Limit) |
@@ -5300,6 +5822,7 @@ func (d *Decoder) decodeDisplayDirectUnsigned(ctx context.Context, state *jxrCoe
 									d[di], d[di+1], d[di+2], d[di+3], d[di+4], d[di+5], d[di+6], d[di+7] = byte(rw>>8), byte(rw), byte(gw>>8), byte(gw), byte(bw>>8), byte(bw), 0xff, 0xff
 								}
 							}
+							i += 4
 							continue
 						}
 						var ov uint64
@@ -5320,6 +5843,7 @@ func (d *Decoder) decodeDisplayDirectUnsigned(ctx context.Context, state *jxrCoe
 						if ov>>32 != 0 {
 							return fmt.Errorf("%w: JPEG XR 32-bit coefficient range", ErrInvalid)
 						}
+						i += 4
 					}
 					for ; i < n; i++ {
 						sx := xBase + i
@@ -5357,7 +5881,7 @@ func (d *Decoder) decodeDisplayDirectUnsigned(ctx context.Context, state *jxrCoe
 					for i+4 <= n {
 						sx := xBase + i
 						idx := rowBase + (sx>>4)*vStride + (sx&12)<<2
-						if jxrUseAVX2 && sx&7 == 0 && i+8 <= n && jxrPackCMYK8NRGBA64(data[idx:], dst[i*8:i*8+64], int32(halfOff), int32(round), scale) {
+						if (jxrUseAVX2 || jxrUseNEON) && sx&7 == 0 && i+8 <= n && jxrPackCMYK8NRGBA64(data[idx:], dst[i*8:i*8+64], int32(halfOff), int32(round), scale) {
 							i += 8
 							continue
 						}
@@ -5761,4 +6285,333 @@ func (d *Decoder) decodeDisplayDirectFloat32(ctx context.Context, state *jxrCoef
 		return nil, true, err
 	}
 	return output, true, ctx.Err()
+}
+
+// decodeDisplayDirect8Upsampled 将已重建的四二零或四二二八位RGB系数视图融合直出为*image.RGBA或*image.NRGBA图像
+// 入参: ctx Context, state 主码流重建状态, views 主分量视图, alphaView 可选透明度视图, alphaHeader 透明度头, alphaPlane 透明度平面, target 目标八位格式常量
+// 返回: image.Image 紧凑八位标准图像, bool 是否已由直出快路径完成, error 数值范围或取消错误
+func (d *Decoder) decodeDisplayDirect8Upsampled(ctx context.Context, state *jxrCoefficientImage, views []jxrComponentView, alphaView *jxrComponentView, alphaHeader *jxrHeader, alphaPlane *jxrCoefficients, target uint8) (image.Image, bool, error) {
+	c := &d.source.container
+	h, p := &state.header, &state.primary.plane
+	w, ht := int(c.width), int(c.height)
+	left, top := int(h.left), int(h.top)
+	uLayout, ok := checkJXRUpsampledFast(h, p, jxrUnsigned, 3, views, left, top, w, ht)
+	if !ok {
+		return nil, false, nil
+	}
+	var aLayout jxrUnsignedViewLayout
+	var aRing uint8
+	var aRingRows [3]uint8
+	var aLeft, aTop int
+	var aOff, aRound, aHigh int64
+	var aScale uint8
+	if alphaView != nil {
+		if alphaPlane == nil || alphaHeader.depth != 1 || alphaPlane.plane.color != 0 || alphaPlane.plane.channels != 1 {
+			return nil, false, nil
+		}
+		aLeft, aTop = int(alphaHeader.left), int(alphaHeader.top)
+		var aOK bool
+		aLayout, aRing, aRingRows, aOK = jxrCheckAlphaViewRing(alphaView, aLeft, aTop, w, ht)
+		if !aOK {
+			return nil, false, nil
+		}
+		aOff, _, aRound, aHigh, aScale = jxrUnsignedFastParams(1, alphaPlane.plane.scaled)
+	}
+	rect := image.Rect(0, 0, w, ht)
+	var output image.Image
+	var pix []byte
+	var rowStride int
+	if target == jxrDisplayTargetRGBA8 {
+		out := image.NewRGBA(rect)
+		output, pix, rowStride = out, out.Pix, out.Stride
+	} else {
+		out := image.NewNRGBA(rect)
+		output, pix, rowStride = out, out.Pix, out.Stride
+	}
+	hasAlpha := alphaView != nil
+	alignedAlpha := hasAlpha && left&15 == aLeft&15
+	runRows := func(runCtx context.Context, startY, endY int) error {
+		for y := startY; y < endY; y++ {
+			if err := runCtx.Err(); err != nil {
+				return err
+			}
+			aRowBase := 0
+			if hasAlpha {
+				ay := y + aTop
+				aMacroRow := ay >> 4
+				if aRing != 0 {
+					aMacroRow = int(aRingRows[aMacroRow])
+				}
+				aRowBase = aMacroRow*aLayout.cols*aLayout.stride + aLayout.offset + (ay&12)<<4 + (ay&3)<<2
+			}
+			pixRow := pix[y*rowStride : y*rowStride+w*4]
+			if err := jxrWriteUpsampledDirect8Row(runCtx, &uLayout, y+top, left, w, hasAlpha, alignedAlpha, aLayout.data, aRowBase, aLayout.stride, aLeft, aOff, aRound, aHigh, aScale, pixRow); err != nil {
+				return err
+			}
+		}
+		return runCtx.Err()
+	}
+	var err error
+	if d.workers > 1 && ht >= 32 && w*ht >= 16384 {
+		workers, chunkRows, tasks := jxrMacroChunkPlan(ht, 16, d.workers)
+		err = runJXRWorkers(ctx, workers, tasks, func(runCtx context.Context, task int) error {
+			startY := task * chunkRows
+			return runRows(runCtx, startY, min(startY+chunkRows, ht))
+		})
+	} else {
+		err = runRows(ctx, 0, ht)
+	}
+	if err != nil {
+		return nil, true, err
+	}
+	return output, true, ctx.Err()
+}
+
+// decodeDisplayDirectUnsignedUpsampled 将已重建的四二零或四二二无符号RGB系数视图融合直出为*image.NRGBA64图像
+// 入参: ctx Context, state 主码流重建状态, views 主分量视图, alphaView 可选透明度视图, alphaHeader 透明度头, alphaPlane 透明度平面, scale8 是否八位输入
+// 返回: *image.NRGBA64 目标显示图像, bool 是否已由直出快路径完成, error 数值范围或取消错误
+func (d *Decoder) decodeDisplayDirectUnsignedUpsampled(ctx context.Context, state *jxrCoefficientImage, views []jxrComponentView, alphaView *jxrComponentView, alphaHeader *jxrHeader, alphaPlane *jxrCoefficients, scale8 bool) (*image.NRGBA64, bool, error) {
+	c := &d.source.container
+	h, p := &state.header, &state.primary.plane
+	w, ht := int(c.width), int(c.height)
+	left, top := int(h.left), int(h.top)
+	uLayout, ok := checkJXRUpsampledFast(h, p, jxrUnsigned, 3, views, left, top, w, ht)
+	if !ok {
+		return nil, false, nil
+	}
+	var aLayout jxrUnsignedViewLayout
+	var aRing uint8
+	var aRingRows [3]uint8
+	var aLeft, aTop int
+	var aOff, aRound, aHigh int64
+	var aScale uint8
+	if alphaView != nil {
+		if alphaPlane == nil || alphaPlane.plane.color != 0 || alphaPlane.plane.channels != 1 {
+			return nil, false, nil
+		}
+		if alphaHeader.depth != 1 && (alphaHeader.depth != 2 || alphaPlane.plane.shift != 0) {
+			return nil, false, nil
+		}
+		aLeft, aTop = int(alphaHeader.left), int(alphaHeader.top)
+		var aOK bool
+		aLayout, aRing, aRingRows, aOK = jxrCheckAlphaViewRing(alphaView, aLeft, aTop, w, ht)
+		if !aOK {
+			return nil, false, nil
+		}
+		aOff, _, aRound, aHigh, aScale = jxrUnsignedFastParams(alphaHeader.depth, alphaPlane.plane.scaled)
+	}
+	output := image.NewNRGBA64(image.Rect(0, 0, w, ht))
+	hasAlpha := alphaView != nil
+	runRows := func(runCtx context.Context, startY, endY int) error {
+		for y := startY; y < endY; y++ {
+			if err := runCtx.Err(); err != nil {
+				return err
+			}
+			aRowBase := 0
+			if hasAlpha {
+				ay := y + aTop
+				aMacroRow := ay >> 4
+				if aRing != 0 {
+					aMacroRow = int(aRingRows[aMacroRow])
+				}
+				aRowBase = aMacroRow*aLayout.cols*aLayout.stride + aLayout.offset + (ay&12)<<4 + (ay&3)<<2
+			}
+			pixRow := output.Pix[y*output.Stride : y*output.Stride+w*8]
+			if err := jxrWriteUpsampledDirect64Row(runCtx, &uLayout, y+top, left, w, scale8, hasAlpha, aLayout.data, aRowBase, aLayout.stride, aLeft, aOff, aRound, aHigh, aScale, pixRow); err != nil {
+				return err
+			}
+		}
+		return runCtx.Err()
+	}
+	var err error
+	if d.workers > 1 && ht >= 32 && w*ht >= 16384 {
+		workers, chunkRows, tasks := jxrMacroChunkPlan(ht, 16, d.workers)
+		err = runJXRWorkers(ctx, workers, tasks, func(runCtx context.Context, task int) error {
+			startY := task * chunkRows
+			return runRows(runCtx, startY, min(startY+chunkRows, ht))
+		})
+	} else {
+		err = runRows(ctx, 0, ht)
+	}
+	if err != nil {
+		return nil, true, err
+	}
+	return output, true, ctx.Err()
+}
+
+// decodeDisplayDirectStreaming 在整图系数超限时流式重建宏块行并直接融合写入标准显示图像，跳过中间uint16 Raster分配
+// 入参: ctx 已规范化Context, target 目标显示图像格式常量, outBytes 目标图像字节数, scale8 是否八位输入
+// 返回: image.Image 独立显示图像, bool 是否已由流式直出路径完成, error 数据、数值、资源或取消错误
+func (d *Decoder) decodeDisplayDirectStreaming(ctx context.Context, target uint8, outBytes uint64, scale8 bool) (image.Image, bool, error) {
+	if d.source.alpha != nil {
+		return nil, false, nil
+	}
+	c := &d.source.container
+	s := &d.source.primary
+	h, p := &s.header, &s.primary
+	if h.color != 7 || (p.color != 1 && p.color != 2) || p.channels != 3 {
+		return nil, false, nil
+	}
+	if s.alpha != nil && (s.alpha.color != 0 || s.alpha.channels != 1) {
+		return nil, false, nil
+	}
+	retained := d.inputWork() + d.retainedHeaderWork()
+	if outBytes >= d.limits.MaxMemoryBytes || retained >= d.limits.MaxMemoryBytes-outBytes {
+		return nil, false, nil
+	}
+	budget := min(d.limits.MaxMemoryBytes-outBytes-retained, uint64(^uint(0)>>1))
+	frame := jxrRowReconstructionStream(s)
+	streamWork := jxrStreamingRowWork(s)
+	upWork := jxrUpsampleRowWork(&frame)
+	totalWork, ok := jxrWorkTotal(budget, streamWork, upWork)
+	if !ok || totalWork > budget {
+		return nil, false, nil
+	}
+	d.bindInputContext(ctx)
+	defer d.bindInputContext(nil)
+	reader, err := newJXRStreamRows(ctx, c.image, s, budget-upWork)
+	if err != nil {
+		return nil, true, err
+	}
+	defer releaseJXRRowReader(reader)
+	workers := 1
+	mbCount := uint64(h.columns[len(h.columns)-1]) * uint64(h.rows[len(h.rows)-1])
+	if d.workers > 1 && mbCount >= 256 {
+		workers = d.workers
+	}
+	if tileRows, ok := reader.(*jxrTileRows); ok {
+		tileRows.workers = workers
+	}
+	rows, err := newJXRReconstructedRows(ctx, s, reader, budget-upWork)
+	if err != nil {
+		return nil, true, err
+	}
+	defer rows.release()
+	rows.workers = workers
+	if rows.pipeline != nil {
+		rows.pipeline.workers = workers
+	}
+	w, ht := int(c.width), int(c.height)
+	rect := image.Rect(0, 0, w, ht)
+	var output image.Image
+	var pix []byte
+	var rowStride int
+	switch target {
+	case jxrDisplayTargetRGBA8:
+		out := image.NewRGBA(rect)
+		output, pix, rowStride = out, out.Pix, out.Stride
+	case jxrDisplayTargetNRGBA8:
+		out := image.NewNRGBA(rect)
+		output, pix, rowStride = out, out.Pix, out.Stride
+	default:
+		out := image.NewNRGBA64(rect)
+		output, pix, rowStride = out, out.Pix, out.Stride
+	}
+	var aOff, aRound, aHigh int64
+	var aScale uint8
+	if s.alpha != nil {
+		aOff, _, aRound, aHigh, aScale = jxrUnsignedFastParams(h.depth, s.alpha.scaled)
+	}
+	sink := jxrDisplayStreamOutput{
+		source:    &d.source,
+		pix:       pix,
+		rowStride: rowStride,
+		w:         w,
+		ht:        ht,
+		target:    target,
+		scale8:    scale8,
+		aOff:      aOff,
+		aRound:    aRound,
+		aHigh:     aHigh,
+		aScale:    aScale,
+		hasAlpha:  s.alpha != nil,
+	}
+	var upRows *jxrUpsampleRows
+	if upWork != 0 {
+		upRows, err = newJXRUpsampleRows(ctx, &frame, budget)
+		if err != nil {
+			return nil, true, err
+		}
+		defer upRows.release()
+	}
+	for rows.nextRow < rows.height {
+		row, macroY, err := rows.next(ctx)
+		if err != nil {
+			return nil, true, err
+		}
+		views := row.primary.componentViewsStorage(&row.header, true, rows.views[:16:16])
+		var alpha *jxrComponentView
+		if row.alpha != nil {
+			alphaViews := row.alpha.componentViewsStorage(&row.header, true, rows.views[16:17:17])
+			alpha = &alphaViews[0]
+		}
+		if upRows != nil {
+			if err := upRows.accept(ctx, jxrSampleRowOutput{display: &sink}, &row.header, views, alpha, macroY); err != nil {
+				return nil, true, err
+			}
+		} else if err := sink.copy(ctx, &row.header, views, alpha, macroY); err != nil {
+			return nil, true, err
+		}
+	}
+	if upRows != nil {
+		if err := upRows.finish(ctx, jxrSampleRowOutput{display: &sink}); err != nil {
+			return nil, true, err
+		}
+	}
+	return output, true, ctx.Err()
+}
+
+// copy 将流式单宏块行子采样样本直接融合打包写入目标显示图像行缓冲
+// 入参: ctx Context, h 当前样本窗口头, views 主分量样本视图, alpha 可选交织透明度视图, macroY 原始宏块行号
+// 返回: error 数值范围或取消错误
+func (o *jxrDisplayStreamOutput) copy(ctx context.Context, h *jxrHeader, views []jxrComponentView, alpha *jxrComponentView, macroY int) error {
+	s := &o.source.primary
+	y0 := max(0, int(s.header.top)-macroY*16)
+	y1 := min(16, int(s.header.top)+o.ht-macroY*16)
+	if y0 >= y1 {
+		return ctx.Err()
+	}
+	left := int(s.header.left)
+	hTop := int(h.top)
+	uLayout, ok := checkJXRUpsampledFast(h, &s.primary, jxrUnsigned, 3, views, left, hTop+y0, o.w, y1-y0)
+	if !ok {
+		return fmt.Errorf("%w: JPEG XR upsampled display stream layout", ErrInvalid)
+	}
+	var aLayout jxrUnsignedViewLayout
+	var aRing uint8
+	var aRingRows [3]uint8
+	if o.hasAlpha {
+		var aOK bool
+		aLayout, aRing, aRingRows, aOK = jxrCheckAlphaViewRing(alpha, left, hTop+y0, o.w, y1-y0)
+		if !aOK {
+			return fmt.Errorf("%w: JPEG XR alpha display stream layout", ErrInvalid)
+		}
+	}
+	for dy := y0; dy < y1; dy++ {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		py := macroY*16 + dy - int(s.header.top)
+		sy := hTop + dy
+		aRowBase := 0
+		if o.hasAlpha {
+			aMacroRow := sy >> 4
+			if aRing != 0 {
+				aMacroRow = int(aRingRows[aMacroRow])
+			}
+			aRowBase = aMacroRow*aLayout.cols*aLayout.stride + aLayout.offset + (sy&12)<<4 + (sy&3)<<2
+		}
+		if o.target != jxrDisplayTargetNRGBA64 {
+			pixRow := o.pix[py*o.rowStride : py*o.rowStride+o.w*4]
+			if err := jxrWriteUpsampledDirect8Row(ctx, &uLayout, sy, left, o.w, o.hasAlpha, o.hasAlpha, aLayout.data, aRowBase, aLayout.stride, left, o.aOff, o.aRound, o.aHigh, o.aScale, pixRow); err != nil {
+				return err
+			}
+			continue
+		}
+		pixRow := o.pix[py*o.rowStride : py*o.rowStride+o.w*8]
+		if err := jxrWriteUpsampledDirect64Row(ctx, &uLayout, sy, left, o.w, o.scale8, o.hasAlpha, aLayout.data, aRowBase, aLayout.stride, left, o.aOff, o.aRound, o.aHigh, o.aScale, pixRow); err != nil {
+			return err
+		}
+	}
+	return ctx.Err()
 }

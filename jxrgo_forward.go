@@ -36,6 +36,31 @@ type jxrForwardWindow struct {
 	sample jxrSampleWindow
 }
 
+// jxrWindowCompMeta 保存窗口重叠滤波并发规划期间单分量的边界与条带几何参数
+type jxrWindowCompMeta struct {
+	view     *jxrComponentView
+	needed   image.Rectangle
+	edges    [4]bool
+	xStart   int
+	xEnd     int
+	yStart   int
+	bands    int
+	left0    bool
+	left1    bool
+	right0   bool
+	right1   bool
+	chroma   bool
+	hasEdges bool
+}
+
+// jxrWindowFilterTask 描述窗口重叠滤波统一并发池中的单个条带块、边缘或色度任务
+type jxrWindowFilterTask struct {
+	compIdx   uint8
+	kind      uint8
+	bandStart int
+	bandEnd   int
+}
+
 // newJXRTransformPlane 校验宏块布局并在预算内分配编码侧低通、高通及状态缓冲
 // 入参: ctx 已规范化Context, h 图像头, p 平面信息, maxWork 新缓冲内存预算
 // 返回: *jxrCoefficients 空变换平面, error 布局、资源或取消错误
@@ -1614,14 +1639,14 @@ func (c *jxrCoefficients) filterWindow(ctx context.Context, h *jxrHeader, sample
 	var storage [len(jxrModelComponentWeight[0])]jxrComponentView
 	views := c.componentViewsStorage(h, samples, storage[:])
 	for index := range views {
-		if err := c.filterWindowView(ctx, h, &views[index], index, samples, region, edges, pre, 1); err != nil {
+		if err := c.filterWindowView(ctx, h, &views[index], index, samples, region, edges, pre); err != nil {
 			return err
 		}
 	}
 	return ctx.Err()
 }
 
-// filterWindowParallel 在多核大图流式解码条件下按分量或单分量四行条带并发执行窗口重叠滤波，按值接收图像头避免调用方栈逃逸
+// filterWindowParallel 在多核大图流式解码条件下将全部分量的四行条带与边缘扁平化后，以单次同步屏障充分利用多核并行，按值接收图像头避免调用方堆逃逸
 // 入参: ctx Context, h 局部布局, samples 样本级而非低通级, region 所需宏块矩形, edges 左上右下真实边缘, pre 是否执行预滤波
 // 返回: error 邻域不足、数值范围或取消错误
 func (c *jxrCoefficients) filterWindowParallel(ctx context.Context, h jxrHeader, samples bool, region image.Rectangle, edges [4]bool, pre bool) error {
@@ -1630,22 +1655,134 @@ func (c *jxrCoefficients) filterWindowParallel(ctx context.Context, h jxrHeader,
 	}
 	var storage [len(jxrModelComponentWeight[0])]jxrComponentView
 	views := c.componentViewsStorage(&h, samples, storage[:])
-	if len(views) > 1 {
+	if c.workers <= 1 {
+		for index := range views {
+			if err := c.filterWindowView(ctx, &h, &views[index], index, samples, region, edges, pre); err != nil {
+				return err
+			}
+		}
+		return ctx.Err()
+	}
+	if h.hardTiles && (len(h.columns) > 2 || len(h.rows) > 2) {
 		if workers := resolveJXRWorkers(c.workers, len(views)); workers > 1 {
 			if err := runJXRWorkers(ctx, workers, len(views), func(runCtx context.Context, index int) error {
-				return c.filterWindowView(runCtx, &h, &views[index], index, samples, region, edges, pre, 1)
+				return c.filterWindowView(runCtx, &h, &views[index], index, samples, region, edges, pre)
 			}); err != nil {
 				return err
 			}
 			return ctx.Err()
 		}
+		for index := range views {
+			if err := c.filterWindowView(ctx, &h, &views[index], index, samples, region, edges, pre); err != nil {
+				return err
+			}
+		}
+		return ctx.Err()
 	}
-	bandWorkers := 1
-	if len(views) == 1 && c.workers > 1 && samples {
-		bandWorkers = c.workers
+	var metas [len(jxrModelComponentWeight[0])]jxrWindowCompMeta
+	totalBands, totalPatches := 0, 0
+	for index := range views {
+		v := &views[index]
+		sx, sy := v.blockWidth*v.micro, v.blockHeight*v.micro
+		needed := image.Rect(region.Min.X*sx, region.Min.Y*sy, region.Max.X*sx, region.Max.Y*sy)
+		chroma := !samples && index != 0 && (c.plane.color == 1 || c.plane.color == 2)
+		margin := 2
+		if chroma {
+			margin = 1
+		}
+		if !edges[0] && needed.Min.X < margin || !edges[1] && needed.Min.Y < margin || !edges[2] && needed.Max.X > v.width-margin || !edges[3] && needed.Max.Y > v.height-margin {
+			return fmt.Errorf("%w: JPEG XR forward window halo", ErrInvalid)
+		}
+		meta := jxrWindowCompMeta{view: v, needed: needed, edges: edges, chroma: chroma}
+		if !chroma && !needed.Empty() {
+			xStart := 2
+			if needed.Min.X > 2 {
+				xStart = 2 + ((needed.Min.X - 2) &^ 3)
+			}
+			xEnd := min(v.width-2, needed.Max.X)
+			yStart := 2
+			if needed.Min.Y > 2 {
+				yStart = 2 + ((needed.Min.Y - 2) &^ 3)
+			}
+			yEnd := min(v.height-2, needed.Max.Y)
+			meta.xStart, meta.xEnd, meta.yStart = xStart, xEnd, yStart
+			meta.left0 = edges[0] && needed.Min.X <= 0 && needed.Max.X > 0
+			meta.left1 = edges[0] && needed.Min.X <= 1 && needed.Max.X > 1
+			meta.right0 = edges[2] && needed.Min.X <= v.width-2 && needed.Max.X > v.width-2
+			meta.right1 = edges[2] && needed.Min.X <= v.width-1 && needed.Max.X > v.width-1
+			if yStart < yEnd {
+				meta.bands = (yEnd - yStart + 3) / 4
+				totalBands += meta.bands
+				if xEnd > xStart {
+					totalPatches += meta.bands * ((xEnd - xStart + 3) / 4)
+				}
+			}
+			topEdge := edges[1] && needed.Min.Y <= 1 && needed.Max.Y > 0
+			botEdge := edges[3] && needed.Min.Y <= v.height-1 && needed.Max.Y > v.height-2
+			meta.hasEdges = topEdge || botEdge
+		}
+		metas[index] = meta
+	}
+	wantWorkers := min(c.workers, max(1, totalPatches/512))
+	maxBandTasks := max(1, wantWorkers*2)
+	chunk := 1
+	if totalBands > maxBandTasks {
+		chunk = (totalBands + maxBandTasks - 1) / maxBandTasks
+	}
+	var taskBuf [256]jxrWindowFilterTask
+	tasks := taskBuf[:0]
+	if estTasks := min(totalBands, maxBandTasks+len(views)) + len(views); estTasks > len(taskBuf) {
+		tasks = make([]jxrWindowFilterTask, 0, estTasks)
 	}
 	for index := range views {
-		if err := c.filterWindowView(ctx, &h, &views[index], index, samples, region, edges, pre, bandWorkers); err != nil {
+		meta := &metas[index]
+		if meta.chroma {
+			tasks = append(tasks, jxrWindowFilterTask{compIdx: uint8(index), kind: 2})
+			continue
+		}
+		if meta.needed.Empty() {
+			continue
+		}
+		step := chunk
+		if meta.xEnd-meta.xStart < 128 && meta.bands > 1 {
+			step = max(step, meta.bands)
+		}
+		for b := 0; b < meta.bands; b += step {
+			end := min(b+step, meta.bands)
+			tasks = append(tasks, jxrWindowFilterTask{compIdx: uint8(index), kind: 0, bandStart: b, bandEnd: end})
+		}
+		if meta.hasEdges {
+			tasks = append(tasks, jxrWindowFilterTask{compIdx: uint8(index), kind: 1})
+		}
+	}
+	if len(tasks) == 0 {
+		return ctx.Err()
+	}
+	runTask := func(runCtx context.Context, idx int) error {
+		t := tasks[idx]
+		meta := &metas[t.compIdx]
+		switch t.kind {
+		case 0:
+			for b := t.bandStart; b < t.bandEnd; b++ {
+				if err := meta.view.filterComponentWindowBand(runCtx, meta.xStart, meta.xEnd, meta.yStart+b*4, meta.left0, meta.left1, meta.right0, meta.right1, pre); err != nil {
+					return err
+				}
+			}
+			return nil
+		case 1:
+			return meta.view.filterComponentWindowEdges(runCtx, meta.needed, meta.edges, meta.xStart, meta.xEnd, pre)
+		default:
+			return meta.view.filterChromaWindow(runCtx, meta.needed, meta.edges, pre)
+		}
+	}
+	if w := resolveJXRWorkers(wantWorkers, len(tasks)); w > 1 {
+		if err := runJXRWorkers(ctx, w, len(tasks), runTask); err != nil {
+			return err
+		}
+		return ctx.Err()
+	}
+	for idx := range tasks {
+		if err := runTask(ctx, idx); err != nil {
 			return err
 		}
 	}
@@ -1653,9 +1790,9 @@ func (c *jxrCoefficients) filterWindowParallel(ctx context.Context, h jxrHeader,
 }
 
 // filterWindowView 在单个分量视图上按真实硬分块或整区执行所需窗口重叠滤波，避免单核路径产生闭包堆分配
-// 入参: ctx Context, h 局部布局, v 分量视图, index 分量下标, samples 样本级而非低通级, region 所需宏块矩形, edges 左上右下真实边缘, pre 是否预滤波, bandWorkers 条带并发数
+// 入参: ctx Context, h 局部布局, v 分量视图, index 分量下标, samples 样本级而非低通级, region 所需宏块矩形, edges 左上右下真实边缘, pre 是否预滤波
 // 返回: error 邻域、数值范围或取消错误
-func (c *jxrCoefficients) filterWindowView(ctx context.Context, h *jxrHeader, v *jxrComponentView, index int, samples bool, region image.Rectangle, edges [4]bool, pre bool, bandWorkers int) error {
+func (c *jxrCoefficients) filterWindowView(ctx context.Context, h *jxrHeader, v *jxrComponentView, index int, samples bool, region image.Rectangle, edges [4]bool, pre bool) error {
 	sx, sy := v.blockWidth*v.micro, v.blockHeight*v.micro
 	needed := image.Rect(region.Min.X*sx, region.Min.Y*sy, region.Max.X*sx, region.Max.Y*sy)
 	chroma := !samples && index != 0 && (c.plane.color == 1 || c.plane.color == 2)
@@ -1672,20 +1809,20 @@ func (c *jxrCoefficients) filterWindowView(ctx context.Context, h *jxrHeader, v 
 				local.width, local.height = right-left, bottom-top
 				local.offset += (int(h.rows[row])*v.columns + int(h.columns[column])) * v.stride
 				localEdges := [4]bool{column > 0 || edges[0], row > 0 || edges[1], column+2 < len(h.columns) || edges[2], row+2 < len(h.rows) || edges[3]}
-				if err := local.filterComponentWindow(ctx, part.Sub(image.Pt(left, top)), localEdges, chroma, pre, 1); err != nil {
+				if err := local.filterComponentWindow(ctx, part.Sub(image.Pt(left, top)), localEdges, chroma, pre); err != nil {
 					return err
 				}
 			}
 		}
 		return nil
 	}
-	return v.filterComponentWindow(ctx, needed, edges, chroma, pre, bandWorkers)
+	return v.filterComponentWindow(ctx, needed, edges, chroma, pre)
 }
 
 // filterComponentWindow 在同一真实滤波分区内处理所需片，视图可保留原宏块行步幅而裁短水平范围
-// 入参: ctx Context, needed 分量局部所需范围, edges 左上右下真实分区边缘, chroma 是否为子采样低通, pre 是否预滤波, workers 条带并发数
+// 入参: ctx Context, needed 分量局部所需范围, edges 左上右下真实分区边缘, chroma 是否为子采样低通, pre 是否预滤波
 // 返回: error 邻域、数值范围或取消错误
-func (v *jxrComponentView) filterComponentWindow(ctx context.Context, needed image.Rectangle, edges [4]bool, chroma, pre bool, workers int) error {
+func (v *jxrComponentView) filterComponentWindow(ctx context.Context, needed image.Rectangle, edges [4]bool, chroma, pre bool) error {
 	margin := 2
 	if chroma {
 		margin = 1
@@ -1713,20 +1850,18 @@ func (v *jxrComponentView) filterComponentWindow(ctx context.Context, needed ima
 	left1 := edges[0] && needed.Min.X <= 1 && needed.Max.X > 1
 	right0 := edges[2] && needed.Min.X <= v.width-2 && needed.Max.X > v.width-2
 	right1 := edges[2] && needed.Min.X <= v.width-1 && needed.Max.X > v.width-1
-	if yStart < yEnd {
-		bands := (yEnd - yStart + 3) / 4
-		if workers > 1 && bands > 1 && xEnd-xStart >= 256 {
-			if err := (*v).filterComponentWindowBandsParallel(ctx, xStart, xEnd, yStart, bands, left0, left1, right0, right1, pre, workers); err != nil {
-				return err
-			}
-		} else {
-			for y := yStart; y < yEnd; y += 4 {
-				if err := v.filterComponentWindowBand(ctx, xStart, xEnd, y, left0, left1, right0, right1, pre); err != nil {
-					return err
-				}
-			}
+	for y := yStart; y < yEnd; y += 4 {
+		if err := v.filterComponentWindowBand(ctx, xStart, xEnd, y, left0, left1, right0, right1, pre); err != nil {
+			return err
 		}
 	}
+	return v.filterComponentWindowEdges(ctx, needed, edges, xStart, xEnd, pre)
+}
+
+// filterComponentWindowEdges 在真实上下边界执行窗口水平四点边缘片与四角二乘二片重叠滤波
+// 入参: ctx Context, needed 分量局部所需范围, edges 左上右下真实分区边缘, xStart, xEnd 水平起止范围, pre 是否预滤波
+// 返回: error 数值范围或取消错误
+func (v *jxrComponentView) filterComponentWindowEdges(ctx context.Context, needed image.Rectangle, edges [4]bool, xStart, xEnd int, pre bool) error {
 	var edgeY [4]int
 	edgeYCount := 0
 	for edge, y := range [4]int{0, 1, v.height - 2, v.height - 1} {
@@ -1762,24 +1897,6 @@ func (v *jxrComponentView) filterComponentWindow(ctx context.Context, needed ima
 		}
 	}
 	return ctx.Err()
-}
-
-// filterComponentWindowBandsParallel 并发处理窗口内的多个四行水平条带，独立成函数避免单核路径视图逃逸
-// 入参: ctx Context, xStart, xEnd 水平范围, yStart 首条带行号, bands 条带数, left0, left1, right0, right1 边缘标志, pre 是否预滤波, workers 并发上限
-// 返回: error 数值范围或取消错误
-func (v jxrComponentView) filterComponentWindowBandsParallel(ctx context.Context, xStart, xEnd, yStart, bands int, left0, left1, right0, right1, pre bool, workers int) error {
-	w := resolveJXRWorkers(workers, bands)
-	if w <= 1 {
-		for band := range bands {
-			if err := v.filterComponentWindowBand(ctx, xStart, xEnd, yStart+band*4, left0, left1, right0, right1, pre); err != nil {
-				return err
-			}
-		}
-		return nil
-	}
-	return runJXRWorkers(ctx, w, bands, func(runCtx context.Context, band int) error {
-		return v.filterComponentWindowBand(runCtx, xStart, xEnd, yStart+band*4, left0, left1, right0, right1, pre)
-	})
 }
 
 // filterComponentWindowBand 在单个四行水平条带上执行窗口重叠滤波及左右边缘片，避免单核路径产生闭包堆分配

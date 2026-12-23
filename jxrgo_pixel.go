@@ -399,21 +399,6 @@ func acquireJXRStripCache(ctx context.Context, info Info, limits Limits) (*jxrSt
 	return cache, nil
 }
 
-// release 归还行带缓存持有的全部池化样本切片并清空外部引用后放回对象池
-func (c *jxrStripCache) release() {
-	if c == nil || !c.pooled {
-		return
-	}
-	for index := range c.uint16Pools {
-		putJXRUint16Buf(c.uint16Pools[index])
-	}
-	for index := range c.uint32Pools {
-		putJXRUint32Buf(c.uint32Pools[index])
-	}
-	*c = jxrStripCache{}
-	jxrStripCachePool.Put(c)
-}
-
 // jxrIntegerOutputChecked 在平面、输出颜色组合与缓冲容量已校验前提下执行整数输出转换与裁剪
 // 入参: h 图像头, p 已校验平面, values 原地替换的样本缓冲, color 有效输出颜色格式, count 已校验输出分量数
 // 返回: error 数值范围或位深错误
@@ -2165,15 +2150,14 @@ func jxrFastUpsampledPixel(layout *jxrUpsampledViewLayout, yv, uv, vv int64) (ui
 	return jxrFastUnsignedYCC3(yv, uv, vv, layout.off, layout.round, layout.high, layout.scale)
 }
 
-// jxrWriteUpsampledPlanarRow 采用成对滑窗色度上采样将单行重建样本按步长写入三个独立平面切片
-// 入参: layout 上采样布局参数, sy 源亮度行号, left 源亮度列起点, width 输出宽度, dstStart 首个目标下标, dstStep 目标下标步长, dst0, dst1, dst2 目标平面切片
+// jxrWriteUpsampledPlanarSpan 采用成对滑窗色度上采样将指定列区间写入三个独立平面切片
+// 入参: layout 上采样布局参数, lRowBase 亮度行基址, cRowBase0, cRowBase1 色度上下行基址, vW0, vW 垂直权重, singleRow 是否单行读取, wEven, wOdd 水平邻权重, left 源亮度列起点, width 输出宽度, dstStart 首个目标下标, dstStep 目标下标步长, dst0, dst1, dst2 目标平面切片
 // 返回: error 三十二位数值范围错误
-func jxrWriteUpsampledPlanarRow(layout *jxrUpsampledViewLayout, sy, left, width, dstStart, dstStep int, dst0, dst1, dst2 []uint16) error {
+func jxrWriteUpsampledPlanarSpan(layout *jxrUpsampledViewLayout, lRowBase, cRowBase0, cRowBase1 int, vW0, vW int64, singleRow bool, wEven, wOdd int64, left, width, dstStart, dstStep int, dst0, dst1, dst2 []uint16) error {
 	if width <= 0 {
 		return nil
 	}
 	data, vStride, cWidth := layout.data, layout.stride, layout.cWidth
-	lRowBase, cRowBase0, cRowBase1, vW0, vW, singleRow, wEven, wOdd := jxrUpsampledRowSetup(layout, sy)
 	wEven0, wOdd0 := 8-wEven, 8-wOdd
 	k := left >> 1
 	curU, curV := jxrLoadChromaSample(data, vStride, cRowBase0, cRowBase1, vW0, vW, singleRow, k)
@@ -2247,6 +2231,94 @@ func jxrWriteUpsampledPlanarRow(layout *jxrUpsampledViewLayout, sy, left, width,
 		dst0[at], dst1[at], dst2[at] = c0, c1, c2
 	}
 	return nil
+}
+
+// jxrWriteUpsampledPlanarRow 采用成对滑窗色度上采样将单行重建样本按步长写入三个独立平面切片，优先走SIMD融合内核
+// 入参: layout 上采样布局参数, sy 源亮度行号, left 源亮度列起点, width 输出宽度, dstStart 首个目标下标, dstStep 目标下标步长, dst0, dst1, dst2 目标平面切片
+// 返回: error 三十二位数值范围错误
+func jxrWriteUpsampledPlanarRow(layout *jxrUpsampledViewLayout, sy, left, width, dstStart, dstStep int, dst0, dst1, dst2 []uint16) error {
+	if width <= 0 {
+		return nil
+	}
+	lRowBase, cRowBase0, cRowBase1, vW0, vW, singleRow, wEven, wOdd := jxrUpsampledRowSetup(layout, sy)
+	if layout.color == 7 && dstStep == 1 && width >= 16 && (jxrUseAVX2 || jxrUseNEON) {
+		bodyStart := (16 - (left & 15)) & 15
+		if bodyStart > width {
+			bodyStart = width
+		}
+		if bodyStart > 0 {
+			if err := jxrWriteUpsampledPlanarSpan(layout, lRowBase, cRowBase0, cRowBase1, vW0, vW, singleRow, wEven, wOdd, left, bodyStart, dstStart, 1, dst0, dst1, dst2); err != nil {
+				return err
+			}
+		}
+		mbTotal := (width - bodyStart) >> 4
+		if mbTotal > 0 {
+			data, vStride, cWidth := layout.data, layout.stride, layout.cWidth
+			offRound32, high32 := int32(layout.off+layout.round), int32(layout.high)
+			sx0 := left + bodyStart
+			ck0 := sx0 >> 1
+			for mb := 0; mb < mbTotal; {
+				chunk := min(64, mbTotal-mb)
+				curCk := ck0 + mb*8
+				prevU64, prevV64 := jxrLoadChromaSample(data, vStride, cRowBase0, cRowBase1, vW0, vW, singleRow, max(0, curCk-1))
+				lastCk := min(cWidth-1, curCk+chunk*8)
+				lastNextU64, lastNextV64 := jxrLoadChromaSample(data, vStride, cRowBase0, cRowBase1, vW0, vW, singleRow, lastCk)
+				runMBs := chunk
+				if !jxrSafeChromaScalar(lastNextU64) || !jxrSafeChromaScalar(lastNextV64) {
+					runMBs = chunk - 1
+				}
+				done := 0
+				if runMBs > 0 && jxrSafeChromaScalar(prevU64) && jxrSafeChromaScalar(prevV64) {
+					if runMBs < chunk {
+						lastNextU64, lastNextV64 = jxrLoadChromaSample(data, vStride, cRowBase0, cRowBase1, vW0, vW, singleRow, min(cWidth-1, curCk+runMBs*8))
+					}
+					if jxrSafeChromaScalar(lastNextU64) && jxrSafeChromaScalar(lastNextV64) {
+						dOff := dstStart + bodyStart + mb*16
+						args := jxrUpsampleRowArgs{
+							data:      data,
+							dst0:      dst0[dOff : dOff+runMBs*16],
+							dst1:      dst1[dOff : dOff+runMBs*16],
+							dst2:      dst2[dOff : dOff+runMBs*16],
+							yOff:      lRowBase + ((sx0+mb*16)>>4)*vStride,
+							c0Off:     cRowBase0 + (curCk>>3)*vStride,
+							c1Off:     cRowBase1 + (curCk>>3)*vStride,
+							stride:    vStride,
+							mbCount:   runMBs,
+							vW0:       int32(vW0),
+							vW1:       int32(vW),
+							wEven0:    int32(8 - wEven),
+							wEven1:    int32(wEven),
+							wOdd0:     int32(8 - wOdd),
+							wOdd1:     int32(wOdd),
+							prevU:     int32(prevU64),
+							prevV:     int32(prevV64),
+							lastNextU: int32(lastNextU64),
+							lastNextV: int32(lastNextV64),
+							offRound:  offRound32,
+							high:      high32,
+							scale:     layout.scale,
+							singleRow: singleRow,
+						}
+						done = jxrPackUpsampledRGBPlanarRow(&args)
+					}
+				}
+				mb += done
+				if done < chunk {
+					xPos := bodyStart + mb*16
+					if err := jxrWriteUpsampledPlanarSpan(layout, lRowBase, cRowBase0, cRowBase1, vW0, vW, singleRow, wEven, wOdd, left+xPos, 16, dstStart+xPos, 1, dst0, dst1, dst2); err != nil {
+						return err
+					}
+					mb++
+				}
+			}
+		}
+		tailStart := bodyStart + mbTotal*16
+		if tailStart < width {
+			return jxrWriteUpsampledPlanarSpan(layout, lRowBase, cRowBase0, cRowBase1, vW0, vW, singleRow, wEven, wOdd, left+tailStart, width-tailStart, dstStart+tailStart, 1, dst0, dst1, dst2)
+		}
+		return nil
+	}
+	return jxrWriteUpsampledPlanarSpan(layout, lRowBase, cRowBase0, cRowBase1, vW0, vW, singleRow, wEven, wOdd, left, width, dstStart, dstStep, dst0, dst1, dst2)
 }
 
 // jxrWriteUpsampledInterleavedRow 采用成对滑窗色度上采样将单行重建样本按步长写入交织目标切片
@@ -2458,85 +2530,6 @@ func jxrDecodeSubsampledPlaneRange(ctx context.Context, h *jxrHeader, p *jxrPlan
 	return ctx.Err()
 }
 
-// decodeSubsampled 在独立网格中保留YCC420或YCC422分量，不进行未请求的色度上采样
-// 入参: ctx Context, state 重建主平面, views 主平面样本视图, alpha 透明度视图, alphaHeader 透明度头, alphaPlane 透明度参数, maxPixels RGBA64等价输出容量
-// 返回: *Raster 原生网格图像, error 分量、数值、资源或取消错误
-func (s *jxrRasterSource) decodeSubsampled(ctx context.Context, state *jxrCoefficientImage, views []jxrComponentView, alpha *jxrComponentView, alphaHeader *jxrHeader, alphaPlane *jxrCoefficients, maxPixels uint64) (*Raster, error) {
-	count := s.sampleCount()
-	units := count / 4
-	if count%4 != 0 {
-		units++
-	}
-	if count > uint64(^uint(0)>>1)/s.sampleBytes() || units > maxPixels {
-		return nil, fmt.Errorf("%w: subsampled output storage", ErrLimit)
-	}
-	if err := ctx.Err(); err != nil {
-		return nil, err
-	}
-	info := s.info()
-	raster := &Raster{info: info, planes: make([]imageComponents, len(info.Components))}
-	opacityNumber := s.container.format.number
-	if state.header.depth == 4 || state.header.depth == 7 || state.header.color == 8 {
-		return nil, fmt.Errorf("%w: JPEG XR non-integer output", ErrUnsupported)
-	}
-	mainCount, err := jxrOutputCount(&state.header, &state.primary.plane, false)
-	if err != nil {
-		return nil, err
-	}
-	if max(state.primary.plane.channels, mainCount) > 3 {
-		return nil, fmt.Errorf("%w: JPEG XR color output storage", ErrInvalid)
-	}
-	transform := uint8(s.container.transform)
-	for index, component := range info.Components {
-		if err := ctx.Err(); err != nil {
-			return nil, err
-		}
-		samples := component.Bounds.Dx() * component.Bounds.Dy()
-		plane := imageComponents{bounds: component.Bounds, channels: 1}
-		if component.Precision == 32 {
-			plane.words = make([]uint32, samples)
-		} else {
-			plane.values = make([]uint16, samples)
-		}
-		sx, sy := 1, 1
-		if index > 0 && index < info.Channels {
-			sx = 2
-			if s.container.format.color == 1 {
-				sy = 2
-			}
-		}
-		isAlpha := index == info.Channels
-		if isAlpha && (alpha == nil || alphaPlane == nil) {
-			return nil, fmt.Errorf("%w: subsampled alpha plane", ErrInvalid)
-		}
-		width, height := int(s.container.width)/sx, int(s.container.height)/sy
-		dstW := component.Bounds.Dx()
-		left, top := int(state.header.left)/sx, int(state.header.top)/sy
-		var view *jxrComponentView
-		if isAlpha {
-			left, top = int(alphaHeader.left), int(alphaHeader.top)
-		} else {
-			view = &views[index]
-		}
-		if s.primary.workers > 1 && height >= 32 && width*height >= 16384 {
-			workers, chunkRows, tasks := jxrMacroChunkPlan(height, 16, s.primary.workers)
-			if err := runJXRWorkers(ctx, workers, tasks, func(runCtx context.Context, task int) error {
-				startY := task * chunkRows
-				return jxrDecodeSubsampledPlaneRange(runCtx, &state.header, &state.primary.plane, view, alpha, alphaHeader, alphaPlane, opacityNumber, index, mainCount, width, height, dstW, left, top, startY, min(startY+chunkRows, height), transform, isAlpha, &plane)
-			}); err != nil {
-				return nil, err
-			}
-		} else if err := jxrDecodeSubsampledPlaneRange(ctx, &state.header, &state.primary.plane, view, alpha, alphaHeader, alphaPlane, opacityNumber, index, mainCount, width, height, dstW, left, top, 0, height, transform, isAlpha, &plane); err != nil {
-			return nil, err
-		}
-		raster.planes[index] = plane
-	}
-	if err := ctx.Err(); err != nil {
-		return nil, err
-	}
-	return raster, nil
-}
-
 // sampleJXRChroma 依次执行色度垂直与水平上采样，不分配整幅中间图像
 // 入参: v 色度样本视图, p 平面参数, x, y 亮度样本坐标
 // 返回: int64 上采样后的色度值
@@ -2573,113 +2566,6 @@ func jxrEffectiveOffset(offset float64, step uint8, known bool) float64 {
 		return offset
 	}
 	return float64(step-1) * 0.5
-}
-
-// Resample 将原生分量重采样到指定尺寸的完整采样网格并同步调整分辨率，保持颜色空间、ICC与预乘状态，opts为nil默认最近邻
-// 边界采用端点延拓，未知色度相位按标准居中相位处理，RGBE双线性及双线性非有限插值返回错误，返回独立新图像
-// 入参: ctx Context，nil采用Background, size 输出可见尺寸, opts 滤波及输出限制
-// 返回: *Raster 独立完整采样原生图像, error 参数、能力、数值、资源或取消错误
-func (r *Raster) Resample(ctx context.Context, size image.Point, opts *ResampleOptions) (*Raster, error) {
-	if ctx == nil {
-		ctx = context.Background()
-	}
-	result, err := r.resample(ctx, size, opts)
-	if err != nil {
-		return nil, wrapJXRError("Raster.Resample", err)
-	}
-	return result, nil
-}
-
-// resample 执行原生分量的几何重采样，由公开入口统一归一化错误
-// 入参: ctx 已规范化Context, size 输出可见尺寸, opts 滤波及输出限制
-// 返回: *Raster 独立完整采样原生图像, error 参数、能力、数值、资源或取消错误
-func (r *Raster) resample(ctx context.Context, size image.Point, opts *ResampleOptions) (*Raster, error) {
-	if err := ctx.Err(); err != nil {
-		return nil, err
-	}
-	if r == nil || r.Bounds().Empty() || size.X < 1 || size.Y < 1 || len(r.info.Components) == 0 {
-		return nil, fmt.Errorf("%w: resampling geometry", ErrInvalid)
-	}
-	filter, limits := ResampleNearest, DefaultLimits()
-	if opts != nil {
-		filter, limits = opts.Filter, opts.Limits.normalized()
-	}
-	if filter > ResampleBilinear {
-		return nil, fmt.Errorf("%w: resampling filter", ErrInvalid)
-	}
-	metadata := uint64(512) + uint64(len(r.info.Components))*128
-	if metadata >= limits.MaxMemoryBytes {
-		return nil, &LimitError{Resource: "max memory bytes", Limit: limits.MaxMemoryBytes, Required: jxrSaturatedAdd(metadata, 1), Detail: "resampling output storage"}
-	}
-	if uint64(size.X) > limits.MaxPixels/uint64(size.Y) {
-		return nil, &LimitError{Resource: "max pixels", Limit: limits.MaxPixels, Required: jxrSaturatedMul(uint64(size.X), uint64(size.Y)), Detail: "resampling output pixels"}
-	}
-	for _, component := range r.info.Components {
-		if filter == ResampleBilinear && component.Format == SampleRGBE {
-			return nil, fmt.Errorf("%w: bilinear resampling sample encoding", ErrUnsupported)
-		}
-	}
-	info := r.info
-	info.Bounds, info.PixelFormat = image.Rectangle{Max: size}, ""
-	info.Components = cloneComponentInfo(info.Components)
-	info.Resolution.X = scaleJXRResolution(info.Resolution.X, size.X, r.Bounds().Dx())
-	info.Resolution.Y = scaleJXRResolution(info.Resolution.Y, size.Y, r.Bounds().Dy())
-	for index := range info.Components {
-		component := &info.Components[index]
-		component.Bounds, component.XStep, component.YStep = info.Bounds, 1, 1
-		component.XOffset, component.YOffset = 0, 0
-		component.XPositionKnown, component.YPositionKnown = true, true
-	}
-	limits.MaxMemoryBytes -= metadata
-	output, err := newRasterContext(ctx, info, limits)
-	if err != nil {
-		return nil, err
-	}
-	for index := range info.Components {
-		source, err := r.component(index)
-		if err != nil {
-			return nil, err
-		}
-		offsetX := jxrEffectiveOffset(source.info.XOffset, source.info.XStep, source.info.XPositionKnown)
-		offsetY := jxrEffectiveOffset(source.info.YOffset, source.info.YStep, source.info.YPositionKnown)
-		for y := range size.Y {
-			if err := ctx.Err(); err != nil {
-				return nil, err
-			}
-			y0, y1, fy := resampleJXRAxis(y, size.Y, r.Bounds().Dy(), source.info.Bounds.Dy(), offsetY, source.info.YStep)
-			if filter == ResampleNearest && fy >= 0.5 {
-				y0 = y1
-			}
-			for x := range size.X {
-				if x&1023 == 0 {
-					if err := ctx.Err(); err != nil {
-						return nil, err
-					}
-				}
-				x0, x1, fx := resampleJXRAxis(x, size.X, r.Bounds().Dx(), source.info.Bounds.Dx(), offsetX, source.info.XStep)
-				if filter == ResampleNearest {
-					if fx >= 0.5 {
-						x0 = x1
-					}
-					at, err := source.sampleIndex(x0, y0)
-					if err != nil {
-						return nil, err
-					}
-					output.planes[index].storeBits(y*size.X+x, source.source.sampleBits(at))
-					continue
-				}
-				bits, err := resampleJXRBilinear(source, x0, x1, y0, y1, fx, fy)
-				if err != nil {
-					return nil, err
-				}
-				output.planes[index].storeBits(y*size.X+x, bits)
-			}
-		}
-	}
-	if err := ctx.Err(); err != nil {
-		return nil, err
-	}
-	return output, nil
 }
 
 // scaleJXRResolution 按尺寸比例缩放分辨率，并将正值钳位到float32合法正范围
@@ -3074,35 +2960,6 @@ func jxrMakeUncompressedLayout(id byte, format jxrPixelFormat, width, height uin
 	return l, nil
 }
 
-// rowBufferWork 返回无压缩逐行解码所需行缓冲总字节数
-// 返回: uint64 主行缓冲及可选独立透明度行缓冲字节总和
-func (l *jxrUncompressedLayout) rowBufferWork() uint64 {
-	work := l.rowBytes
-	if !l.planar && l.separateAlpha {
-		work += l.alphaRowBytes
-	}
-	return work
-}
-
-// planeSpec 返回平面无压缩布局中指定分量的子采样步长、字节起点、行宽及独立透明度标志
-// 入参: ci 分量序号
-// 返回: int 水平步长, int 垂直步长, uint64 平面起始偏移, uint64 平面行字节数, bool 是否位于独立透明度流
-func (l *jxrUncompressedLayout) planeSpec(ci int) (int, int, uint64, uint64, bool) {
-	switch ci {
-	case 0:
-		return 1, 1, 0, l.rowBytes, false
-	case 1:
-		return l.uvXStep, l.uvYStep, l.ySize, l.uvRowBytes, false
-	case 2:
-		return l.uvXStep, l.uvYStep, l.ySize + l.uvSize, l.uvRowBytes, false
-	default:
-		if l.separateAlpha {
-			return 1, 1, 0, l.alphaRowBytes, true
-		}
-		return 1, 1, l.ySize + l.uvSize*2, l.rowBytes, false
-	}
-}
-
 // jxrReadUncompressedSpan 从内存切片或随机输入视图读取指定偏移与长度的无压缩字节片段
 // 入参: data 可选内存切片, input 可选随机视图, ctx Context, offset 视图内字节偏移, dst 目标缓冲区
 // 返回: error 范围、读取或取消错误
@@ -3286,4 +3143,234 @@ func jxrPackUncompressedPixel(l *jxrUncompressedLayout, rowBuf, alphaBuf []byte,
 		return jxrPackUncompressedSample(rowBuf[base+l.channels*step:], samples[l.channels], l.sampleBytes, l.tenBit)
 	}
 	return nil
+}
+
+// release 归还行带缓存持有的全部池化样本切片并清空外部引用后放回对象池
+func (c *jxrStripCache) release() {
+	if c == nil || !c.pooled {
+		return
+	}
+	for index := range c.uint16Pools {
+		putJXRUint16Buf(c.uint16Pools[index])
+	}
+	for index := range c.uint32Pools {
+		putJXRUint32Buf(c.uint32Pools[index])
+	}
+	*c = jxrStripCache{}
+	jxrStripCachePool.Put(c)
+}
+
+// decodeSubsampled 在独立网格中保留YCC420或YCC422分量，不进行未请求的色度上采样
+// 入参: ctx Context, state 重建主平面, views 主平面样本视图, alpha 透明度视图, alphaHeader 透明度头, alphaPlane 透明度参数, maxPixels RGBA64等价输出容量
+// 返回: *Raster 原生网格图像, error 分量、数值、资源或取消错误
+func (s *jxrRasterSource) decodeSubsampled(ctx context.Context, state *jxrCoefficientImage, views []jxrComponentView, alpha *jxrComponentView, alphaHeader *jxrHeader, alphaPlane *jxrCoefficients, maxPixels uint64) (*Raster, error) {
+	count := s.sampleCount()
+	units := count / 4
+	if count%4 != 0 {
+		units++
+	}
+	if count > uint64(^uint(0)>>1)/s.sampleBytes() || units > maxPixels {
+		return nil, fmt.Errorf("%w: subsampled output storage", ErrLimit)
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	info := s.info()
+	raster := &Raster{info: info, planes: make([]imageComponents, len(info.Components))}
+	opacityNumber := s.container.format.number
+	if state.header.depth == 4 || state.header.depth == 7 || state.header.color == 8 {
+		return nil, fmt.Errorf("%w: JPEG XR non-integer output", ErrUnsupported)
+	}
+	mainCount, err := jxrOutputCount(&state.header, &state.primary.plane, false)
+	if err != nil {
+		return nil, err
+	}
+	if max(state.primary.plane.channels, mainCount) > 3 {
+		return nil, fmt.Errorf("%w: JPEG XR color output storage", ErrInvalid)
+	}
+	transform := uint8(s.container.transform)
+	for index, component := range info.Components {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		samples := component.Bounds.Dx() * component.Bounds.Dy()
+		plane := imageComponents{bounds: component.Bounds, channels: 1}
+		if component.Precision == 32 {
+			plane.words = make([]uint32, samples)
+		} else {
+			plane.values = make([]uint16, samples)
+		}
+		sx, sy := 1, 1
+		if index > 0 && index < info.Channels {
+			sx = 2
+			if s.container.format.color == 1 {
+				sy = 2
+			}
+		}
+		isAlpha := index == info.Channels
+		if isAlpha && (alpha == nil || alphaPlane == nil) {
+			return nil, fmt.Errorf("%w: subsampled alpha plane", ErrInvalid)
+		}
+		width, height := int(s.container.width)/sx, int(s.container.height)/sy
+		dstW := component.Bounds.Dx()
+		left, top := int(state.header.left)/sx, int(state.header.top)/sy
+		var view *jxrComponentView
+		if isAlpha {
+			left, top = int(alphaHeader.left), int(alphaHeader.top)
+		} else {
+			view = &views[index]
+		}
+		if s.primary.workers > 1 && height >= 32 && width*height >= 16384 {
+			workers, chunkRows, tasks := jxrMacroChunkPlan(height, 16, s.primary.workers)
+			if err := runJXRWorkers(ctx, workers, tasks, func(runCtx context.Context, task int) error {
+				startY := task * chunkRows
+				return jxrDecodeSubsampledPlaneRange(runCtx, &state.header, &state.primary.plane, view, alpha, alphaHeader, alphaPlane, opacityNumber, index, mainCount, width, height, dstW, left, top, startY, min(startY+chunkRows, height), transform, isAlpha, &plane)
+			}); err != nil {
+				return nil, err
+			}
+		} else if err := jxrDecodeSubsampledPlaneRange(ctx, &state.header, &state.primary.plane, view, alpha, alphaHeader, alphaPlane, opacityNumber, index, mainCount, width, height, dstW, left, top, 0, height, transform, isAlpha, &plane); err != nil {
+			return nil, err
+		}
+		raster.planes[index] = plane
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	return raster, nil
+}
+
+// Resample 将原生分量重采样到指定尺寸的完整采样网格并同步调整分辨率，保持颜色空间、ICC与预乘状态，opts为nil默认最近邻
+// 边界采用端点延拓，未知色度相位按标准居中相位处理，RGBE双线性及双线性非有限插值返回错误，返回独立新图像
+// 入参: ctx Context，nil采用Background, size 输出可见尺寸, opts 滤波及输出限制
+// 返回: *Raster 独立完整采样原生图像, error 参数、能力、数值、资源或取消错误
+func (r *Raster) Resample(ctx context.Context, size image.Point, opts *ResampleOptions) (*Raster, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	result, err := r.resample(ctx, size, opts)
+	if err != nil {
+		return nil, wrapJXRError("Raster.Resample", err)
+	}
+	return result, nil
+}
+
+// resample 执行原生分量的几何重采样，由公开入口统一归一化错误
+// 入参: ctx 已规范化Context, size 输出可见尺寸, opts 滤波及输出限制
+// 返回: *Raster 独立完整采样原生图像, error 参数、能力、数值、资源或取消错误
+func (r *Raster) resample(ctx context.Context, size image.Point, opts *ResampleOptions) (*Raster, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if r == nil || r.Bounds().Empty() || size.X < 1 || size.Y < 1 || len(r.info.Components) == 0 {
+		return nil, fmt.Errorf("%w: resampling geometry", ErrInvalid)
+	}
+	filter, limits := ResampleNearest, DefaultLimits()
+	if opts != nil {
+		filter, limits = opts.Filter, opts.Limits.normalized()
+	}
+	if filter > ResampleBilinear {
+		return nil, fmt.Errorf("%w: resampling filter", ErrInvalid)
+	}
+	metadata := uint64(512) + uint64(len(r.info.Components))*128
+	if metadata >= limits.MaxMemoryBytes {
+		return nil, &LimitError{Resource: "max memory bytes", Limit: limits.MaxMemoryBytes, Required: jxrSaturatedAdd(metadata, 1), Detail: "resampling output storage"}
+	}
+	if uint64(size.X) > limits.MaxPixels/uint64(size.Y) {
+		return nil, &LimitError{Resource: "max pixels", Limit: limits.MaxPixels, Required: jxrSaturatedMul(uint64(size.X), uint64(size.Y)), Detail: "resampling output pixels"}
+	}
+	for _, component := range r.info.Components {
+		if filter == ResampleBilinear && component.Format == SampleRGBE {
+			return nil, fmt.Errorf("%w: bilinear resampling sample encoding", ErrUnsupported)
+		}
+	}
+	info := r.info
+	info.Bounds, info.PixelFormat = image.Rectangle{Max: size}, ""
+	info.Components = cloneComponentInfo(info.Components)
+	info.Resolution.X = scaleJXRResolution(info.Resolution.X, size.X, r.Bounds().Dx())
+	info.Resolution.Y = scaleJXRResolution(info.Resolution.Y, size.Y, r.Bounds().Dy())
+	for index := range info.Components {
+		component := &info.Components[index]
+		component.Bounds, component.XStep, component.YStep = info.Bounds, 1, 1
+		component.XOffset, component.YOffset = 0, 0
+		component.XPositionKnown, component.YPositionKnown = true, true
+	}
+	limits.MaxMemoryBytes -= metadata
+	output, err := newRasterContext(ctx, info, limits)
+	if err != nil {
+		return nil, err
+	}
+	for index := range info.Components {
+		source, err := r.component(index)
+		if err != nil {
+			return nil, err
+		}
+		offsetX := jxrEffectiveOffset(source.info.XOffset, source.info.XStep, source.info.XPositionKnown)
+		offsetY := jxrEffectiveOffset(source.info.YOffset, source.info.YStep, source.info.YPositionKnown)
+		for y := range size.Y {
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
+			y0, y1, fy := resampleJXRAxis(y, size.Y, r.Bounds().Dy(), source.info.Bounds.Dy(), offsetY, source.info.YStep)
+			if filter == ResampleNearest && fy >= 0.5 {
+				y0 = y1
+			}
+			for x := range size.X {
+				if x&1023 == 0 {
+					if err := ctx.Err(); err != nil {
+						return nil, err
+					}
+				}
+				x0, x1, fx := resampleJXRAxis(x, size.X, r.Bounds().Dx(), source.info.Bounds.Dx(), offsetX, source.info.XStep)
+				if filter == ResampleNearest {
+					if fx >= 0.5 {
+						x0 = x1
+					}
+					at, err := source.sampleIndex(x0, y0)
+					if err != nil {
+						return nil, err
+					}
+					output.planes[index].storeBits(y*size.X+x, source.source.sampleBits(at))
+					continue
+				}
+				bits, err := resampleJXRBilinear(source, x0, x1, y0, y1, fx, fy)
+				if err != nil {
+					return nil, err
+				}
+				output.planes[index].storeBits(y*size.X+x, bits)
+			}
+		}
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	return output, nil
+}
+
+// rowBufferWork 返回无压缩逐行解码所需行缓冲总字节数
+// 返回: uint64 主行缓冲及可选独立透明度行缓冲字节总和
+func (l *jxrUncompressedLayout) rowBufferWork() uint64 {
+	work := l.rowBytes
+	if !l.planar && l.separateAlpha {
+		work += l.alphaRowBytes
+	}
+	return work
+}
+
+// planeSpec 返回平面无压缩布局中指定分量的子采样步长、字节起点、行宽及独立透明度标志
+// 入参: ci 分量序号
+// 返回: int 水平步长, int 垂直步长, uint64 平面起始偏移, uint64 平面行字节数, bool 是否位于独立透明度流
+func (l *jxrUncompressedLayout) planeSpec(ci int) (int, int, uint64, uint64, bool) {
+	switch ci {
+	case 0:
+		return 1, 1, 0, l.rowBytes, false
+	case 1:
+		return l.uvXStep, l.uvYStep, l.ySize, l.uvRowBytes, false
+	case 2:
+		return l.uvXStep, l.uvYStep, l.ySize + l.uvSize, l.uvRowBytes, false
+	default:
+		if l.separateAlpha {
+			return 1, 1, 0, l.alphaRowBytes, true
+		}
+		return 1, 1, l.ySize + l.uvSize*2, l.rowBytes, false
+	}
 }

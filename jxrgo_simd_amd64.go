@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//go:build amd64
+//go:build amd64 && !purego
 
 package jxrgo
 
@@ -153,6 +153,41 @@ func jxrPackRGBA8AVX2(src, alpha *int32, dst *byte, offRound, aOffRound int32, s
 //
 //go:noescape
 func jxrPackCMYK8NRGBA64AVX2(src *int32, dst *byte, halfOff, round int32, scale uint32) bool
+
+// jxrPackRGB16NRGBA64AVX2 使用AVX2指令对同宏块相邻两微块共八像素执行YCoCg到RGB逆变换并写入大端十六位NRGBA64字节
+// 入参: src 首微块分量零起始元素指针, dst 目标字节首元素指针, offRound 偏置与舍入之和, high 裁剪上限, scale 右移位数, scale8 非零时按八位重复扩展至十六位
+// 返回: bool 全部输入处于安全范围内并完成写入时为真
+//
+//go:noescape
+func jxrPackRGB16NRGBA64AVX2(src *int32, dst *byte, offRound, high int32, scale, scale8 uint32) bool
+
+// jxrPackUpsampledRGB8RowAVX2 使用AVX2指令融合执行子采样宏块行的色度上采样、YCoCg逆变换与不透明RGBA8打包
+// 入参: p 已校验边界的子采样宏块行参数指针
+// 返回: int 已安全完成的完整宏块数
+//
+//go:noescape
+func jxrPackUpsampledRGB8RowAVX2(p *jxrUpsampleRowParams) int
+
+// jxrPackUpsampledRGBA8RowAVX2 使用AVX2指令融合执行子采样宏块行的色度上采样、YCoCg逆变换与含透明度NRGBA8打包
+// 入参: p 已校验边界的子采样宏块行参数指针
+// 返回: int 已安全完成的完整宏块数
+//
+//go:noescape
+func jxrPackUpsampledRGBA8RowAVX2(p *jxrUpsampleRowParams) int
+
+// jxrPackUpsampledRGBPlanarRowAVX2 使用AVX2指令融合执行子采样宏块行的色度上采样、YCoCg逆变换并写入三平面十六位样本
+// 入参: p 已校验边界的子采样宏块行参数指针
+// 返回: int 已安全完成的完整宏块数
+//
+//go:noescape
+func jxrPackUpsampledRGBPlanarRowAVX2(p *jxrUpsampleRowParams) int
+
+// jxrPackUpsampledRGBNRGBA64RowAVX2 使用AVX2指令融合执行子采样宏块行的色度上采样、YCoCg逆变换与大端NRGBA64打包
+// 入参: p 已校验边界的子采样宏块行参数指针
+// 返回: int 已安全完成的完整宏块数
+//
+//go:noescape
+func jxrPackUpsampledRGBNRGBA64RowAVX2(p *jxrUpsampleRowParams) int
 
 // jxrInverse4Int32 执行单个四乘四块的纯三十二位逆变换，优先分派至AVX2路径
 // 入参: v 处于安全范围的十六个三十二位变换系数指针
@@ -509,4 +544,68 @@ func jxrPackCMYK8NRGBA64(src []int32, dst []byte, halfOff, round int32, scale ui
 		return jxrPackCMYK8NRGBA64AVX2(&src[0], &dst[0], halfOff, round, uint32(scale))
 	}
 	return jxrPackCMYK8NRGBA64Scalar(src, dst, halfOff, round, scale)
+}
+
+// jxrPackRGB16NRGBA64 对同宏块相邻两微块共八像素执行YCoCg到RGB逆变换并写入大端十六位NRGBA64字节，优先分派至AVX2路径
+// 入参: src 首微块分量零起始切片, dst 目标字节切片, offRound 偏置与舍入之和, high 裁剪上限, scale 右移位数, scale8 是否按八位重复扩展至十六位
+// 返回: bool 全部输入处于安全范围内并完成写入时为真
+func jxrPackRGB16NRGBA64(src []int32, dst []byte, offRound, high int32, scale uint8, scale8 bool) bool {
+	_ = src[531]
+	_ = dst[63]
+	if jxrUseAVX2 {
+		var s8 uint32
+		if scale8 {
+			s8 = 1
+		}
+		return jxrPackRGB16NRGBA64AVX2(&src[0], &dst[0], offRound, high, uint32(scale), s8)
+	}
+	return jxrPackRGB16NRGBA64Scalar(src, dst, offRound, high, scale, scale8)
+}
+
+// jxrPackUpsampledRGB8Row 融合执行子采样宏块行的色度上采样、YCoCg逆变换与不透明RGBA8打包，优先分派至AVX2路径
+// 入参: args 子采样宏块行参数
+// 返回: int 已安全完成的完整宏块数
+func jxrPackUpsampledRGB8Row(args *jxrUpsampleRowArgs) int {
+	if jxrUseAVX2 {
+		if p, ok := jxrBuildUpsampleRowParams(args, 0); ok {
+			return jxrPackUpsampledRGB8RowAVX2(&p)
+		}
+	}
+	return jxrPackUpsampledRGB8RowScalar(args)
+}
+
+// jxrPackUpsampledRGBA8Row 融合执行子采样宏块行的色度上采样、YCoCg逆变换与含透明度NRGBA8打包，优先分派至AVX2路径
+// 入参: args 子采样宏块行参数
+// 返回: int 已安全完成的完整宏块数
+func jxrPackUpsampledRGBA8Row(args *jxrUpsampleRowArgs) int {
+	if jxrUseAVX2 {
+		if p, ok := jxrBuildUpsampleRowParams(args, 1); ok {
+			return jxrPackUpsampledRGBA8RowAVX2(&p)
+		}
+	}
+	return jxrPackUpsampledRGBA8RowScalar(args)
+}
+
+// jxrPackUpsampledRGBPlanarRow 融合执行子采样宏块行的色度上采样、YCoCg逆变换并写入三平面十六位切片，优先分派至AVX2路径
+// 入参: args 子采样宏块行参数
+// 返回: int 已安全完成的完整宏块数
+func jxrPackUpsampledRGBPlanarRow(args *jxrUpsampleRowArgs) int {
+	if jxrUseAVX2 {
+		if p, ok := jxrBuildUpsampleRowParams(args, 2); ok {
+			return jxrPackUpsampledRGBPlanarRowAVX2(&p)
+		}
+	}
+	return jxrPackUpsampledRGBPlanarRowScalar(args)
+}
+
+// jxrPackUpsampledRGBNRGBA64Row 融合执行子采样宏块行的色度上采样、YCoCg逆变换与大端NRGBA64打包，优先分派至AVX2路径
+// 入参: args 子采样宏块行参数
+// 返回: int 已安全完成的完整宏块数
+func jxrPackUpsampledRGBNRGBA64Row(args *jxrUpsampleRowArgs) int {
+	if jxrUseAVX2 {
+		if p, ok := jxrBuildUpsampleRowParams(args, 3); ok {
+			return jxrPackUpsampledRGBNRGBA64RowAVX2(&p)
+		}
+	}
+	return jxrPackUpsampledRGBNRGBA64RowScalar(args)
 }

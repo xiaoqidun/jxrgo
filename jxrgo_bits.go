@@ -271,6 +271,46 @@ func (b *jxrBits) ensure(count uint64) bool {
 	return b.avail >= count || b.refill()
 }
 
+// fastState 提取内存切片快路径的寄存器位流状态，不满足安全上界或使用随机窗时返回false
+// 返回: []byte 有效字节视图, uint64 下次填充字节偏移, uint64 高位对齐位缓冲, uint 有效位数, bool 是否可用
+func (b *jxrBits) fastState() ([]byte, uint64, uint64, uint, bool) {
+	if b.input != nil || b.err != nil {
+		return nil, 0, 0, 0, false
+	}
+	limit := b.safeEnd
+	if limit == 0 {
+		limit = uint64(len(b.data))
+		if b.end != 0 {
+			limit = b.end
+		}
+		if limit > uint64(len(b.data)) || limit > ^uint64(0)/8 || limit < 8 {
+			return nil, 0, 0, 0, false
+		}
+		b.safeEnd = limit
+		b.dataLimit = limit - 7
+	}
+	if b.avail == 0 {
+		at := b.bit
+		start := at >> 3
+		if start >= b.dataLimit {
+			return nil, 0, 0, 0, false
+		}
+		shift := uint(at & 7)
+		cache := binary.BigEndian.Uint64(b.data[start:start+8]) << shift
+		return b.data[:limit], start + 8, cache, uint(64 - shift), true
+	}
+	return b.data[:limit], b.cacheEnd >> 3, b.cache, uint(b.avail), true
+}
+
+// syncFast 将寄存器化的位流状态写回读取器字段并保持位偏移同步
+// 入参: bytePos 下次填充字节偏移, cache 高位对齐位缓冲, avail 有效位数
+func (b *jxrBits) syncFast(bytePos, cache uint64, avail uint) {
+	b.cache = cache
+	b.avail = uint64(avail)
+	b.cacheEnd = bytePos << 3
+	b.bit = b.cacheEnd - uint64(avail)
+}
+
 // read 读取不超过三十二位的无符号值，截断时记录错误并停止推进
 // 入参: count 位数
 // 返回: uint32 读取值，发生错误时为零

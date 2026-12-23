@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//go:build arm64
+//go:build arm64 && !purego
 
 package jxrgo
 
@@ -20,6 +20,18 @@ package jxrgo
 func init() {
 	jxrUseNEON = true
 }
+
+// jxrInverse4Int32NEON 使用ARM64 NEON指令原地执行单个四乘四块的纯三十二位整数逆变换
+// 入参: v 处于安全范围的十六个三十二位变换系数指针
+//
+//go:noescape
+func jxrInverse4Int32NEON(v *[16]int32)
+
+// jxrForward4Int32NEON 使用ARM64 NEON指令原地执行单个四乘四块的纯三十二位整数正变换
+// 入参: v 处于安全范围的十六个三十二位样本指针
+//
+//go:noescape
+func jxrForward4Int32NEON(v *[16]int32)
 
 // jxrInverse4Batch4Int32NEON 使用ARM64 NEON四路并发校验并执行四个连续四乘四块的整数逆变换
 // 入参: dst 目标样本首元素指针, src 源高通首元素指针, dc 四个低通重建值首元素指针, limit 安全上界偏移
@@ -143,10 +155,52 @@ func jxrPackRGB4NEON(s0, s1, s2 *int32, dst *byte, offRound int32, scale uint32)
 //go:noescape
 func jxrPackRGBA4NEON(s0, s1, s2, a *int32, dst *byte, offRound, aOffRound int32, scale, aScale uint32) bool
 
-// jxrInverse4Int32 执行单个四乘四块的纯三十二位逆变换
+// jxrPackCMYK8NRGBA64NEON 使用ARM64 NEON指令对同宏块相邻两微块共八像素执行YUVK到CMYK逆变换并写入大端十六位NRGBA64字节
+// 入参: src 首微块分量零起始元素指针, dst 目标字节首元素指针, halfOff 半偏置, round 舍入量, scale 右移位数
+// 返回: bool 全部输入处于安全范围内并完成写入时为真
+//
+//go:noescape
+func jxrPackCMYK8NRGBA64NEON(src *int32, dst *byte, halfOff, round int32, scale uint32) bool
+
+// jxrPackRGB16NRGBA64NEON 使用ARM64 NEON指令对同宏块相邻两微块共八像素执行YCoCg到RGB逆变换并写入大端十六位NRGBA64字节
+// 入参: src 首微块分量零起始元素指针, dst 目标字节首元素指针, offRound 偏置与舍入之和, high 裁剪上限, scale 右移位数, scale8 非零时按八位重复扩展至十六位
+// 返回: bool 全部输入处于安全范围内并完成写入时为真
+//
+//go:noescape
+func jxrPackRGB16NRGBA64NEON(src *int32, dst *byte, offRound, high int32, scale, scale8 uint32) bool
+
+// jxrPackUpsampledRGB8RowNEON 使用ARM64 NEON指令融合执行子采样宏块行的色度上采样、YCoCg逆变换与不透明RGBA8打包
+// 入参: p 已校验边界的子采样宏块行参数指针
+// 返回: int 已安全完成的完整宏块数
+//
+//go:noescape
+func jxrPackUpsampledRGB8RowNEON(p *jxrUpsampleRowParams) int
+
+// jxrPackUpsampledRGBA8RowNEON 使用ARM64 NEON指令融合执行子采样宏块行的色度上采样、YCoCg逆变换与含透明度NRGBA8打包
+// 入参: p 已校验边界的子采样宏块行参数指针
+// 返回: int 已安全完成的完整宏块数
+//
+//go:noescape
+func jxrPackUpsampledRGBA8RowNEON(p *jxrUpsampleRowParams) int
+
+// jxrPackUpsampledRGBPlanarRowNEON 使用ARM64 NEON指令融合执行子采样宏块行的色度上采样、YCoCg逆变换并写入三平面十六位样本
+// 入参: p 已校验边界的子采样宏块行参数指针
+// 返回: int 已安全完成的完整宏块数
+//
+//go:noescape
+func jxrPackUpsampledRGBPlanarRowNEON(p *jxrUpsampleRowParams) int
+
+// jxrPackUpsampledRGBNRGBA64RowNEON 使用ARM64 NEON指令融合执行子采样宏块行的色度上采样、YCoCg逆变换与大端NRGBA64打包
+// 入参: p 已校验边界的子采样宏块行参数指针
+// 返回: int 已安全完成的完整宏块数
+//
+//go:noescape
+func jxrPackUpsampledRGBNRGBA64RowNEON(p *jxrUpsampleRowParams) int
+
+// jxrInverse4Int32 执行单个四乘四块的纯三十二位逆变换，使用ARM64 NEON路径
 // 入参: v 处于安全范围的十六个三十二位变换系数指针
 func jxrInverse4Int32(v *[16]int32) {
-	jxrInverse4Int32Scalar(v)
+	jxrInverse4Int32NEON(v)
 }
 
 // jxrInverse4Batch8Int32 校验并执行八个连续四乘四块的纯三十二位逆变换，失败时保持目标未改
@@ -183,10 +237,10 @@ func jxrInverse4Batch4Int32(dst, src, dc []int32, longWord bool) bool {
 	return jxrInverse4Batch4Int32NEON(&dst[0], &src[0], &dc[0], jxrSafeLimitInt32(longWord))
 }
 
-// jxrForward4Int32 执行单个四乘四块的纯三十二位正变换
+// jxrForward4Int32 执行单个四乘四块的纯三十二位正变换，使用ARM64 NEON路径
 // 入参: v 处于安全范围的十六个三十二位样本指针
 func jxrForward4Int32(v *[16]int32) {
-	jxrForward4Int32Scalar(v)
+	jxrForward4Int32NEON(v)
 }
 
 // jxrForward4Batch8Int32 校验并执行八个连续四乘四块的纯三十二位正变换，失败时保持目标与直流未改
@@ -466,11 +520,64 @@ func jxrPackRGBA4(s0, s1, s2, a []int32, dst []byte, offRound, aOffRound int32, 
 	return jxrPackRGBA4NEON(&s0[0], &s1[0], &s2[0], &a[0], &dst[0], offRound, aOffRound, uint32(scale), uint32(aScale))
 }
 
-// jxrPackCMYK8NRGBA64 将同宏块相邻两微块共八像素执行YUVK到CMYK逆变换并写入大端十六位NRGBA64字节
+// jxrPackCMYK8NRGBA64 对同宏块相邻两微块共八像素执行YUVK到CMYK逆变换并写入大端十六位NRGBA64字节，使用ARM64 NEON路径
 // 入参: src 首微块分量零起始切片, dst 目标字节切片, halfOff 半偏置, round 舍入量, scale 右移位数
 // 返回: bool 全部输入处于安全范围内并完成写入时为真
 func jxrPackCMYK8NRGBA64(src []int32, dst []byte, halfOff, round int32, scale uint8) bool {
 	_ = src[787]
 	_ = dst[63]
-	return jxrPackCMYK8NRGBA64Scalar(src, dst, halfOff, round, scale)
+	return jxrPackCMYK8NRGBA64NEON(&src[0], &dst[0], halfOff, round, uint32(scale))
+}
+
+// jxrPackRGB16NRGBA64 对同宏块相邻两微块共八像素执行YCoCg到RGB逆变换并写入大端十六位NRGBA64字节，使用ARM64 NEON路径
+// 入参: src 首微块分量零起始切片, dst 目标字节切片, offRound 偏置与舍入之和, high 裁剪上限, scale 右移位数, scale8 是否按八位重复扩展至十六位
+// 返回: bool 全部输入处于安全范围内并完成写入时为真
+func jxrPackRGB16NRGBA64(src []int32, dst []byte, offRound, high int32, scale uint8, scale8 bool) bool {
+	_ = src[531]
+	_ = dst[63]
+	var s8 uint32
+	if scale8 {
+		s8 = 1
+	}
+	return jxrPackRGB16NRGBA64NEON(&src[0], &dst[0], offRound, high, uint32(scale), s8)
+}
+
+// jxrPackUpsampledRGB8Row 融合执行子采样宏块行的色度上采样、YCoCg逆变换与不透明RGBA8打包，使用ARM64 NEON路径
+// 入参: args 子采样宏块行参数
+// 返回: int 已安全完成的完整宏块数
+func jxrPackUpsampledRGB8Row(args *jxrUpsampleRowArgs) int {
+	if p, ok := jxrBuildUpsampleRowParams(args, 0); ok {
+		return jxrPackUpsampledRGB8RowNEON(&p)
+	}
+	return jxrPackUpsampledRGB8RowScalar(args)
+}
+
+// jxrPackUpsampledRGBA8Row 融合执行子采样宏块行的色度上采样、YCoCg逆变换与含透明度NRGBA8打包，使用ARM64 NEON路径
+// 入参: args 子采样宏块行参数
+// 返回: int 已安全完成的完整宏块数
+func jxrPackUpsampledRGBA8Row(args *jxrUpsampleRowArgs) int {
+	if p, ok := jxrBuildUpsampleRowParams(args, 1); ok {
+		return jxrPackUpsampledRGBA8RowNEON(&p)
+	}
+	return jxrPackUpsampledRGBA8RowScalar(args)
+}
+
+// jxrPackUpsampledRGBPlanarRow 融合执行子采样宏块行的色度上采样、YCoCg逆变换并写入三平面十六位切片，使用ARM64 NEON路径
+// 入参: args 子采样宏块行参数
+// 返回: int 已安全完成的完整宏块数
+func jxrPackUpsampledRGBPlanarRow(args *jxrUpsampleRowArgs) int {
+	if p, ok := jxrBuildUpsampleRowParams(args, 2); ok {
+		return jxrPackUpsampledRGBPlanarRowNEON(&p)
+	}
+	return jxrPackUpsampledRGBPlanarRowScalar(args)
+}
+
+// jxrPackUpsampledRGBNRGBA64Row 融合执行子采样宏块行的色度上采样、YCoCg逆变换与大端NRGBA64打包，使用ARM64 NEON路径
+// 入参: args 子采样宏块行参数
+// 返回: int 已安全完成的完整宏块数
+func jxrPackUpsampledRGBNRGBA64Row(args *jxrUpsampleRowArgs) int {
+	if p, ok := jxrBuildUpsampleRowParams(args, 3); ok {
+		return jxrPackUpsampledRGBNRGBA64RowNEON(&p)
+	}
+	return jxrPackUpsampledRGBNRGBA64RowScalar(args)
 }

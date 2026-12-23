@@ -143,6 +143,13 @@ type jxrAbsWriteCode struct {
 	delta int8
 }
 
+// jxrFastBitSrc 保存内存切片寄存器化读取期间共享的只读码流上下文，缩小高频调用参数个数至寄存器上限内
+type jxrFastBitSrc struct {
+	b      *jxrBits
+	data   []byte
+	limit4 uint64
+}
+
 // jxrFastBits 保存单块或单通道快速位写入期间的六十四位局部累加寄存器与缓冲视图
 type jxrFastBits struct {
 	buf     []byte
@@ -251,6 +258,580 @@ func jxrMakeAbsCodeTable() [2][64]jxrAbsCode {
 // 返回: jxrDC 初始状态
 func newJXRDC() jxrDC {
 	return jxrDC{model: newJXRModel(0)}
+}
+
+// readJXRFlexBlockTail 从指定系数索引起使用逐位读取完成高通块精细位并检查三十二位范围
+// 入参: b 码流读取器, blockValues 长度为十六的块系数切片, width 模型细化位数, trim 截断位数, remaining 实际读取位数, startN 起始扫描索引
+func readJXRFlexBlockTail(b *jxrBits, blockValues []int32, width, trim uint8, remaining uint, startN int) {
+	for n := startN; n < 16; n++ {
+		at := jxrLPTranspose[0][n]
+		value := int64(blockValues[at])
+		ref := int64(b.read(remaining))
+		if value < 0 || value == 0 && ref != 0 && b.flag() {
+			ref = -ref
+		}
+		combined := value<<width + ref<<trim
+		if combined < jxrLongWordMin || combined > jxrLongWordMax {
+			b.fail(fmt.Errorf("%w: JPEG XR 32-bit coefficient range", ErrInvalid))
+			return
+		}
+		blockValues[at] = int32(combined)
+	}
+}
+
+// readJXRFlexZeroBlockTail 从指定系数索引起使用逐位读取完成零高通块精细位
+// 入参: b 码流读取器, blockValues 长度为十六的块系数切片, trim 截断位数, remaining 实际读取位数, startN 起始扫描索引, wrote 已写入非零标志
+// 返回: bool 块内是否写入任意非零精细位系数
+func readJXRFlexZeroBlockTail(b *jxrBits, blockValues []int32, trim uint8, remaining uint, startN int, wrote bool) bool {
+	for n := startN; n < 16; n++ {
+		ref := int64(b.read(remaining))
+		if ref != 0 {
+			if b.flag() {
+				ref = -ref
+			}
+			blockValues[jxrLPTranspose[0][n]] = int32(ref << trim)
+			wrote = true
+		}
+	}
+	return wrote
+}
+
+// readJXRFlexBlockReg 在寄存器位流状态上读取单个四乘四高通块的十五个高频系数的精细位，remaining不超过八时按四系数批量无分支移位拆解
+// 入参: src 共享只读码流上下文, bytePos 下次填充字节偏移, cache 高位对齐位缓冲, avail 有效位数, dst 长度为十六的块系数指针, width 模型细化位数, trim 截断位数, remaining 实际读取位数
+// 返回: uint64 更新后字节偏移, uint64 更新后位缓冲, uint 更新后有效位数, bool 是否仍在寄存器快路径
+func readJXRFlexBlockReg(src *jxrFastBitSrc, bytePos, cache uint64, avail uint, dst *[16]int32, width, trim uint8, remaining uint) (uint64, uint64, uint, bool) {
+	data, limit4 := src.data, src.limit4
+	shift := 64 - remaining
+	var ov uint64
+	if remaining <= 8 {
+		rem4 := remaining * 4
+		need4 := (remaining + 1) * 4
+		mask := int64(1)<<remaining - 1
+		for g := range 3 {
+			v0, v1, v2, v3 := int64(dst[g+4]), int64(dst[g+8]), int64(dst[g+12]), int64(dst[g+1])
+			if v0 != 0 && v1 != 0 && v2 != 0 && v3 != 0 {
+				if avail < rem4 {
+					if bytePos <= limit4 {
+						cache |= uint64(binary.BigEndian.Uint32(data[bytePos:bytePos+4])) << (32 - avail)
+						bytePos += 4
+						avail += 32
+					}
+					if avail < rem4 {
+						src.b.syncFast(bytePos, cache, avail)
+						if ov>>32 != 0 {
+							src.b.fail(fmt.Errorf("%w: JPEG XR 32-bit coefficient range", ErrInvalid))
+							return 0, 0, 0, false
+						}
+						readJXRFlexBlockTail(src.b, dst[:], width, trim, remaining, g*4+1)
+						return 0, 0, 0, false
+					}
+				}
+				raw := cache >> (64 - rem4)
+				cache <<= rem4
+				avail -= rem4
+				r0 := int64(raw>>(remaining*3)) & mask
+				r1 := int64(raw>>(remaining*2)) & mask
+				r2 := int64(raw>>remaining) & mask
+				r3 := int64(raw) & mask
+				s0, s1, s2, s3 := v0>>63, v1>>63, v2>>63, v3>>63
+				c0 := v0<<width + ((r0^s0)-s0)<<trim
+				c1 := v1<<width + ((r1^s1)-s1)<<trim
+				c2 := v2<<width + ((r2^s2)-s2)<<trim
+				c3 := v3<<width + ((r3^s3)-s3)<<trim
+				ov |= (uint64(c0) + jxrInt32Bias) | (uint64(c1) + jxrInt32Bias) | (uint64(c2) + jxrInt32Bias) | (uint64(c3) + jxrInt32Bias)
+				dst[g+4], dst[g+8], dst[g+12], dst[g+1] = int32(c0), int32(c1), int32(c2), int32(c3)
+				continue
+			}
+			if v0|v1|v2|v3 == 0 {
+				if avail < rem4 && bytePos <= limit4 {
+					cache |= uint64(binary.BigEndian.Uint32(data[bytePos:bytePos+4])) << (32 - avail)
+					bytePos += 4
+					avail += 32
+				}
+				if avail >= rem4 && cache>>(64-rem4) == 0 {
+					cache <<= rem4
+					avail -= rem4
+					continue
+				}
+			}
+			if avail < need4 {
+				if avail <= 32 && bytePos <= limit4 {
+					cache |= uint64(binary.BigEndian.Uint32(data[bytePos:bytePos+4])) << (32 - avail)
+					bytePos += 4
+					avail += 32
+				}
+				if avail < need4 {
+					if remaining == 8 && avail >= 18 {
+						r0 := int64(cache >> shift)
+						cache <<= remaining
+						avail -= remaining
+						ns0 := ^((v0 | -v0) >> 63) & ((r0 | -r0) >> 63)
+						s0 := (v0 >> 63) | (ns0 & (int64(cache) >> 63))
+						nb0 := uint(ns0 & 1)
+						cache <<= nb0
+						avail -= nb0
+						c0 := v0<<width + ((r0^s0)-s0)<<trim
+						r1 := int64(cache >> shift)
+						cache <<= remaining
+						avail -= remaining
+						ns1 := ^((v1 | -v1) >> 63) & ((r1 | -r1) >> 63)
+						s1 := (v1 >> 63) | (ns1 & (int64(cache) >> 63))
+						nb1 := uint(ns1 & 1)
+						cache <<= nb1
+						avail -= nb1
+						c1 := v1<<width + ((r1^s1)-s1)<<trim
+						ov |= (uint64(c0) + jxrInt32Bias) | (uint64(c1) + jxrInt32Bias)
+						dst[g+4], dst[g+8] = int32(c0), int32(c1)
+						if avail < 18 && bytePos <= limit4 {
+							cache |= uint64(binary.BigEndian.Uint32(data[bytePos:bytePos+4])) << (32 - avail)
+							bytePos += 4
+							avail += 32
+						}
+						if avail < 18 {
+							src.b.syncFast(bytePos, cache, avail)
+							if ov>>32 != 0 {
+								src.b.fail(fmt.Errorf("%w: JPEG XR 32-bit coefficient range", ErrInvalid))
+								return 0, 0, 0, false
+							}
+							readJXRFlexBlockTail(src.b, dst[:], width, trim, remaining, g*4+3)
+							return 0, 0, 0, false
+						}
+						r2 := int64(cache >> shift)
+						cache <<= remaining
+						avail -= remaining
+						ns2 := ^((v2 | -v2) >> 63) & ((r2 | -r2) >> 63)
+						s2 := (v2 >> 63) | (ns2 & (int64(cache) >> 63))
+						nb2 := uint(ns2 & 1)
+						cache <<= nb2
+						avail -= nb2
+						c2 := v2<<width + ((r2^s2)-s2)<<trim
+						r3 := int64(cache >> shift)
+						cache <<= remaining
+						avail -= remaining
+						ns3 := ^((v3 | -v3) >> 63) & ((r3 | -r3) >> 63)
+						s3 := (v3 >> 63) | (ns3 & (int64(cache) >> 63))
+						nb3 := uint(ns3 & 1)
+						cache <<= nb3
+						avail -= nb3
+						c3 := v3<<width + ((r3^s3)-s3)<<trim
+						ov |= (uint64(c2) + jxrInt32Bias) | (uint64(c3) + jxrInt32Bias)
+						dst[g+12], dst[g+1] = int32(c2), int32(c3)
+						continue
+					}
+					src.b.syncFast(bytePos, cache, avail)
+					if ov>>32 != 0 {
+						src.b.fail(fmt.Errorf("%w: JPEG XR 32-bit coefficient range", ErrInvalid))
+						return 0, 0, 0, false
+					}
+					readJXRFlexBlockTail(src.b, dst[:], width, trim, remaining, g*4+1)
+					return 0, 0, 0, false
+				}
+			}
+			r0 := int64(cache >> shift)
+			cache <<= remaining
+			avail -= remaining
+			ns0 := ^((v0 | -v0) >> 63) & ((r0 | -r0) >> 63)
+			s0 := (v0 >> 63) | (ns0 & (int64(cache) >> 63))
+			nb0 := uint(ns0 & 1)
+			cache <<= nb0
+			avail -= nb0
+			c0 := v0<<width + ((r0^s0)-s0)<<trim
+			r1 := int64(cache >> shift)
+			cache <<= remaining
+			avail -= remaining
+			ns1 := ^((v1 | -v1) >> 63) & ((r1 | -r1) >> 63)
+			s1 := (v1 >> 63) | (ns1 & (int64(cache) >> 63))
+			nb1 := uint(ns1 & 1)
+			cache <<= nb1
+			avail -= nb1
+			c1 := v1<<width + ((r1^s1)-s1)<<trim
+			r2 := int64(cache >> shift)
+			cache <<= remaining
+			avail -= remaining
+			ns2 := ^((v2 | -v2) >> 63) & ((r2 | -r2) >> 63)
+			s2 := (v2 >> 63) | (ns2 & (int64(cache) >> 63))
+			nb2 := uint(ns2 & 1)
+			cache <<= nb2
+			avail -= nb2
+			c2 := v2<<width + ((r2^s2)-s2)<<trim
+			r3 := int64(cache >> shift)
+			cache <<= remaining
+			avail -= remaining
+			ns3 := ^((v3 | -v3) >> 63) & ((r3 | -r3) >> 63)
+			s3 := (v3 >> 63) | (ns3 & (int64(cache) >> 63))
+			nb3 := uint(ns3 & 1)
+			cache <<= nb3
+			avail -= nb3
+			c3 := v3<<width + ((r3^s3)-s3)<<trim
+			ov |= (uint64(c0) + jxrInt32Bias) | (uint64(c1) + jxrInt32Bias) | (uint64(c2) + jxrInt32Bias) | (uint64(c3) + jxrInt32Bias)
+			dst[g+4], dst[g+8], dst[g+12], dst[g+1] = int32(c0), int32(c1), int32(c2), int32(c3)
+		}
+		rem3 := remaining * 3
+		need3 := (remaining + 1) * 3
+		v0, v1, v2 := int64(dst[7]), int64(dst[11]), int64(dst[15])
+		if v0 != 0 && v1 != 0 && v2 != 0 {
+			if avail < rem3 {
+				if bytePos <= limit4 {
+					cache |= uint64(binary.BigEndian.Uint32(data[bytePos:bytePos+4])) << (32 - avail)
+					bytePos += 4
+					avail += 32
+				}
+				if avail < rem3 {
+					src.b.syncFast(bytePos, cache, avail)
+					if ov>>32 != 0 {
+						src.b.fail(fmt.Errorf("%w: JPEG XR 32-bit coefficient range", ErrInvalid))
+						return 0, 0, 0, false
+					}
+					readJXRFlexBlockTail(src.b, dst[:], width, trim, remaining, 13)
+					return 0, 0, 0, false
+				}
+			}
+			raw := cache >> (64 - rem3)
+			cache <<= rem3
+			avail -= rem3
+			r0 := int64(raw>>(remaining*2)) & mask
+			r1 := int64(raw>>remaining) & mask
+			r2 := int64(raw) & mask
+			s0, s1, s2 := v0>>63, v1>>63, v2>>63
+			c0 := v0<<width + ((r0^s0)-s0)<<trim
+			c1 := v1<<width + ((r1^s1)-s1)<<trim
+			c2 := v2<<width + ((r2^s2)-s2)<<trim
+			ov |= (uint64(c0) + jxrInt32Bias) | (uint64(c1) + jxrInt32Bias) | (uint64(c2) + jxrInt32Bias)
+			dst[7], dst[11], dst[15] = int32(c0), int32(c1), int32(c2)
+		} else {
+			skip3 := false
+			if v0|v1|v2 == 0 {
+				if avail < rem3 && bytePos <= limit4 {
+					cache |= uint64(binary.BigEndian.Uint32(data[bytePos:bytePos+4])) << (32 - avail)
+					bytePos += 4
+					avail += 32
+				}
+				if avail >= rem3 && cache>>(64-rem3) == 0 {
+					cache <<= rem3
+					avail -= rem3
+					skip3 = true
+				}
+			}
+			if !skip3 {
+				if avail < need3 {
+					if bytePos <= limit4 {
+						cache |= uint64(binary.BigEndian.Uint32(data[bytePos:bytePos+4])) << (32 - avail)
+						bytePos += 4
+						avail += 32
+					}
+					if avail < need3 {
+						src.b.syncFast(bytePos, cache, avail)
+						if ov>>32 != 0 {
+							src.b.fail(fmt.Errorf("%w: JPEG XR 32-bit coefficient range", ErrInvalid))
+							return 0, 0, 0, false
+						}
+						readJXRFlexBlockTail(src.b, dst[:], width, trim, remaining, 13)
+						return 0, 0, 0, false
+					}
+				}
+				r0 := int64(cache >> shift)
+				cache <<= remaining
+				avail -= remaining
+				ns0 := ^((v0 | -v0) >> 63) & ((r0 | -r0) >> 63)
+				s0 := (v0 >> 63) | (ns0 & (int64(cache) >> 63))
+				nb0 := uint(ns0 & 1)
+				cache <<= nb0
+				avail -= nb0
+				c0 := v0<<width + ((r0^s0)-s0)<<trim
+				r1 := int64(cache >> shift)
+				cache <<= remaining
+				avail -= remaining
+				ns1 := ^((v1 | -v1) >> 63) & ((r1 | -r1) >> 63)
+				s1 := (v1 >> 63) | (ns1 & (int64(cache) >> 63))
+				nb1 := uint(ns1 & 1)
+				cache <<= nb1
+				avail -= nb1
+				c1 := v1<<width + ((r1^s1)-s1)<<trim
+				r2 := int64(cache >> shift)
+				cache <<= remaining
+				avail -= remaining
+				ns2 := ^((v2 | -v2) >> 63) & ((r2 | -r2) >> 63)
+				s2 := (v2 >> 63) | (ns2 & (int64(cache) >> 63))
+				nb2 := uint(ns2 & 1)
+				cache <<= nb2
+				avail -= nb2
+				c2 := v2<<width + ((r2^s2)-s2)<<trim
+				ov |= (uint64(c0) + jxrInt32Bias) | (uint64(c1) + jxrInt32Bias) | (uint64(c2) + jxrInt32Bias)
+				dst[7], dst[11], dst[15] = int32(c0), int32(c1), int32(c2)
+			}
+		}
+		if ov>>32 != 0 {
+			src.b.syncFast(bytePos, cache, avail)
+			src.b.fail(fmt.Errorf("%w: JPEG XR 32-bit coefficient range", ErrInvalid))
+			return 0, 0, 0, false
+		}
+		return bytePos, cache, avail, true
+	}
+	need := remaining + 1
+	for n := 1; n < 16; n++ {
+		if avail < need {
+			if bytePos <= limit4 {
+				cache |= uint64(binary.BigEndian.Uint32(data[bytePos:bytePos+4])) << (32 - avail)
+				bytePos += 4
+				avail += 32
+			}
+			if avail < need {
+				src.b.syncFast(bytePos, cache, avail)
+				if ov>>32 != 0 {
+					src.b.fail(fmt.Errorf("%w: JPEG XR 32-bit coefficient range", ErrInvalid))
+					return 0, 0, 0, false
+				}
+				readJXRFlexBlockTail(src.b, dst[:], width, trim, remaining, n)
+				return 0, 0, 0, false
+			}
+		}
+		at := jxrLPTranspose[0][n]
+		value := int64(dst[at])
+		ref := int64(cache >> shift)
+		cache <<= remaining
+		avail -= remaining
+		ns := ^((value | -value) >> 63) & ((ref | -ref) >> 63)
+		sign := (value >> 63) | (ns & (int64(cache) >> 63))
+		nb := uint(ns & 1)
+		cache <<= nb
+		avail -= nb
+		combined := value<<width + ((ref^sign)-sign)<<trim
+		ov |= uint64(combined) + jxrInt32Bias
+		dst[at] = int32(combined)
+	}
+	if ov>>32 != 0 {
+		src.b.syncFast(bytePos, cache, avail)
+		src.b.fail(fmt.Errorf("%w: JPEG XR 32-bit coefficient range", ErrInvalid))
+		return 0, 0, 0, false
+	}
+	return bytePos, cache, avail, true
+}
+
+// readJXRFlexZeroBlockReg 在寄存器位流状态上读取零高通块精细位，支持整块及四系数全零快跳与无分支展开
+// 入参: src 共享只读码流上下文, bytePos 下次填充字节偏移, cache 高位对齐位缓冲, avail 有效位数, dst 长度为十六且已清零的块系数指针, trim 截断位数, remaining 实际读取位数
+// 返回: uint64 更新后字节偏移, uint64 更新后位缓冲, uint 更新后有效位数, bool 是否写入任意非零系数, bool 是否仍在寄存器快路径
+func readJXRFlexZeroBlockReg(src *jxrFastBitSrc, bytePos, cache uint64, avail uint, dst *[16]int32, trim uint8, remaining uint) (uint64, uint64, uint, bool, bool) {
+	data, limit4 := src.data, src.limit4
+	if remaining <= 2 {
+		rem15 := remaining * 15
+		if avail < rem15 && bytePos <= limit4 {
+			cache |= uint64(binary.BigEndian.Uint32(data[bytePos:bytePos+4])) << (32 - avail)
+			bytePos += 4
+			avail += 32
+		}
+		if avail >= rem15 && cache>>(64-rem15) == 0 {
+			cache <<= rem15
+			avail -= rem15
+			return bytePos, cache, avail, false, true
+		}
+	}
+	wrote := false
+	shift := 64 - remaining
+	if remaining <= 8 {
+		rem4 := remaining * 4
+		need4 := (remaining + 1) * 4
+		for g := range 3 {
+			if avail < rem4 && bytePos <= limit4 {
+				cache |= uint64(binary.BigEndian.Uint32(data[bytePos:bytePos+4])) << (32 - avail)
+				bytePos += 4
+				avail += 32
+			}
+			if avail >= rem4 && cache>>(64-rem4) == 0 {
+				cache <<= rem4
+				avail -= rem4
+				continue
+			}
+			if avail < need4 {
+				if avail <= 32 && bytePos <= limit4 {
+					cache |= uint64(binary.BigEndian.Uint32(data[bytePos:bytePos+4])) << (32 - avail)
+					bytePos += 4
+					avail += 32
+				}
+				if avail < need4 {
+					if remaining == 8 && avail >= 18 {
+						r0 := int64(cache >> shift)
+						cache <<= remaining
+						avail -= remaining
+						ns0 := (r0 | -r0) >> 63
+						s0 := ns0 & (int64(cache) >> 63)
+						nb0 := uint(ns0 & 1)
+						cache <<= nb0
+						avail -= nb0
+						dst[g+4] = int32(((r0 ^ s0) - s0) << trim)
+						r1 := int64(cache >> shift)
+						cache <<= remaining
+						avail -= remaining
+						ns1 := (r1 | -r1) >> 63
+						s1 := ns1 & (int64(cache) >> 63)
+						nb1 := uint(ns1 & 1)
+						cache <<= nb1
+						avail -= nb1
+						dst[g+8] = int32(((r1 ^ s1) - s1) << trim)
+						wrote = wrote || (r0|r1) != 0
+						if avail < 18 && bytePos <= limit4 {
+							cache |= uint64(binary.BigEndian.Uint32(data[bytePos:bytePos+4])) << (32 - avail)
+							bytePos += 4
+							avail += 32
+						}
+						if avail < 18 {
+							src.b.syncFast(bytePos, cache, avail)
+							return 0, 0, 0, readJXRFlexZeroBlockTail(src.b, dst[:], trim, remaining, g*4+3, wrote), false
+						}
+						r2 := int64(cache >> shift)
+						cache <<= remaining
+						avail -= remaining
+						ns2 := (r2 | -r2) >> 63
+						s2 := ns2 & (int64(cache) >> 63)
+						nb2 := uint(ns2 & 1)
+						cache <<= nb2
+						avail -= nb2
+						dst[g+12] = int32(((r2 ^ s2) - s2) << trim)
+						r3 := int64(cache >> shift)
+						cache <<= remaining
+						avail -= remaining
+						ns3 := (r3 | -r3) >> 63
+						s3 := ns3 & (int64(cache) >> 63)
+						nb3 := uint(ns3 & 1)
+						cache <<= nb3
+						avail -= nb3
+						dst[g+1] = int32(((r3 ^ s3) - s3) << trim)
+						wrote = true
+						continue
+					}
+					src.b.syncFast(bytePos, cache, avail)
+					return 0, 0, 0, readJXRFlexZeroBlockTail(src.b, dst[:], trim, remaining, g*4+1, wrote), false
+				}
+			}
+			r0 := int64(cache >> shift)
+			cache <<= remaining
+			avail -= remaining
+			ns0 := (r0 | -r0) >> 63
+			s0 := ns0 & (int64(cache) >> 63)
+			nb0 := uint(ns0 & 1)
+			cache <<= nb0
+			avail -= nb0
+			dst[g+4] = int32(((r0 ^ s0) - s0) << trim)
+			r1 := int64(cache >> shift)
+			cache <<= remaining
+			avail -= remaining
+			ns1 := (r1 | -r1) >> 63
+			s1 := ns1 & (int64(cache) >> 63)
+			nb1 := uint(ns1 & 1)
+			cache <<= nb1
+			avail -= nb1
+			dst[g+8] = int32(((r1 ^ s1) - s1) << trim)
+			r2 := int64(cache >> shift)
+			cache <<= remaining
+			avail -= remaining
+			ns2 := (r2 | -r2) >> 63
+			s2 := ns2 & (int64(cache) >> 63)
+			nb2 := uint(ns2 & 1)
+			cache <<= nb2
+			avail -= nb2
+			dst[g+12] = int32(((r2 ^ s2) - s2) << trim)
+			r3 := int64(cache >> shift)
+			cache <<= remaining
+			avail -= remaining
+			ns3 := (r3 | -r3) >> 63
+			s3 := ns3 & (int64(cache) >> 63)
+			nb3 := uint(ns3 & 1)
+			cache <<= nb3
+			avail -= nb3
+			dst[g+1] = int32(((r3 ^ s3) - s3) << trim)
+			wrote = true
+		}
+		rem3 := remaining * 3
+		need3 := (remaining + 1) * 3
+		if avail < rem3 && bytePos <= limit4 {
+			cache |= uint64(binary.BigEndian.Uint32(data[bytePos:bytePos+4])) << (32 - avail)
+			bytePos += 4
+			avail += 32
+		}
+		if avail >= rem3 && cache>>(64-rem3) == 0 {
+			cache <<= rem3
+			avail -= rem3
+			return bytePos, cache, avail, wrote, true
+		}
+		if avail < need3 {
+			if bytePos <= limit4 {
+				cache |= uint64(binary.BigEndian.Uint32(data[bytePos:bytePos+4])) << (32 - avail)
+				bytePos += 4
+				avail += 32
+			}
+			if avail < need3 {
+				src.b.syncFast(bytePos, cache, avail)
+				return 0, 0, 0, readJXRFlexZeroBlockTail(src.b, dst[:], trim, remaining, 13, wrote), false
+			}
+		}
+		r0 := int64(cache >> shift)
+		cache <<= remaining
+		avail -= remaining
+		ns0 := (r0 | -r0) >> 63
+		s0 := ns0 & (int64(cache) >> 63)
+		nb0 := uint(ns0 & 1)
+		cache <<= nb0
+		avail -= nb0
+		dst[7] = int32(((r0 ^ s0) - s0) << trim)
+		r1 := int64(cache >> shift)
+		cache <<= remaining
+		avail -= remaining
+		ns1 := (r1 | -r1) >> 63
+		s1 := ns1 & (int64(cache) >> 63)
+		nb1 := uint(ns1 & 1)
+		cache <<= nb1
+		avail -= nb1
+		dst[11] = int32(((r1 ^ s1) - s1) << trim)
+		r2 := int64(cache >> shift)
+		cache <<= remaining
+		avail -= remaining
+		ns2 := (r2 | -r2) >> 63
+		s2 := ns2 & (int64(cache) >> 63)
+		nb2 := uint(ns2 & 1)
+		cache <<= nb2
+		avail -= nb2
+		dst[15] = int32(((r2 ^ s2) - s2) << trim)
+		return bytePos, cache, avail, true, true
+	}
+	need := remaining + 1
+	for n := 1; n < 16; n++ {
+		if avail < need {
+			if bytePos <= limit4 {
+				cache |= uint64(binary.BigEndian.Uint32(data[bytePos:bytePos+4])) << (32 - avail)
+				bytePos += 4
+				avail += 32
+			}
+			if avail < need {
+				src.b.syncFast(bytePos, cache, avail)
+				return 0, 0, 0, readJXRFlexZeroBlockTail(src.b, dst[:], trim, remaining, n, wrote), false
+			}
+		}
+		ref := int64(cache >> shift)
+		cache <<= remaining
+		avail -= remaining
+		if ref != 0 {
+			sign := int64(cache) >> 63
+			ref = (ref ^ sign) - sign
+			cache <<= 1
+			avail--
+			dst[jxrLPTranspose[0][n]] = int32(ref << trim)
+			wrote = true
+		}
+	}
+	return bytePos, cache, avail, wrote, true
+}
+
+// readJXRAbsoluteEscape 读取前缀逃逸后的变长幅值
+// 入参: b 码流读取器
+// 返回: int64 系数绝对值，错误保存在读取器中
+func readJXRAbsoluteEscape(b *jxrBits) int64 {
+	width := b.read(4) + 4
+	if width == 19 {
+		width += b.read(2)
+		if width == 22 {
+			width += b.read(3)
+		}
+	}
+	return 2 + (int64(1) << width) + int64(b.read(uint(width)))
 }
 
 // readChecked 在平面静态布局已校验前提下读取DC残差并更新模型
@@ -1175,9 +1756,17 @@ func newJXRHP() jxrHP {
 	return jxrHP{block: newJXRBlock(), model: newJXRModel(2), scan: [2]jxrScan{newJXRScan(false), newJXRScan(true)}, cbp: newJXRCBP()}
 }
 
-// readJXRFlexBlock 读取单个四乘四高通块的十五个精细位并原地组合三十二位系数
+// readJXRFlexBlock 读取单个四乘四高通块的十五个高频系数的精细位并原地组合三十二位系数
 // 入参: b 码流读取器, blockValues 长度为十六的块系数切片, width 模型细化位数, trim 截断位数, remaining 实际读取位数
 func readJXRFlexBlock(b *jxrBits, blockValues []int32, width, trim uint8, remaining uint) {
+	if data, bytePos, cache, avail, ok := b.fastState(); ok {
+		src := jxrFastBitSrc{b: b, data: data, limit4: uint64(len(data)) - 4}
+		bytePos, cache, avail, ok = readJXRFlexBlockReg(&src, bytePos, cache, avail, (*[16]int32)(blockValues), width, trim, remaining)
+		if ok {
+			b.syncFast(bytePos, cache, avail)
+		}
+		return
+	}
 	_ = blockValues[15]
 	need := uint64(remaining + 1)
 	if b.ensure(need) {
@@ -1193,20 +1782,7 @@ func readJXRFlexBlock(b *jxrBits, blockValues []int32, width, trim uint8, remain
 					return
 				}
 				if !b.refill() {
-					for ; n < 16; n++ {
-						at := jxrLPTranspose[0][n]
-						value := int64(blockValues[at])
-						ref := int64(b.read(remaining))
-						if value < 0 || value == 0 && ref != 0 && b.flag() {
-							ref = -ref
-						}
-						combined := value<<width + ref<<trim
-						if combined < jxrLongWordMin || combined > jxrLongWordMax {
-							b.fail(fmt.Errorf("%w: JPEG XR 32-bit coefficient range", ErrInvalid))
-							return
-						}
-						blockValues[at] = int32(combined)
-					}
+					readJXRFlexBlockTail(b, blockValues, width, trim, remaining, n)
 					return
 				}
 				cache, avail, cacheEnd = b.cache, b.avail, b.cacheEnd
@@ -1235,26 +1811,22 @@ func readJXRFlexBlock(b *jxrBits, blockValues []int32, width, trim uint8, remain
 		}
 		return
 	}
-	for n := 1; n < 16; n++ {
-		at := jxrLPTranspose[0][n]
-		value := int64(blockValues[at])
-		ref := int64(b.read(remaining))
-		if value < 0 || value == 0 && ref != 0 && b.flag() {
-			ref = -ref
-		}
-		combined := value<<width + ref<<trim
-		if combined < jxrLongWordMin || combined > jxrLongWordMax {
-			b.fail(fmt.Errorf("%w: JPEG XR 32-bit coefficient range", ErrInvalid))
-			return
-		}
-		blockValues[at] = int32(combined)
-	}
+	readJXRFlexBlockTail(b, blockValues, width, trim, remaining, 1)
 }
 
 // readJXRFlexZeroBlock 读取无变长非零系数的四乘四高通块精细位并写入带符号三十二位系数
 // 入参: b 码流读取器, blockValues 长度为十六且已清零的块系数切片, trim 截断位数, remaining 实际读取位数
 // 返回: bool 块内是否写入任意非零精细位系数
 func readJXRFlexZeroBlock(b *jxrBits, blockValues []int32, trim uint8, remaining uint) bool {
+	if data, bytePos, cache, avail, ok := b.fastState(); ok {
+		src := jxrFastBitSrc{b: b, data: data, limit4: uint64(len(data)) - 4}
+		var wrote bool
+		bytePos, cache, avail, wrote, ok = readJXRFlexZeroBlockReg(&src, bytePos, cache, avail, (*[16]int32)(blockValues), trim, remaining)
+		if ok {
+			b.syncFast(bytePos, cache, avail)
+		}
+		return wrote
+	}
 	_ = blockValues[15]
 	wrote := false
 	need := uint64(remaining + 1)
@@ -1266,18 +1838,7 @@ func readJXRFlexZeroBlock(b *jxrBits, blockValues []int32, trim uint8, remaining
 			if avail < need {
 				b.cache, b.avail, b.bit = cache, avail, cacheEnd-avail
 				if !b.refill() {
-					for ; n < 16; n++ {
-						at := jxrLPTranspose[0][n]
-						ref := int64(b.read(remaining))
-						if ref != 0 {
-							if b.flag() {
-								ref = -ref
-							}
-							blockValues[at] = int32(ref << trim)
-							wrote = true
-						}
-					}
-					return wrote
+					return readJXRFlexZeroBlockTail(b, blockValues, trim, remaining, n, wrote)
 				}
 				cache, avail, cacheEnd = b.cache, b.avail, b.cacheEnd
 			}
@@ -1296,17 +1857,7 @@ func readJXRFlexZeroBlock(b *jxrBits, blockValues []int32, trim uint8, remaining
 		b.cache, b.avail, b.bit = cache, avail, cacheEnd-avail
 		return wrote
 	}
-	for n := 1; n < 16; n++ {
-		ref := int64(b.read(remaining))
-		if ref != 0 {
-			if b.flag() {
-				ref = -ref
-			}
-			blockValues[jxrLPTranspose[0][n]] = int32(ref << trim)
-			wrote = true
-		}
-	}
-	return wrote
+	return readJXRFlexZeroBlockTail(b, blockValues, trim, remaining, 1, false)
 }
 
 // readChecked 在平面、块标志与系数缓冲布局已校验前提下按脏位图按需清零并读取宏块高通系数
@@ -1334,6 +1885,10 @@ func (c *jxrHP) readChecked(b *jxrBits, p *jxrPlane, pattern []uint16, control j
 	if p.bands != 0 {
 		trim = 15
 	}
+	var src jxrFastBitSrc
+	var bytePos, cache uint64
+	var avail uint
+	fast, fastInited := false, false
 	var mean [2]int
 	for i := range p.channels {
 		group, blocks := 0, 16
@@ -1367,6 +1922,14 @@ func (c *jxrHP) readChecked(b *jxrBits, p *jxrPlane, pattern []uint16, control j
 			}
 			continue
 		}
+		if !fastInited && (pat&uint16((uint32(1)<<blocks)-1) != 0 || readFlex) {
+			fastInited = true
+			var data []byte
+			data, bytePos, cache, avail, fast = b.fastState()
+			if fast {
+				src = jxrFastBitSrc{b: b, data: data, limit4: uint64(len(data)) - 4}
+			}
+		}
 		nextDirty := uint16(0)
 		for block := range blocks {
 			mapped := block
@@ -1382,33 +1945,50 @@ func (c *jxrHP) readChecked(b *jxrBits, p *jxrPlane, pattern []uint16, control j
 			if prev&bit != 0 {
 				clear(blockValues)
 			}
+			dst := (*[16]int32)(blockValues)
 			if hasPat {
-				count := c.block.readInto(b, i != 0, scan, shift, blockValues)
+				var count int
+				if fast {
+					count, bytePos, cache, avail, fast = c.block.readIntoReg(&src, bytePos, cache, avail, scan, dst, i != 0, shift)
+				} else {
+					count = c.block.readInto(b, i != 0, scan, shift, blockValues)
+				}
 				if b.err != nil {
 					return bits
 				}
 				mean[group] += count
 				if readFlex {
-					readJXRFlexBlock(b, blockValues, width, trim, remaining)
+					if fast {
+						bytePos, cache, avail, fast = readJXRFlexBlockReg(&src, bytePos, cache, avail, dst, width, trim, remaining)
+					} else {
+						readJXRFlexBlock(b, blockValues, width, trim, remaining)
+					}
 					if b.err != nil {
 						return bits
 					}
 				}
 				nextDirty |= bit
 			} else if readFlex {
-				if readJXRFlexZeroBlock(b, blockValues, trim, remaining) {
-					if b.err != nil {
-						return bits
-					}
-					nextDirty |= bit
-				} else if b.err != nil {
+				var wrote bool
+				if fast {
+					bytePos, cache, avail, wrote, fast = readJXRFlexZeroBlockReg(&src, bytePos, cache, avail, dst, trim, remaining)
+				} else {
+					wrote = readJXRFlexZeroBlock(b, blockValues, trim, remaining)
+				}
+				if b.err != nil {
 					return bits
+				}
+				if wrote {
+					nextDirty |= bit
 				}
 			}
 		}
 		if dirty != nil {
 			dirty[i] = nextDirty
 		}
+	}
+	if fast {
+		b.syncFast(bytePos, cache, avail)
 	}
 	c.model.update(mean, p, 2)
 	if control.adapt {
@@ -1424,6 +2004,18 @@ func (c *jxrHP) readChecked(b *jxrBits, p *jxrPlane, pattern []uint16, control j
 func refineJXRHigh(b *jxrBits, p *jxrPlane, bits [2]uint8, trim uint8, values []int32) error {
 	if len(values) < p.channels*256 {
 		return fmt.Errorf("%w: JPEG XR flex coefficient buffer", ErrInvalid)
+	}
+	var src jxrFastBitSrc
+	var bytePos, cache uint64
+	var avail uint
+	fast := false
+	needStream := bits[0] > trim || p.channels > 1 && bits[1] > trim
+	if needStream {
+		var data []byte
+		data, bytePos, cache, avail, fast = b.fastState()
+		if fast {
+			src = jxrFastBitSrc{b: b, data: data, limit4: uint64(len(data)) - 4}
+		}
 	}
 	for i := range p.channels {
 		group, blocks := 0, 16
@@ -1441,19 +2033,24 @@ func refineJXRHigh(b *jxrBits, p *jxrPlane, bits [2]uint8, trim uint8, values []
 		}
 		chBase := i * 256
 		if width <= trim {
+			var ov uint64
 			for block := range blocks {
 				mapped := block
 				if blocks == 16 {
 					mapped = int(jxrHPBlockOrder[block])
 				}
-				blockValues := values[chBase+mapped*16 : chBase+mapped*16+16]
+				dst := (*[16]int32)(values[chBase+mapped*16 : chBase+mapped*16+16])
 				for n := 1; n < 16; n++ {
-					shifted := int64(blockValues[n]) << width
-					if shifted < jxrLongWordMin || shifted > jxrLongWordMax {
-						return fmt.Errorf("%w: JPEG XR 32-bit coefficient range", ErrInvalid)
-					}
-					blockValues[n] = int32(shifted)
+					shifted := int64(dst[n]) << width
+					ov |= uint64(shifted) + jxrInt32Bias
+					dst[n] = int32(shifted)
 				}
+			}
+			if ov>>32 != 0 {
+				if fast {
+					b.syncFast(bytePos, cache, avail)
+				}
+				return fmt.Errorf("%w: JPEG XR 32-bit coefficient range", ErrInvalid)
 			}
 			continue
 		}
@@ -1464,11 +2061,18 @@ func refineJXRHigh(b *jxrBits, p *jxrPlane, bits [2]uint8, trim uint8, values []
 				mapped = int(jxrHPBlockOrder[block])
 			}
 			blockValues := values[chBase+mapped*16 : chBase+mapped*16+16]
-			readJXRFlexBlock(b, blockValues, width, trim, remaining)
+			if fast {
+				bytePos, cache, avail, fast = readJXRFlexBlockReg(&src, bytePos, cache, avail, (*[16]int32)(blockValues), width, trim, remaining)
+			} else {
+				readJXRFlexBlock(b, blockValues, width, trim, remaining)
+			}
 			if b.err != nil {
 				return b.err
 			}
 		}
+	}
+	if fast {
+		b.syncFast(bytePos, cache, avail)
 	}
 	return b.err
 }
@@ -2338,18 +2942,299 @@ func (c *jxrBlock) read(b *jxrBits, chroma bool, start int) ([15]jxrRunValue, in
 	return values, count
 }
 
-// readJXRAbsoluteEscape 读取前缀逃逸后的变长幅值
-// 入参: b 码流读取器
-// 返回: int64 系数绝对值，错误保存在读取器中
-func readJXRAbsoluteEscape(b *jxrBits) int64 {
-	width := b.read(4) + 4
-	if width == 19 {
-		width += b.read(2)
-		if width == 22 {
-			width += b.read(3)
+// readIntoReg 在寄存器位流状态上融合块级变长解码与自适应扫描放置，全部参数走寄存器传递避免参数溢出至栈
+// 入参: src 共享只读码流上下文, bytePos 下次填充字节偏移, cache 高位对齐位缓冲, avail 有效位数, scan 自适应扫描表, dst 长度为十六的目标块指针, chroma 是否使用色度编码状态, shift 空间模式右移对齐位数
+// 返回: int 非零系数数量, uint64 更新后字节偏移, uint64 更新后位缓冲, uint 更新后有效位数, bool 是否仍在寄存器快路径
+func (c *jxrBlock) readIntoReg(src *jxrFastBitSrc, bytePos, cache uint64, avail uint, scan *jxrScan, dst *[16]int32, chroma bool, shift uint8) (int, uint64, uint64, uint, bool) {
+	b, data, limit4 := src.b, src.data, src.limit4
+	if avail < 24 {
+		if bytePos <= limit4 {
+			cache |= uint64(binary.BigEndian.Uint32(data[bytePos:bytePos+4])) << (32 - avail)
+			bytePos += 4
+			avail += 32
+		}
+		if avail < 24 {
+			b.syncFast(bytePos, cache, avail)
+			return c.readIntoSlow(b, chroma, scan, shift, dst[:]), 0, 0, 0, false
 		}
 	}
-	return 2 + (int64(1) << width) + int64(b.read(uint(width)))
+	group := 0
+	if chroma {
+		group = 1
+	}
+	fVLC := &c.first[group]
+	fc := jxrFirstCode[fVLC.table][cache>>56]
+	if fc.bits == 0 {
+		b.syncFast(bytePos, cache, avail)
+		b.fail(fmt.Errorf("%w: JPEG XR variable-length code", ErrInvalid))
+		return 0, 0, 0, 0, false
+	}
+	first := fc.value
+	cache <<= fc.bits
+	avail -= uint(fc.bits)
+	fVLC.discriminant[0] += jxrFirstDelta[fVLC.delta[0]][first]
+	fVLC.discriminant[1] += jxrFirstDelta[fVLC.delta[1]][first]
+	sign := int64(cache) >> 63
+	cache <<= 1
+	avail--
+	runZero, next := first&1, first>>2
+	context := runZero & next
+	value := int64(1)
+	escaped := false
+	if first&2 != 0 {
+		lvl := &c.level[context]
+		ac := jxrAbsCodeTable[lvl.table&1][cache>>58]
+		lvl.discriminant += int(ac.delta)
+		used := uint(ac.used)
+		if ac.base != 0 {
+			value = int64(ac.base)
+			if extra := uint(ac.extra); extra != 0 {
+				value += int64((cache << used) >> (64 - extra))
+				used += extra
+			}
+			cache <<= used
+			avail -= used
+		} else {
+			cache <<= used
+			avail -= used
+			b.syncFast(bytePos, cache, avail)
+			value = readJXRAbsoluteEscape(b)
+			if b.err != nil {
+				return 0, 0, 0, 0, false
+			}
+			_, np, nc, na, ok := b.fastState()
+			if ok && na < 24 && np <= limit4 {
+				nc |= uint64(binary.BigEndian.Uint32(data[np:np+4])) << (32 - na)
+				np += 4
+				na += 32
+			}
+			if ok && na >= 24 {
+				bytePos, cache, avail = np, nc, na
+			} else {
+				escaped = true
+			}
+		}
+	}
+	value = (value ^ sign) - sign
+	if escaped {
+		run := uint8(0)
+		if runZero == 0 {
+			run = readJXRRun(b, 14)
+			if b.err != nil {
+				return 0, 0, 0, 0, false
+			}
+		}
+		shifted := value << shift
+		if (uint64(shifted)+jxrInt32Bias)>>32 != 0 {
+			b.fail(fmt.Errorf("%w: JPEG XR 32-bit coefficient range", ErrInvalid))
+			return 0, 0, 0, 0, false
+		}
+		dst[scan.place(1+int(run))] = int32(shifted)
+		if next != 0 {
+			return c.readIntoTail(b, group, scan, shift, dst[:], 2+int(run), 1, context, next), 0, 0, 0, false
+		}
+		return 1, 0, 0, 0, false
+	}
+	run := uint8(0)
+	if runZero == 0 {
+		lz := uint(bits.LeadingZeros64(cache))
+		var rIdx int
+		var rUsed uint
+		if lz < 3 {
+			rIdx = int(lz)
+			rUsed = lz + 1
+		} else {
+			rIdx = 3 + int((cache>>60)&1)
+			rUsed = 4
+		}
+		run = jxrRunBase[rIdx]
+		if extra := uint(jxrRunBits[rIdx]); extra != 0 {
+			run += uint8((cache << rUsed) >> (64 - extra))
+			rUsed += extra
+		}
+		cache <<= rUsed
+		avail -= rUsed
+	}
+	shifted := value << shift
+	if (uint64(shifted)+jxrInt32Bias)>>32 != 0 {
+		b.syncFast(bytePos, cache, avail)
+		b.fail(fmt.Errorf("%w: JPEG XR 32-bit coefficient range", ErrInvalid))
+		return 0, 0, 0, 0, false
+	}
+	dst[scan.place(1+int(run))] = int32(shifted)
+	indexTables := &c.index[group]
+	location, count := 2+int(run), 1
+	for next != 0 {
+		if location >= 16 || count >= 15 {
+			b.syncFast(bytePos, cache, avail)
+			b.fail(fmt.Errorf("%w: JPEG XR block coefficient count", ErrInvalid))
+			return count, 0, 0, 0, false
+		}
+		if avail < 24 {
+			if bytePos <= limit4 {
+				cache |= uint64(binary.BigEndian.Uint32(data[bytePos:bytePos+4])) << (32 - avail)
+				bytePos += 4
+				avail += 32
+			}
+			if avail < 24 {
+				b.syncFast(bytePos, cache, avail)
+				return c.readIntoTail(b, group, scan, shift, dst[:], location, count, context, next), 0, 0, 0, false
+			}
+		}
+		run = 0
+		if next&1 == 0 {
+			maximum := 15 - location
+			if maximum < 1 {
+				b.syncFast(bytePos, cache, avail)
+				b.fail(fmt.Errorf("%w: JPEG XR run range", ErrInvalid))
+				return count, 0, 0, 0, false
+			}
+			if maximum == 1 {
+				run = 1
+			} else if maximum < 5 {
+				lz := uint(bits.LeadingZeros64(cache))
+				limit := uint(maximum - 1)
+				if lz < limit {
+					used := lz + 1
+					cache <<= used
+					avail -= used
+					run = uint8(used)
+				} else {
+					cache <<= limit
+					avail -= limit
+					run = uint8(maximum)
+				}
+			} else {
+				lz := uint(bits.LeadingZeros64(cache))
+				var rIdx int
+				var rUsed uint
+				if lz < 3 {
+					rIdx = int(lz)
+					rUsed = lz + 1
+				} else {
+					rIdx = 3 + int((cache>>60)&1)
+					rUsed = 4
+				}
+				rIdx += 5 * int(jxrRunBin[maximum])
+				run = jxrRunBase[rIdx]
+				if extra := uint(jxrRunBits[rIdx]); extra != 0 {
+					run += uint8((cache << rUsed) >> (64 - extra))
+					rUsed += extra
+				}
+				cache <<= rUsed
+				avail -= rUsed
+				if int(run) > maximum {
+					b.syncFast(bytePos, cache, avail)
+					b.fail(fmt.Errorf("%w: JPEG XR run exceeds block", ErrInvalid))
+					return count, 0, 0, 0, false
+				}
+			}
+		}
+		location += int(run) + 1
+		index := uint8(0)
+		if location < 15 {
+			iVLC := &indexTables[context]
+			ic := jxrIndexCode[iVLC.table][cache>>56]
+			if ic.bits == 0 {
+				b.syncFast(bytePos, cache, avail)
+				b.fail(fmt.Errorf("%w: JPEG XR variable-length code", ErrInvalid))
+				return count, 0, 0, 0, false
+			}
+			index = ic.value
+			cache <<= ic.bits
+			avail -= uint(ic.bits)
+			iVLC.discriminant[0] += jxrIndexDelta[iVLC.delta[0]][index]
+			iVLC.discriminant[1] += jxrIndexDelta[iVLC.delta[1]][index]
+		} else if location == 15 {
+			ones := uint(bits.LeadingZeros64(^cache))
+			switch ones {
+			case 0:
+				cache <<= 1
+				avail--
+			case 1:
+				index = 2
+				cache <<= 2
+				avail -= 2
+			case 2:
+				index = 1
+				cache <<= 3
+				avail -= 3
+			default:
+				index = 3
+				cache <<= 3
+				avail -= 3
+			}
+		} else if location == 16 {
+			if int64(cache) < 0 {
+				index = 1
+			}
+			cache <<= 1
+			avail--
+		} else {
+			b.syncFast(bytePos, cache, avail)
+			b.fail(fmt.Errorf("%w: JPEG XR block coefficient position", ErrInvalid))
+			return count, 0, 0, 0, false
+		}
+		next = index >> 1
+		context &= next
+		sign = int64(cache) >> 63
+		cache <<= 1
+		avail--
+		value = 1
+		escaped = false
+		if index&1 != 0 {
+			lvl := &c.level[context]
+			ac := jxrAbsCodeTable[lvl.table&1][cache>>58]
+			lvl.discriminant += int(ac.delta)
+			used := uint(ac.used)
+			if ac.base != 0 {
+				value = int64(ac.base)
+				if extra := uint(ac.extra); extra != 0 {
+					value += int64((cache << used) >> (64 - extra))
+					used += extra
+				}
+				cache <<= used
+				avail -= used
+			} else {
+				cache <<= used
+				avail -= used
+				b.syncFast(bytePos, cache, avail)
+				value = readJXRAbsoluteEscape(b)
+				if b.err != nil {
+					return count, 0, 0, 0, false
+				}
+				_, np, nc, na, ok := b.fastState()
+				if ok && na < 24 && np <= limit4 {
+					nc |= uint64(binary.BigEndian.Uint32(data[np:np+4])) << (32 - na)
+					np += 4
+					na += 32
+				}
+				if ok && na >= 24 {
+					bytePos, cache, avail = np, nc, na
+				} else {
+					escaped = true
+				}
+			}
+		}
+		value = (value ^ sign) - sign
+		shifted = value << shift
+		if (uint64(shifted)+jxrInt32Bias)>>32 != 0 {
+			if !escaped {
+				b.syncFast(bytePos, cache, avail)
+			}
+			b.fail(fmt.Errorf("%w: JPEG XR 32-bit coefficient range", ErrInvalid))
+			return count, 0, 0, 0, false
+		}
+		dst[scan.place(location-1)] = int32(shifted)
+		count++
+		if escaped {
+			if next != 0 {
+				return c.readIntoTail(b, group, scan, shift, dst[:], location, count, context, next), 0, 0, 0, false
+			}
+			return count, 0, 0, 0, false
+		}
+	}
+	return count, bytePos, cache, avail, true
 }
 
 // readInto 融合块级变长解码与自适应扫描放置，直接将结果原地写入高通块系数切片

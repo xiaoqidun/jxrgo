@@ -643,17 +643,17 @@ func (output *jxrRegionRowOutput) copyMain(ctx context.Context, h *jxrHeader, vi
 	return ctx.Err()
 }
 
-// copyUpsampledFast 在无旋转无透明度的四二零或四二二上采样完整行路径上执行成对色度上采样并直写目标平面
+// copyUpsampledFast 在无旋转的四二零或四二二上采样完整行路径上执行融合SIMD色度上采样并直写目标平面，支持交织透明度
 // 入参: ctx Context, h 当前样本窗口及行偏移, views 主平面样本, alpha 透明度视图, macroY 原块宏块行号
 // 返回: bool 是否已由快路径完成, error 数值范围或取消错误
 func (output *jxrRegionRowOutput) copyUpsampledFast(ctx context.Context, h *jxrHeader, views []jxrComponentView, alpha *jxrComponentView, macroY int) (bool, error) {
-	if output.transform != 0 || output.alphaOnly || alpha != nil {
+	if output.transform != 0 || output.alphaOnly || output.alphaRows != nil {
 		return false, nil
 	}
 	source := output.source
 	s := &source.primary
 	format := &source.container.format
-	if format.alpha {
+	if format.alpha != (alpha != nil) {
 		return false, nil
 	}
 	y0 := max(0, int(s.header.top)-macroY*16)
@@ -673,17 +673,42 @@ func (output *jxrRegionRowOutput) copyUpsampledFast(ctx context.Context, h *jxrH
 	if !ok {
 		return false, nil
 	}
+	var aLayout jxrUnsignedViewLayout
+	var aRing uint8
+	var aRingRows [3]uint8
+	var aOff, aRound, aHigh int64
+	var aScale uint8
+	hasAlpha := alpha != nil
+	if hasAlpha {
+		if s.alpha == nil || s.alpha.color != 0 || s.alpha.channels != 1 || format.number != jxrUnsigned {
+			return false, nil
+		}
+		var aOK bool
+		aLayout, aRing, aRingRows, aOK = jxrCheckAlphaViewRing(alpha, hLeft, hTop+y0, rowW, y1-y0)
+		if !aOK {
+			return false, nil
+		}
+		aOff, _, aRound, aHigh, aScale = jxrUnsignedFastParams(s.header.depth, s.alpha.scaled)
+	}
 	target := output.target
 	regionW, regionPixels := region.Dx(), region.Dx()*region.Dy()
-	if len(target.planes) < 3 {
+	needPlanes := 3
+	if hasAlpha {
+		needPlanes = 4
+	}
+	if len(target.planes) < needPlanes {
 		return false, nil
 	}
-	for i := range 3 {
+	for i := range needPlanes {
 		if target.planes[i].words != nil || len(target.planes[i].values) < regionPixels {
 			return false, nil
 		}
 	}
 	p0, p1, p2 := target.planes[0].values, target.planes[1].values, target.planes[2].values
+	var pAlpha []uint16
+	if hasAlpha {
+		pAlpha = target.planes[len(target.planes)-1].values
+	}
 	xOff := origin.X - region.Min.X
 	for y := y0; y < y1; y++ {
 		if err := ctx.Err(); err != nil {
@@ -701,6 +726,29 @@ func (output *jxrRegionRowOutput) copyUpsampledFast(ctx context.Context, h *jxrH
 			seg := min(1024, rowW-start)
 			if err := jxrWriteUpsampledPlanarRow(&uLayout, sy, hLeft+start, seg, dstBase+start, 1, p0, p1, p2); err != nil {
 				return true, err
+			}
+		}
+		if hasAlpha {
+			aMacroRow := sy >> 4
+			if aRing != 0 {
+				aMacroRow = int(aRingRows[aMacroRow])
+			}
+			aRowBase := aMacroRow*aLayout.cols*aLayout.stride + aLayout.offset + (sy&12)<<4 + (sy&3)<<2
+			aData, aStride := aLayout.data, aLayout.stride
+			dstA := pAlpha[dstBase : dstBase+rowW]
+			for x := range rowW {
+				sx := hLeft + x
+				v := int64(aData[aRowBase+(sx>>4)*aStride+(sx&12)<<2+(sx&3)])
+				if aScale != 0 {
+					v = (v + aRound) >> aScale
+				}
+				v += aOff
+				if v < 0 {
+					v = 0
+				} else if v > aHigh {
+					v = aHigh
+				}
+				dstA[x] = uint16(v)
 			}
 		}
 	}
