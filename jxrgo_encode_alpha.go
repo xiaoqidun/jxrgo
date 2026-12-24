@@ -848,17 +848,17 @@ func encodeJXRProjectedTilesTo(ctx context.Context, w io.WriteSeeker, original, 
 	}
 	options.maxMemory -= largest.rawWork + jxrHardTileReserve
 	var raw *Raster
-	return encodeJXRHardTileSourceTo(ctx, w, coded, source, options, func(plan jxrHardTileInput, maximum uint64, local *Raster) (*Raster, error) {
+	return encodeJXRHardTileSourceTo(ctx, w, coded, source, options, false, func(loadCtx context.Context, plan jxrHardTileInput, maximum uint64, local *Raster) (*Raster, error) {
 		var err error
 		if raw == nil {
-			raw, err = resizeJXRHardTile(ctx, original, largest, largest.rawWork, nil)
+			raw, err = resizeJXRHardTile(loadCtx, original, largest, largest.rawWork, nil)
 			if err != nil {
 				return nil, err
 			}
 		}
 		originalPlan := plan
 		originalPlan.rawWork = largest.rawWork
-		raw, err = resizeJXRHardTile(ctx, original, originalPlan, largest.rawWork, raw)
+		raw, err = resizeJXRHardTile(loadCtx, original, originalPlan, largest.rawWork, raw)
 		if err != nil {
 			return nil, err
 		}
@@ -867,16 +867,16 @@ func encodeJXRProjectedTilesTo(ctx context.Context, w io.WriteSeeker, original, 
 			clear(plane.words)
 		}
 		view := *raw
-		if err := ctx.Err(); err != nil {
+		if err := loadCtx.Err(); err != nil {
 			return nil, err
 		}
-		if err := read(ctx, plan.region, &view); err != nil {
+		if err := read(loadCtx, plan.region, &view); err != nil {
 			return nil, err
 		}
-		if err := ctx.Err(); err != nil {
+		if err := loadCtx.Err(); err != nil {
 			return nil, err
 		}
-		local, err = resizeJXRHardTile(ctx, coded, plan, maximum, local)
+		local, err = resizeJXRHardTile(loadCtx, coded, plan, maximum, local)
 		if err != nil {
 			return nil, err
 		}
@@ -896,6 +896,6 @@ func encodeJXRProjectedTilesTo(ctx context.Context, w io.WriteSeeker, original, 
 				copy(dst.values, src.values)
 			}
 		}
-		return local, ctx.Err()
+		return local, loadCtx.Err()
 	})
 }

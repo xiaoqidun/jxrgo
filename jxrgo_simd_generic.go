@@ -235,3 +235,39 @@ func jxrPackUpsampledRGBPlanarRow(args *jxrUpsampleRowArgs) int {
 func jxrPackUpsampledRGBNRGBA64Row(args *jxrUpsampleRowArgs) int {
 	return jxrPackUpsampledRGBNRGBA64RowScalar(args)
 }
+
+// jxrICCFast8LinearRow 在无SIMD回退平台使用纯Go标量预乘列矩阵将整行八位RGB转换为线性scRGB浮点切片
+// 入参: f 预乘列查找表指针, r0, g0, b0 源三通道切片, a0 可选透明度切片, step 像素步长, width 行宽, dst 目标线性浮点切片
+func jxrICCFast8LinearRow(f *jxrICCMatrixFast8, r0, g0, b0, a0 []uint16, step, width int, dst []float64) {
+	jxrICCFast8LinearRowScalar(f, r0, g0, b0, a0, step, width, dst)
+}
+
+// jxrICCFast8NRGBA8Row 在无SIMD回退平台使用纯Go标量预乘列矩阵将整行八位RGB转换为八位非预乘NRGBA字节
+// 入参: f 预乘列查找表指针, r0, g0, b0 源三通道切片, a0 可选透明度切片, step 像素步长, width 行宽, dst 目标八位RGBA字节切片
+func jxrICCFast8NRGBA8Row(f *jxrICCMatrixFast8, r0, g0, b0, a0 []uint16, step, width int, dst []byte) {
+	jxrICCFast8NRGBA8RowScalar(f, r0, g0, b0, a0, step, width, dst)
+}
+
+// jxrICCFast8NRGBA64Row 在无SIMD回退平台使用纯Go标量预乘列矩阵将整行八位RGB转换为大端十六位NRGBA64字节
+// 入参: f 预乘列查找表指针, r0, g0, b0 源三通道切片, a0 可选透明度切片, step 像素步长, width 行宽, dst 目标十六位大端RGBA字节切片
+func jxrICCFast8NRGBA64Row(f *jxrICCMatrixFast8, r0, g0, b0, a0 []uint16, step, width int, dst []byte) {
+	jxrICCFast8NRGBA64RowScalar(f, r0, g0, b0, a0, step, width, dst)
+}
+
+// jxrMat3RowF64 在无SIMD回退平台使用纯Go标量原地执行双精度三通道3x3矩阵乘
+// 入参: x, y, z 待原地变换的三通道双精度切片, mat 三阶行优先变换矩阵指针, n 元素数量
+func jxrMat3RowF64(x, y, z []float64, mat *[3][3]float64, n int) {
+	jxrMat3RowF64Scalar(x, y, z, mat, n)
+}
+
+// jxrEvalCLUT3DRow 在无SIMD回退平台使用纯Go标量对三维整数ICC查找表执行整行四面体插值
+// 入参: grid 已校验三维整数网格指针, in0, in1, in2 输入三通道切片, out0, out1, out2 输出三通道切片, n 像素数量
+func jxrEvalCLUT3DRow(grid *jxrICCGrid, in0, in1, in2, out0, out1, out2 []float64, n int) {
+	jxrEvalCLUT3DRowScalar(grid, in0, in1, in2, out0, out1, out2, n)
+}
+
+// jxrEvalCLUT4DRow 在无SIMD回退平台使用纯Go标量对四维整数ICC查找表执行整行轴零线性加三轴四面体插值
+// 入参: grid 已校验四维整数网格指针, in0, in1, in2, in3 输入四通道切片, out0, out1, out2 输出三通道切片, n 像素数量
+func jxrEvalCLUT4DRow(grid *jxrICCGrid, in0, in1, in2, in3, out0, out1, out2 []float64, n int) {
+	jxrEvalCLUT4DRowScalar(grid, in0, in1, in2, in3, out0, out1, out2, n)
+}

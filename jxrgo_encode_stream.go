@@ -497,8 +497,8 @@ func encodeJXRCodestreamTo(ctx context.Context, w io.WriteSeeker, raster *Raster
 	}
 	if len(s.header.columns) > 2 || len(s.header.rows) > 2 {
 		options.maxMemory = available
-		return encodeJXRHardTileSourceTo(ctx, w, raster.info, &s, options, func(plan jxrHardTileInput, maximum uint64, local *Raster) (*Raster, error) {
-			return copyJXRHardTile(ctx, raster, plan, maximum, local)
+		return encodeJXRHardTileSourceTo(ctx, w, raster.info, &s, options, true, func(loadCtx context.Context, plan jxrHardTileInput, maximum uint64, local *Raster) (*Raster, error) {
+			return copyJXRHardTile(loadCtx, raster, plan, maximum, local)
 		})
 	}
 	state, err := forwardJXRNative(ctx, raster, &s, &options, available)

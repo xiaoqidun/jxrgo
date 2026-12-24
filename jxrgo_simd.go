@@ -14,16 +14,35 @@
 
 package jxrgo
 
+import (
+	"encoding/binary"
+	"math"
+)
+
 // jxrSafeInt32Limit与jxrSafePixelInt32Limit限制纯三十二位逆变换、重叠滤波与像素打包快路径的安全输入上界
 const (
 	jxrSafeInt32Limit      = uint32(1 << 24)
 	jxrSafePixelInt32Limit = uint32(1 << 26)
 )
 
-// jxrUseAVX2与jxrUseNEON保存当前平台是否启用AVX2或NEON向量化加速路径
+// jxrUseAVX2、jxrUseNEON与ICC浮点常量表保存当前平台SIMD能力及只读双精度阈值表
 var (
-	jxrUseAVX2 bool
-	jxrUseNEON bool
+	jxrUseAVX2        bool
+	jxrUseNEON        bool
+	jxrICCFast8Consts = [10]float64{
+		0.0,
+		1.0,
+		1.0 / 8192.0,
+		math.Nextafter(1.0, 0),
+		0.0031308,
+		4096.0,
+		0.5,
+		0.495,
+		0.505,
+		12.92,
+	}
+	jxrICCScalers  = [3]float64{255.0, 65535.0, 1.0}
+	jxrICCLUT8Bias = [4]int64{1010 << 7, 1010 << 7, 1010 << 7, 1010 << 7}
 )
 
 // jxrUpsampleRowArgs 保存子采样宏块行融合上采样与颜色打包的Go切片参数
@@ -89,6 +108,59 @@ type jxrUpsampleRowParams struct {
 	scale        uint32
 	aScale       uint32
 	flags        uint32
+}
+
+// jxrICCFast8RowParams 保存八位矩阵曲线ICC整行SIMD转换的只读指针与步长参数
+type jxrICCFast8RowParams struct {
+	rSrc       *uint16
+	gSrc       *uint16
+	bSrc       *uint16
+	aSrc       *uint16
+	rCol       *float64
+	gCol       *float64
+	bCol       *float64
+	lut8Base   *byte
+	lut8Thresh *float64
+	wordLUT    *float64
+	byteToF64  *float64
+	dstBytes   *byte
+	dstFloats  *float64
+	slowIdx    *int32
+	stepBytes  int64
+	width      int64
+	slowCap    int64
+	slowCount  int64
+}
+
+// jxrCLUTRowParams 保存三维与四维ICC查找表整行SIMD插值的只读指针、网格与步长参数
+type jxrCLUTRowParams struct {
+	in0       *float64
+	in1       *float64
+	in2       *float64
+	in3       *float64
+	out0      *float64
+	out1      *float64
+	out2      *float64
+	data      *byte
+	n         int64
+	p0        int64
+	p1        int64
+	p2        int64
+	p3        int64
+	s0        int64
+	s1        int64
+	s2        int64
+	s3        int64
+	precision int64
+}
+
+// jxrMat3RowF64Params 保存双精度三通道原地3x3矩阵乘SIMD参数
+type jxrMat3RowF64Params struct {
+	x   *float64
+	y   *float64
+	z   *float64
+	n   int64
+	mat [9]float64
 }
 
 // jxrSafeLimitInt32 返回对应字长模式的纯三十二位零溢出安全上界
@@ -1351,4 +1423,193 @@ func jxrBuildUpsampleRowParams(args *jxrUpsampleRowArgs, mode int) (jxrUpsampleR
 		return p, false
 	}
 	return p, true
+}
+
+// jxrICCFast8LinearRowScalar 使用纯Go标量预乘列矩阵将整行八位RGB转换为线性scRGB浮点切片
+// 入参: f 预乘列查找表指针, r0, g0, b0 源三通道切片, a0 可选透明度切片, step 像素步长, width 行宽, dst 目标线性浮点切片
+func jxrICCFast8LinearRowScalar(f *jxrICCMatrixFast8, r0, g0, b0, a0 []uint16, step, width int, dst []float64) {
+	rCol, gCol, bCol := &f.rCol, &f.gCol, &f.bCol
+	if step == 1 {
+		if a0 == nil {
+			for x := range width {
+				rc, gc, bc := &rCol[byte(r0[x])], &gCol[byte(g0[x])], &bCol[byte(b0[x])]
+				di := x * 4
+				dst[di] = (rc[0] + gc[0]) + bc[0]
+				dst[di+1] = (rc[1] + gc[1]) + bc[1]
+				dst[di+2] = (rc[2] + gc[2]) + bc[2]
+				dst[di+3] = 1
+			}
+			return
+		}
+		for x := range width {
+			rc, gc, bc := &rCol[byte(r0[x])], &gCol[byte(g0[x])], &bCol[byte(b0[x])]
+			di := x * 4
+			dst[di] = (rc[0] + gc[0]) + bc[0]
+			dst[di+1] = (rc[1] + gc[1]) + bc[1]
+			dst[di+2] = (rc[2] + gc[2]) + bc[2]
+			dst[di+3] = jxrByteToFloat64[byte(a0[x])]
+		}
+		return
+	}
+	if a0 == nil {
+		for x, si := 0, 0; x < width; x, si = x+1, si+step {
+			rc, gc, bc := &rCol[byte(r0[si])], &gCol[byte(g0[si])], &bCol[byte(b0[si])]
+			di := x * 4
+			dst[di] = (rc[0] + gc[0]) + bc[0]
+			dst[di+1] = (rc[1] + gc[1]) + bc[1]
+			dst[di+2] = (rc[2] + gc[2]) + bc[2]
+			dst[di+3] = 1
+		}
+		return
+	}
+	for x, si := 0, 0; x < width; x, si = x+1, si+step {
+		rc, gc, bc := &rCol[byte(r0[si])], &gCol[byte(g0[si])], &bCol[byte(b0[si])]
+		di := x * 4
+		dst[di] = (rc[0] + gc[0]) + bc[0]
+		dst[di+1] = (rc[1] + gc[1]) + bc[1]
+		dst[di+2] = (rc[2] + gc[2]) + bc[2]
+		dst[di+3] = jxrByteToFloat64[byte(a0[si])]
+	}
+}
+
+// jxrICCFast8NRGBA8RowScalar 使用纯Go标量预乘列矩阵将整行八位RGB转换为八位非预乘NRGBA字节
+// 入参: f 预乘列查找表指针, r0, g0, b0 源三通道切片, a0 可选透明度切片, step 像素步长, width 行宽, dst 目标八位RGBA字节切片
+func jxrICCFast8NRGBA8RowScalar(f *jxrICCMatrixFast8, r0, g0, b0, a0 []uint16, step, width int, dst []byte) {
+	rCol, gCol, bCol := &f.rCol, &f.gCol, &f.bCol
+	if step == 1 {
+		if a0 == nil {
+			for x := range width {
+				rc, gc, bc := &rCol[byte(r0[x])], &gCol[byte(g0[x])], &bCol[byte(b0[x])]
+				di := x * 4
+				dst[di] = srgbEncodeLinear8((rc[0] + gc[0]) + bc[0])
+				dst[di+1] = srgbEncodeLinear8((rc[1] + gc[1]) + bc[1])
+				dst[di+2] = srgbEncodeLinear8((rc[2] + gc[2]) + bc[2])
+				dst[di+3] = 0xff
+			}
+			return
+		}
+		for x := range width {
+			rc, gc, bc := &rCol[byte(r0[x])], &gCol[byte(g0[x])], &bCol[byte(b0[x])]
+			di := x * 4
+			dst[di] = srgbEncodeLinear8((rc[0] + gc[0]) + bc[0])
+			dst[di+1] = srgbEncodeLinear8((rc[1] + gc[1]) + bc[1])
+			dst[di+2] = srgbEncodeLinear8((rc[2] + gc[2]) + bc[2])
+			dst[di+3] = byte(a0[x])
+		}
+		return
+	}
+	if a0 == nil {
+		for x, si := 0, 0; x < width; x, si = x+1, si+step {
+			rc, gc, bc := &rCol[byte(r0[si])], &gCol[byte(g0[si])], &bCol[byte(b0[si])]
+			di := x * 4
+			dst[di] = srgbEncodeLinear8((rc[0] + gc[0]) + bc[0])
+			dst[di+1] = srgbEncodeLinear8((rc[1] + gc[1]) + bc[1])
+			dst[di+2] = srgbEncodeLinear8((rc[2] + gc[2]) + bc[2])
+			dst[di+3] = 0xff
+		}
+		return
+	}
+	for x, si := 0, 0; x < width; x, si = x+1, si+step {
+		rc, gc, bc := &rCol[byte(r0[si])], &gCol[byte(g0[si])], &bCol[byte(b0[si])]
+		di := x * 4
+		dst[di] = srgbEncodeLinear8((rc[0] + gc[0]) + bc[0])
+		dst[di+1] = srgbEncodeLinear8((rc[1] + gc[1]) + bc[1])
+		dst[di+2] = srgbEncodeLinear8((rc[2] + gc[2]) + bc[2])
+		dst[di+3] = byte(a0[si])
+	}
+}
+
+// jxrICCFast8NRGBA64RowScalar 使用纯Go标量预乘列矩阵将整行八位RGB转换为大端十六位NRGBA64字节
+// 入参: f 预乘列查找表指针, r0, g0, b0 源三通道切片, a0 可选透明度切片, step 像素步长, width 行宽, dst 目标十六位大端RGBA字节切片
+func jxrICCFast8NRGBA64RowScalar(f *jxrICCMatrixFast8, r0, g0, b0, a0 []uint16, step, width int, dst []byte) {
+	rCol, gCol, bCol := &f.rCol, &f.gCol, &f.bCol
+	if step == 1 {
+		if a0 == nil {
+			for x := range width {
+				rc, gc, bc := &rCol[byte(r0[x])], &gCol[byte(g0[x])], &bCol[byte(b0[x])]
+				rv := uint64(displayLinearWord((rc[0] + gc[0]) + bc[0]))
+				gv := uint64(displayLinearWord((rc[1] + gc[1]) + bc[1]))
+				bv := uint64(displayLinearWord((rc[2] + gc[2]) + bc[2]))
+				binary.BigEndian.PutUint64(dst[x*8:], rv<<48|gv<<32|bv<<16|0xffff)
+			}
+			return
+		}
+		for x := range width {
+			rc, gc, bc := &rCol[byte(r0[x])], &gCol[byte(g0[x])], &bCol[byte(b0[x])]
+			rv := uint64(displayLinearWord((rc[0] + gc[0]) + bc[0]))
+			gv := uint64(displayLinearWord((rc[1] + gc[1]) + bc[1]))
+			bv := uint64(displayLinearWord((rc[2] + gc[2]) + bc[2]))
+			av := uint64(byte(a0[x])) * 0x0101
+			binary.BigEndian.PutUint64(dst[x*8:], rv<<48|gv<<32|bv<<16|av)
+		}
+		return
+	}
+	if a0 == nil {
+		for x, si := 0, 0; x < width; x, si = x+1, si+step {
+			rc, gc, bc := &rCol[byte(r0[si])], &gCol[byte(g0[si])], &bCol[byte(b0[si])]
+			rv := uint64(displayLinearWord((rc[0] + gc[0]) + bc[0]))
+			gv := uint64(displayLinearWord((rc[1] + gc[1]) + bc[1]))
+			bv := uint64(displayLinearWord((rc[2] + gc[2]) + bc[2]))
+			binary.BigEndian.PutUint64(dst[x*8:], rv<<48|gv<<32|bv<<16|0xffff)
+		}
+		return
+	}
+	for x, si := 0, 0; x < width; x, si = x+1, si+step {
+		rc, gc, bc := &rCol[byte(r0[si])], &gCol[byte(g0[si])], &bCol[byte(b0[si])]
+		rv := uint64(displayLinearWord((rc[0] + gc[0]) + bc[0]))
+		gv := uint64(displayLinearWord((rc[1] + gc[1]) + bc[1]))
+		bv := uint64(displayLinearWord((rc[2] + gc[2]) + bc[2]))
+		av := uint64(byte(a0[si])) * 0x0101
+		binary.BigEndian.PutUint64(dst[x*8:], rv<<48|gv<<32|bv<<16|av)
+	}
+}
+
+// jxrMat3RowF64Scalar 使用纯Go标量双精度原地执行三通道3x3矩阵乘
+// 入参: x, y, z 待原地变换的三通道双精度切片, mat 三阶行优先变换矩阵指针, n 元素数量
+func jxrMat3RowF64Scalar(x, y, z []float64, mat *[3][3]float64, n int) {
+	if n <= 0 {
+		return
+	}
+	_ = x[n-1]
+	_ = y[n-1]
+	_ = z[n-1]
+	m00, m01, m02 := mat[0][0], mat[0][1], mat[0][2]
+	m10, m11, m12 := mat[1][0], mat[1][1], mat[1][2]
+	m20, m21, m22 := mat[2][0], mat[2][1], mat[2][2]
+	for i := range n {
+		vx, vy, vz := x[i], y[i], z[i]
+		x[i] = (float64(m00*vx) + float64(m01*vy)) + float64(m02*vz)
+		y[i] = (float64(m10*vx) + float64(m11*vy)) + float64(m12*vz)
+		z[i] = (float64(m20*vx) + float64(m21*vy)) + float64(m22*vz)
+	}
+}
+
+// jxrEvalCLUT3DRowScalar 使用纯Go标量对三维整数ICC查找表执行整行四面体插值
+// 入参: grid 已校验三维整数网格指针, in0, in1, in2 输入三通道切片, out0, out1, out2 输出三通道切片, n 像素数量
+func jxrEvalCLUT3DRowScalar(grid *jxrICCGrid, in0, in1, in2, out0, out1, out2 []float64, n int) {
+	if n <= 0 {
+		return
+	}
+	var in [3]float64
+	var res [3]float64
+	for i := range n {
+		in[0], in[1], in[2] = in0[i], in1[i], in2[i]
+		grid.value(in[:], res[:])
+		out0[i], out1[i], out2[i] = res[0], res[1], res[2]
+	}
+}
+
+// jxrEvalCLUT4DRowScalar 使用纯Go标量对四维整数ICC查找表执行整行轴零线性加三轴四面体插值
+// 入参: grid 已校验四维整数网格指针, in0, in1, in2, in3 输入四通道切片, out0, out1, out2 输出三通道切片, n 像素数量
+func jxrEvalCLUT4DRowScalar(grid *jxrICCGrid, in0, in1, in2, in3, out0, out1, out2 []float64, n int) {
+	if n <= 0 {
+		return
+	}
+	var in [4]float64
+	var res [3]float64
+	for i := range n {
+		in[0], in[1], in[2], in[3] = in0[i], in1[i], in2[i], in3[i]
+		grid.value(in[:], res[:])
+		out0[i], out1[i], out2[i] = res[0], res[1], res[2]
+	}
 }

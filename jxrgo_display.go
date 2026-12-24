@@ -960,6 +960,16 @@ func (lr *LinearReader) readRow(ctx context.Context, y int, dst []float64) error
 			jxrConvertICCFast8RowLinear(&lr.mapping.icc, lr.raster, interleaved, row, width, dst[:width*4])
 			return ctx.Err()
 		}
+	} else if lr.mapping.icc.canFastCLUTRow() {
+		if precision, interleaved, ok := jxrFastICCCLUTLayout(lr.raster, lr.info, &lr.mapping.icc); ok {
+			jxrConvertICCCLUTRowLinear(&lr.mapping.icc, lr.raster, precision, interleaved, row, width, dst[:width*4])
+			return ctx.Err()
+		}
+	} else if lr.mapping.icc.canFastMatrix16Row() {
+		if interleaved, ok := jxrFastICCMatrix16Layout(lr.raster, lr.info, &lr.mapping.icc); ok {
+			jxrConvertICCMatrix16RowLinear(&lr.mapping.icc, lr.raster, interleaved, row, width, dst[:width*4])
+			return ctx.Err()
+		}
 	} else if lr.mapping.icc.channels == 0 && lr.mapping.cicp.transfer == 0 {
 		if precision, interleaved, ok := jxrFastFullUnsignedLayout(lr.raster, lr.info); ok {
 			srcLinear := lr.mapping.linear
@@ -1380,6 +1390,24 @@ func renderJXRDisplay(ctx context.Context, r *Raster, info Info, mapping jxrDisp
 			if interleaved, ok := jxrFastICC8Layout(r, info, &mapping.icc); ok {
 				output := image.NewNRGBA64(bounds)
 				if err := displayJXRICCFast8(ctx, r, &mapping.icc, interleaved, output); err != nil {
+					return nil, err
+				}
+				return output, nil
+			}
+		}
+		if mapping.icc.canFastCLUTRow() && bounds.Min == (image.Point{}) {
+			if precision, interleaved, ok := jxrFastICCCLUTLayout(r, info, &mapping.icc); ok {
+				output := image.NewNRGBA64(bounds)
+				if err := displayJXRICCCLUT(ctx, r, &mapping.icc, precision, interleaved, output); err != nil {
+					return nil, err
+				}
+				return output, nil
+			}
+		}
+		if mapping.icc.canFastMatrix16Row() && bounds.Min == (image.Point{}) {
+			if interleaved, ok := jxrFastICCMatrix16Layout(r, info, &mapping.icc); ok {
+				output := image.NewNRGBA64(bounds)
+				if err := displayJXRICCMatrix16(ctx, r, &mapping.icc, interleaved, output); err != nil {
 					return nil, err
 				}
 				return output, nil
@@ -2660,10 +2688,22 @@ func (c *ColorConverter) convertStripNeighborsNRGBA(ctx context.Context, neighbo
 	if err != nil {
 		return err
 	}
-	if c.transform == nil && c.mapping.icc.fast8 != nil {
-		if interleaved, ok := jxrFastICC8Layout(curr, curr.info, &c.mapping.icc); ok {
-			jxrConvertICCFast8RowNRGBA(&c.mapping.icc, curr, interleaved, row, width, dst[:width*4])
-			return ctx.Err()
+	if c.transform == nil {
+		if c.mapping.icc.fast8 != nil {
+			if interleaved, ok := jxrFastICC8Layout(curr, curr.info, &c.mapping.icc); ok {
+				jxrConvertICCFast8RowNRGBA(&c.mapping.icc, curr, interleaved, row, width, dst[:width*4])
+				return ctx.Err()
+			}
+		} else if c.mapping.icc.canFastCLUTRow() {
+			if precision, interleaved, ok := jxrFastICCCLUTLayout(curr, curr.info, &c.mapping.icc); ok {
+				jxrConvertICCCLUTRowNRGBA(&c.mapping.icc, curr, precision, interleaved, row, width, dst[:width*4])
+				return ctx.Err()
+			}
+		} else if c.mapping.icc.canFastMatrix16Row() {
+			if interleaved, ok := jxrFastICCMatrix16Layout(curr, curr.info, &c.mapping.icc); ok {
+				jxrConvertICCMatrix16RowNRGBA(&c.mapping.icc, curr, interleaved, row, width, dst[:width*4])
+				return ctx.Err()
+			}
 		}
 	}
 	if c.filter == ResampleNearest && c.transform == nil && c.mapping.cicp.transfer == 0 && c.mapping.icc.channels == 0 {
@@ -2728,6 +2768,16 @@ func (c *ColorConverter) convertStripNeighborsNRGBA64(ctx context.Context, neigh
 				jxrConvertICCFast8RowNRGBA64(&c.mapping.icc, curr, interleaved, row, width, dst[:width*8])
 				return ctx.Err()
 			}
+		} else if c.mapping.icc.canFastCLUTRow() {
+			if precision, interleaved, ok := jxrFastICCCLUTLayout(curr, curr.info, &c.mapping.icc); ok {
+				jxrConvertICCCLUTRowNRGBA64(&c.mapping.icc, curr, precision, interleaved, row, width, dst[:width*8])
+				return ctx.Err()
+			}
+		} else if c.mapping.icc.canFastMatrix16Row() {
+			if interleaved, ok := jxrFastICCMatrix16Layout(curr, curr.info, &c.mapping.icc); ok {
+				jxrConvertICCMatrix16RowNRGBA64(&c.mapping.icc, curr, interleaved, row, width, dst[:width*8])
+				return ctx.Err()
+			}
 		}
 		if precision, interleaved, ok := canDisplayJXRDirect(curr, curr.info, c.mapping); ok {
 			displayJXRDirectRow64(curr, curr.info, precision, interleaved, row, width, dst[:width*8])
@@ -2777,10 +2827,22 @@ func (c *ColorConverter) convertStripNeighborsLinear(ctx context.Context, neighb
 	if err != nil {
 		return err
 	}
-	if c.transform == nil && c.mapping.icc.fast8 != nil {
-		if interleaved, ok := jxrFastICC8Layout(curr, curr.info, &c.mapping.icc); ok {
-			jxrConvertICCFast8RowLinear(&c.mapping.icc, curr, interleaved, row, width, dst[:width*4])
-			return ctx.Err()
+	if c.transform == nil {
+		if c.mapping.icc.fast8 != nil {
+			if interleaved, ok := jxrFastICC8Layout(curr, curr.info, &c.mapping.icc); ok {
+				jxrConvertICCFast8RowLinear(&c.mapping.icc, curr, interleaved, row, width, dst[:width*4])
+				return ctx.Err()
+			}
+		} else if c.mapping.icc.canFastCLUTRow() {
+			if precision, interleaved, ok := jxrFastICCCLUTLayout(curr, curr.info, &c.mapping.icc); ok {
+				jxrConvertICCCLUTRowLinear(&c.mapping.icc, curr, precision, interleaved, row, width, dst[:width*4])
+				return ctx.Err()
+			}
+		} else if c.mapping.icc.canFastMatrix16Row() {
+			if interleaved, ok := jxrFastICCMatrix16Layout(curr, curr.info, &c.mapping.icc); ok {
+				jxrConvertICCMatrix16RowLinear(&c.mapping.icc, curr, interleaved, row, width, dst[:width*4])
+				return ctx.Err()
+			}
 		}
 	}
 	return c.walkStripRowNeighbors(ctx, neighbors, curr, row, width, height, func(x int, values []float64, alpha float64) error {
@@ -3651,6 +3713,27 @@ func jxrFastICC8Layout(raster *Raster, info Info, icc *jxrICCTransform) (bool, b
 	return interleaved, ok && precision == 8
 }
 
+// jxrFastICCCLUTLayout 检查图像是否满足三维或四维整数CLUT ICC的整行批量转换条件
+// 入参: raster 源图像, info 图像元数据, icc ICC转换指针
+// 返回: uint8 分量位深, bool 是否交织存储, bool 是否可走CLUT整行快路径
+func jxrFastICCCLUTLayout(raster *Raster, info Info, icc *jxrICCTransform) (uint8, bool, bool) {
+	if icc == nil || !icc.canFastCLUTRow() || info.Premultiplied || info.Channels != icc.channels {
+		return 0, false, false
+	}
+	return jxrFastFullUnsignedLayout(raster, info)
+}
+
+// jxrFastICCMatrix16Layout 检查图像是否满足十六位无符号RGB矩阵曲线ICC的整行批量转换条件
+// 入参: raster 源图像, info 图像元数据, icc ICC转换指针
+// 返回: bool 是否交织存储, bool 是否可走十六位矩阵曲线快路径
+func jxrFastICCMatrix16Layout(raster *Raster, info Info, icc *jxrICCTransform) (bool, bool) {
+	if icc == nil || !icc.canFastMatrix16Row() || info.Premultiplied || info.ColorSpace != ColorRGB || info.Channels != 3 {
+		return false, false
+	}
+	precision, interleaved, ok := jxrFastFullUnsignedLayout(raster, info)
+	return interleaved, ok && precision == 16
+}
+
 // jxrIsStandardYCCMatrix 判断H.273矩阵编号是否采用标准非恒定亮度YCC到RGB反解公式
 // 入参: code H.273矩阵编号
 // 返回: bool 为标准非恒定亮度YCC矩阵时为真
@@ -3875,6 +3958,142 @@ func displayJXRICCFast8(ctx context.Context, raster *Raster, icc *jxrICCTransfor
 			}
 		}
 		jxrConvertICCFast8RowNRGBA64(icc, raster, interleaved, y, width, output.Pix[y*output.Stride:y*output.Stride+width*8])
+	}
+	return ctx.Err()
+}
+
+// jxrExtractCLUTRowSlices 从已校验满采样无符号RGB或CMYK图像提取指定行的三或四通道及可选透明度切片与像素步长
+// 入参: raster 源图像, channels 色彩通道数, interleaved 是否交织存储, row 零起点行号, width 行宽
+// 返回: []uint16 各源通道与可选透明度切片, int 像素步长
+func jxrExtractCLUTRowSlices(raster *Raster, channels int, interleaved bool, row, width int) ([]uint16, []uint16, []uint16, []uint16, []uint16, int) {
+	if channels == 3 {
+		r0, g0, b0, a0, step := jxrExtractRGBRowSlices(raster, interleaved, row, width)
+		return r0, g0, b0, nil, a0, step
+	}
+	rowBase := row * width
+	if interleaved {
+		step := 4
+		if raster.info.Alpha {
+			step = 5
+		}
+		src := raster.native.values[rowBase*step : (rowBase+width)*step]
+		var a0 []uint16
+		if raster.info.Alpha {
+			a0 = src[4:]
+		}
+		return src, src[1:], src[2:], src[3:], a0, step
+	}
+	var a0 []uint16
+	if raster.info.Alpha {
+		a0 = raster.planes[4].values[rowBase : rowBase+width]
+	}
+	return raster.planes[0].values[rowBase : rowBase+width], raster.planes[1].values[rowBase : rowBase+width], raster.planes[2].values[rowBase : rowBase+width], raster.planes[3].values[rowBase : rowBase+width], a0, 1
+}
+
+// jxrConvertICCCLUTRowNRGBA 将满采样无符号RGB或CMYK单行经CLUT ICC批量转换为八位NRGBA字节
+// 入参: icc ICC转换指针, raster 源图像, precision 分量位深, interleaved 是否交织存储, row 零起点行号, width 行宽, dst 目标八位RGBA字节切片
+func jxrConvertICCCLUTRowNRGBA(icc *jxrICCTransform, raster *Raster, precision uint8, interleaved bool, row, width int, dst []byte) {
+	c0, c1, c2, c3, a0, step := jxrExtractCLUTRowSlices(raster, icc.channels, interleaved, row, width)
+	icc.convertRowCLUTNRGBA8(c0, c1, c2, c3, a0, step, width, precision == 8, dst)
+}
+
+// jxrConvertICCCLUTRowNRGBA64 将满采样无符号RGB或CMYK单行经CLUT ICC批量转换为大端十六位NRGBA64字节
+// 入参: icc ICC转换指针, raster 源图像, precision 分量位深, interleaved 是否交织存储, row 零起点行号, width 行宽, dst 目标十六位大端RGBA字节切片
+func jxrConvertICCCLUTRowNRGBA64(icc *jxrICCTransform, raster *Raster, precision uint8, interleaved bool, row, width int, dst []byte) {
+	c0, c1, c2, c3, a0, step := jxrExtractCLUTRowSlices(raster, icc.channels, interleaved, row, width)
+	icc.convertRowCLUTNRGBA64(c0, c1, c2, c3, a0, step, width, precision == 8, dst)
+}
+
+// jxrConvertICCCLUTRowLinear 将满采样无符号RGB或CMYK单行经CLUT ICC批量转换为D65线性scRGB浮点切片
+// 入参: icc ICC转换指针, raster 源图像, precision 分量位深, interleaved 是否交织存储, row 零起点行号, width 行宽, dst 目标线性浮点切片
+func jxrConvertICCCLUTRowLinear(icc *jxrICCTransform, raster *Raster, precision uint8, interleaved bool, row, width int, dst []float64) {
+	c0, c1, c2, c3, a0, step := jxrExtractCLUTRowSlices(raster, icc.channels, interleaved, row, width)
+	icc.convertRowCLUTLinear(c0, c1, c2, c3, a0, step, width, precision == 8, dst)
+}
+
+// jxrConvertICCMatrix16RowNRGBA 将满采样十六位RGB单行经矩阵曲线ICC批量转换为八位NRGBA字节
+// 入参: icc ICC转换指针, raster 源图像, interleaved 是否交织存储, row 零起点行号, width 行宽, dst 目标八位RGBA字节切片
+func jxrConvertICCMatrix16RowNRGBA(icc *jxrICCTransform, raster *Raster, interleaved bool, row, width int, dst []byte) {
+	r0, g0, b0, a0, step := jxrExtractRGBRowSlices(raster, interleaved, row, width)
+	icc.convertRowMatrix16NRGBA8(r0, g0, b0, a0, step, width, dst)
+}
+
+// jxrConvertICCMatrix16RowNRGBA64 将满采样十六位RGB单行经矩阵曲线ICC批量转换为大端十六位NRGBA64字节
+// 入参: icc ICC转换指针, raster 源图像, interleaved 是否交织存储, row 零起点行号, width 行宽, dst 目标十六位大端RGBA字节切片
+func jxrConvertICCMatrix16RowNRGBA64(icc *jxrICCTransform, raster *Raster, interleaved bool, row, width int, dst []byte) {
+	r0, g0, b0, a0, step := jxrExtractRGBRowSlices(raster, interleaved, row, width)
+	icc.convertRowMatrix16NRGBA64(r0, g0, b0, a0, step, width, dst)
+}
+
+// jxrConvertICCMatrix16RowLinear 将满采样十六位RGB单行经矩阵曲线ICC批量转换为D65线性scRGB浮点切片
+// 入参: icc ICC转换指针, raster 源图像, interleaved 是否交织存储, row 零起点行号, width 行宽, dst 目标线性浮点切片
+func jxrConvertICCMatrix16RowLinear(icc *jxrICCTransform, raster *Raster, interleaved bool, row, width int, dst []float64) {
+	r0, g0, b0, a0, step := jxrExtractRGBRowSlices(raster, interleaved, row, width)
+	icc.convertRowMatrix16Linear(r0, g0, b0, a0, step, width, dst)
+}
+
+// displayJXRICCCLUT 对满采样无符号RGB或CMYK CLUT ICC图像执行多核整行批量渲染为十六位NRGBA64图像
+// 入参: ctx 已规范化Context, raster 源图像, icc ICC转换指针, precision 分量位深, interleaved 是否交织存储, output 目标十六位标准图像
+// 返回: error 取消错误
+func displayJXRICCCLUT(ctx context.Context, raster *Raster, icc *jxrICCTransform, precision uint8, interleaved bool, output *image.NRGBA64) error {
+	width, height := output.Rect.Dx(), output.Rect.Dy()
+	if height >= 16 && width*height >= 4096 {
+		minRows := max(8, 4096/max(width, 1))
+		workers, chunkRows, tasks := jxrMacroChunkPlan(height, minRows, normalizeJXRWorkers(0))
+		if workers > 1 {
+			return runJXRWorkers(ctx, workers, tasks, func(runCtx context.Context, task int) error {
+				startY := task * chunkRows
+				endY := min(startY+chunkRows, height)
+				for y := startY; y < endY; y++ {
+					if err := runCtx.Err(); err != nil {
+						return err
+					}
+					jxrConvertICCCLUTRowNRGBA64(icc, raster, precision, interleaved, y, width, output.Pix[y*output.Stride:y*output.Stride+width*8])
+				}
+				return runCtx.Err()
+			})
+		}
+	}
+	for y := range height {
+		if y&15 == 0 {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+		}
+		jxrConvertICCCLUTRowNRGBA64(icc, raster, precision, interleaved, y, width, output.Pix[y*output.Stride:y*output.Stride+width*8])
+	}
+	return ctx.Err()
+}
+
+// displayJXRICCMatrix16 对满采样十六位无符号RGB矩阵曲线ICC图像执行多核整行批量渲染为十六位NRGBA64图像
+// 入参: ctx 已规范化Context, raster 源图像, icc ICC转换指针, interleaved 是否交织存储, output 目标十六位标准图像
+// 返回: error 取消错误
+func displayJXRICCMatrix16(ctx context.Context, raster *Raster, icc *jxrICCTransform, interleaved bool, output *image.NRGBA64) error {
+	width, height := output.Rect.Dx(), output.Rect.Dy()
+	if height >= 16 && width*height >= 8192 {
+		minRows := max(8, 8192/max(width, 1))
+		workers, chunkRows, tasks := jxrMacroChunkPlan(height, minRows, normalizeJXRWorkers(0))
+		if workers > 1 {
+			return runJXRWorkers(ctx, workers, tasks, func(runCtx context.Context, task int) error {
+				startY := task * chunkRows
+				endY := min(startY+chunkRows, height)
+				for y := startY; y < endY; y++ {
+					if err := runCtx.Err(); err != nil {
+						return err
+					}
+					jxrConvertICCMatrix16RowNRGBA64(icc, raster, interleaved, y, width, output.Pix[y*output.Stride:y*output.Stride+width*8])
+				}
+				return runCtx.Err()
+			})
+		}
+	}
+	for y := range height {
+		if y&15 == 0 {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+		}
+		jxrConvertICCMatrix16RowNRGBA64(icc, raster, interleaved, y, width, output.Pix[y*output.Stride:y*output.Stride+width*8])
 	}
 	return ctx.Err()
 }

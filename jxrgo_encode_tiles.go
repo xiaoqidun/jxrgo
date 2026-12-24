@@ -227,31 +227,67 @@ func copyJXRComponentRect(ctx context.Context, dst *imageComponents, src Compone
 	}
 	srcW := bounds.Dx()
 	offX, offY := srcX0-bounds.Min.X, srcY0-bounds.Min.Y
+	if width <= 0 {
+		for y := range height {
+			if y&31 == 0 {
+				if err := ctx.Err(); err != nil {
+					return err
+				}
+			}
+		}
+		return nil
+	}
 	if src.source.words != nil {
 		srcWords, dstWords := src.source.words, dst.words
 		if stride == 1 {
 			for y := range height {
-				if err := ctx.Err(); err != nil {
-					return err
+				if y&31 == 0 {
+					if err := ctx.Err(); err != nil {
+						return err
+					}
 				}
 				from := (offY+y)*srcW + offX
 				copy(dstWords[y*width:(y+1)*width], srcWords[from:from+width])
 			}
 			return nil
 		}
-		for y := range height {
-			if err := ctx.Err(); err != nil {
-				return err
-			}
-			from := ((offY+y)*srcW+offX)*stride + src.index
-			to := y * width
-			for x := range width {
-				if x&1023 == 1023 {
+		rowSpan := (width-1)*stride + 1
+		if width < 4096 {
+			for y := range height {
+				if y&31 == 0 {
 					if err := ctx.Err(); err != nil {
 						return err
 					}
 				}
-				dstWords[to+x] = srcWords[from+x*stride]
+				from := ((offY+y)*srcW+offX)*stride + src.index
+				srcRow := srcWords[from : from+rowSpan]
+				dstRow := dstWords[y*width : (y+1)*width]
+				_ = dstRow[width-1]
+				_ = srcRow[rowSpan-1]
+				for x, si := 0, 0; x < width; x, si = x+1, si+stride {
+					dstRow[x] = srcRow[si]
+				}
+			}
+			return nil
+		}
+		for y := range height {
+			if y&31 == 0 {
+				if err := ctx.Err(); err != nil {
+					return err
+				}
+			}
+			from := ((offY+y)*srcW+offX)*stride + src.index
+			srcRow := srcWords[from : from+rowSpan]
+			dstRow := dstWords[y*width : (y+1)*width]
+			_ = dstRow[width-1]
+			_ = srcRow[rowSpan-1]
+			for x, si := 0, 0; x < width; x, si = x+1, si+stride {
+				if x&4095 == 4095 {
+					if err := ctx.Err(); err != nil {
+						return err
+					}
+				}
+				dstRow[x] = srcRow[si]
 			}
 		}
 		return nil
@@ -259,27 +295,53 @@ func copyJXRComponentRect(ctx context.Context, dst *imageComponents, src Compone
 	srcVals, dstVals := src.source.values, dst.values
 	if stride == 1 {
 		for y := range height {
-			if err := ctx.Err(); err != nil {
-				return err
+			if y&31 == 0 {
+				if err := ctx.Err(); err != nil {
+					return err
+				}
 			}
 			from := (offY+y)*srcW + offX
 			copy(dstVals[y*width:(y+1)*width], srcVals[from:from+width])
 		}
 		return nil
 	}
-	for y := range height {
-		if err := ctx.Err(); err != nil {
-			return err
-		}
-		from := ((offY+y)*srcW+offX)*stride + src.index
-		to := y * width
-		for x := range width {
-			if x&1023 == 1023 {
+	rowSpan := (width-1)*stride + 1
+	if width < 4096 {
+		for y := range height {
+			if y&31 == 0 {
 				if err := ctx.Err(); err != nil {
 					return err
 				}
 			}
-			dstVals[to+x] = srcVals[from+x*stride]
+			from := ((offY+y)*srcW+offX)*stride + src.index
+			srcRow := srcVals[from : from+rowSpan]
+			dstRow := dstVals[y*width : (y+1)*width]
+			_ = dstRow[width-1]
+			_ = srcRow[rowSpan-1]
+			for x, si := 0, 0; x < width; x, si = x+1, si+stride {
+				dstRow[x] = srcRow[si]
+			}
+		}
+		return nil
+	}
+	for y := range height {
+		if y&31 == 0 {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+		}
+		from := ((offY+y)*srcW+offX)*stride + src.index
+		srcRow := srcVals[from : from+rowSpan]
+		dstRow := dstVals[y*width : (y+1)*width]
+		_ = dstRow[width-1]
+		_ = srcRow[rowSpan-1]
+		for x, si := 0, 0; x < width; x, si = x+1, si+stride {
+			if x&4095 == 4095 {
+				if err := ctx.Err(); err != nil {
+					return err
+				}
+			}
+			dstRow[x] = srcRow[si]
 		}
 	}
 	return nil
@@ -533,9 +595,9 @@ func (c *jxrTileCoder) unbindContext(bands int) {
 }
 
 // encodeJXRHardTileSourceTo 共用完整原图与逐块提供器的局部变换，预算充足时按同分块行多列并发正变换与熵编码并按序提交
-// 入参: ctx Context, w 可定位输出, info 完整原生元数据, source 完整编码头, options 除源元数据外的工作上限, load 当前分块装载器
+// 入参: ctx Context, w 可定位输出, info 完整原生元数据, source 完整编码头, options 除源元数据外的工作上限, concurrentLoad 装载器是否支持多槽只读并发调用, load 当前分块装载器
 // 返回: error 预检、样本提供、变换、编码、取消或I/O错误
-func encodeJXRHardTileSourceTo(ctx context.Context, w io.WriteSeeker, info Info, source *jxrStream, options jxrStreamOutput, load func(jxrHardTileInput, uint64, *Raster) (*Raster, error)) error {
+func encodeJXRHardTileSourceTo(ctx context.Context, w io.WriteSeeker, info Info, source *jxrStream, options jxrStreamOutput, concurrentLoad bool, load func(context.Context, jxrHardTileInput, uint64, *Raster) (*Raster, error)) error {
 	streamPlan, err := planJXRHardTileStream(ctx, info, source, options.maxMemory)
 	if err != nil {
 		return err
@@ -618,12 +680,14 @@ func encodeJXRHardTileSourceTo(ctx context.Context, w io.WriteSeeker, info Info,
 			}
 			batch = append(batch, jxrTileJob{tile: nextTile, plan: nextPlan})
 		}
-		for i := range batch {
-			local, err := load(batch[i].plan, streamPlan.largest.rawWork, coders[i].local)
-			if err != nil {
-				return err
+		if len(batch) == 1 || !concurrentLoad {
+			for i := range batch {
+				local, err := load(ctx, batch[i].plan, streamPlan.largest.rawWork, coders[i].local)
+				if err != nil {
+					return err
+				}
+				coders[i].local = local
 			}
-			coders[i].local = local
 		}
 		if slots > 1 && memStage != nil {
 			memCap := uint64(cap(memStage.data))
@@ -661,6 +725,14 @@ func encodeJXRHardTileSourceTo(ctx context.Context, w io.WriteSeeker, info Info,
 				errs = batchErrs[:len(batch)]
 			}
 			runErr := runJXRWorkers(ctx, len(batch), len(batch), func(runCtx context.Context, i int) error {
+				if concurrentLoad {
+					local, loadErr := load(runCtx, batch[i].plan, streamPlan.largest.rawWork, coders[i].local)
+					if loadErr != nil {
+						errs[i] = loadErr
+						return nil
+					}
+					coders[i].local = local
+				}
 				errs[i] = coders[i].encodeLocal(runCtx, &ps.stream, &options, &streamPlan, batch[i].tile, &batch[i].plan, packetMax)
 				return nil
 			})
@@ -1275,8 +1347,8 @@ func cloneJXRTileMetadata(ctx context.Context, info, merged Info, settings Encod
 // 入参: ctx Context, w 可定位输出, info 独占元数据, source 编码布局, options 不含常驻元数据的额度, read 样本提供器
 // 返回: error 提供器、精度、资源、取消或I/O错误
 func encodeJXRProvidedTilesTo(ctx context.Context, w io.WriteSeeker, info Info, source *jxrStream, options jxrStreamOutput, read RasterTileReader) error {
-	return encodeJXRHardTileSourceTo(ctx, w, info, source, options, func(plan jxrHardTileInput, maximum uint64, local *Raster) (*Raster, error) {
-		local, err := resizeJXRHardTile(ctx, info, plan, maximum, local)
+	return encodeJXRHardTileSourceTo(ctx, w, info, source, options, false, func(loadCtx context.Context, plan jxrHardTileInput, maximum uint64, local *Raster) (*Raster, error) {
+		local, err := resizeJXRHardTile(loadCtx, info, plan, maximum, local)
 		if err != nil {
 			return nil, err
 		}
@@ -1285,13 +1357,13 @@ func encodeJXRProvidedTilesTo(ctx context.Context, w io.WriteSeeker, info Info, 
 			clear(plane.words)
 		}
 		view := *local
-		if err := ctx.Err(); err != nil {
+		if err := loadCtx.Err(); err != nil {
 			return nil, err
 		}
-		if err := read(ctx, plan.region, &view); err != nil {
+		if err := read(loadCtx, plan.region, &view); err != nil {
 			return nil, err
 		}
-		if err := ctx.Err(); err != nil {
+		if err := loadCtx.Err(); err != nil {
 			return nil, err
 		}
 		return local, nil

@@ -56,6 +56,9 @@ const jxrICCMinFloat32 = 1.1754943508222875e-38
 // jxrICCMatrixFast8Work 保存三通道八位矩阵曲线预乘查找表的内存预算字节数
 const jxrICCMatrixFast8Work = uint64(24576)
 
+// jxrICCRowChunk 定义CLUT与十六位矩阵曲线整行批处理的栈上分块像素宽度
+const jxrICCRowChunk = 128
+
 // jxrICCD50White 等变量保存ICC.1规范D50白点及线性转八位sRGB精确阶跃阈值与位索引底表
 var (
 	jxrICCD50White                     = [3]float64{63190.0 / 65536.0, 1.0, 54061.0 / 65536.0}
@@ -591,48 +594,7 @@ func (transform *jxrICCTransform) convertRowNRGBA8(r0, g0, b0, a0 []uint16, step
 		}
 		return true
 	}
-	rCol, gCol, bCol := &f.rCol, &f.gCol, &f.bCol
-	if step == 1 {
-		if a0 == nil {
-			for x := range width {
-				rc, gc, bc := &rCol[byte(r0[x])], &gCol[byte(g0[x])], &bCol[byte(b0[x])]
-				di := x * 4
-				dst[di] = srgbEncodeLinear8((rc[0] + gc[0]) + bc[0])
-				dst[di+1] = srgbEncodeLinear8((rc[1] + gc[1]) + bc[1])
-				dst[di+2] = srgbEncodeLinear8((rc[2] + gc[2]) + bc[2])
-				dst[di+3] = 0xff
-			}
-			return true
-		}
-		for x := range width {
-			rc, gc, bc := &rCol[byte(r0[x])], &gCol[byte(g0[x])], &bCol[byte(b0[x])]
-			di := x * 4
-			dst[di] = srgbEncodeLinear8((rc[0] + gc[0]) + bc[0])
-			dst[di+1] = srgbEncodeLinear8((rc[1] + gc[1]) + bc[1])
-			dst[di+2] = srgbEncodeLinear8((rc[2] + gc[2]) + bc[2])
-			dst[di+3] = byte(a0[x])
-		}
-		return true
-	}
-	if a0 == nil {
-		for x, si := 0, 0; x < width; x, si = x+1, si+step {
-			rc, gc, bc := &rCol[byte(r0[si])], &gCol[byte(g0[si])], &bCol[byte(b0[si])]
-			di := x * 4
-			dst[di] = srgbEncodeLinear8((rc[0] + gc[0]) + bc[0])
-			dst[di+1] = srgbEncodeLinear8((rc[1] + gc[1]) + bc[1])
-			dst[di+2] = srgbEncodeLinear8((rc[2] + gc[2]) + bc[2])
-			dst[di+3] = 0xff
-		}
-		return true
-	}
-	for x, si := 0, 0; x < width; x, si = x+1, si+step {
-		rc, gc, bc := &rCol[byte(r0[si])], &gCol[byte(g0[si])], &bCol[byte(b0[si])]
-		di := x * 4
-		dst[di] = srgbEncodeLinear8((rc[0] + gc[0]) + bc[0])
-		dst[di+1] = srgbEncodeLinear8((rc[1] + gc[1]) + bc[1])
-		dst[di+2] = srgbEncodeLinear8((rc[2] + gc[2]) + bc[2])
-		dst[di+3] = byte(a0[si])
-	}
+	jxrICCFast8NRGBA8Row(f, r0, g0, b0, a0, step, width, dst)
 	return true
 }
 
@@ -713,46 +675,7 @@ func (transform *jxrICCTransform) convertRowNRGBA64(r0, g0, b0, a0 []uint16, ste
 		}
 		return true
 	}
-	rCol, gCol, bCol := &f.rCol, &f.gCol, &f.bCol
-	if step == 1 {
-		if a0 == nil {
-			for x := range width {
-				rc, gc, bc := &rCol[byte(r0[x])], &gCol[byte(g0[x])], &bCol[byte(b0[x])]
-				rv := uint64(displayLinearWord((rc[0] + gc[0]) + bc[0]))
-				gv := uint64(displayLinearWord((rc[1] + gc[1]) + bc[1]))
-				bv := uint64(displayLinearWord((rc[2] + gc[2]) + bc[2]))
-				binary.BigEndian.PutUint64(dst[x*8:], rv<<48|gv<<32|bv<<16|0xffff)
-			}
-			return true
-		}
-		for x := range width {
-			rc, gc, bc := &rCol[byte(r0[x])], &gCol[byte(g0[x])], &bCol[byte(b0[x])]
-			rv := uint64(displayLinearWord((rc[0] + gc[0]) + bc[0]))
-			gv := uint64(displayLinearWord((rc[1] + gc[1]) + bc[1]))
-			bv := uint64(displayLinearWord((rc[2] + gc[2]) + bc[2]))
-			av := uint64(byte(a0[x])) * 0x0101
-			binary.BigEndian.PutUint64(dst[x*8:], rv<<48|gv<<32|bv<<16|av)
-		}
-		return true
-	}
-	if a0 == nil {
-		for x, si := 0, 0; x < width; x, si = x+1, si+step {
-			rc, gc, bc := &rCol[byte(r0[si])], &gCol[byte(g0[si])], &bCol[byte(b0[si])]
-			rv := uint64(displayLinearWord((rc[0] + gc[0]) + bc[0]))
-			gv := uint64(displayLinearWord((rc[1] + gc[1]) + bc[1]))
-			bv := uint64(displayLinearWord((rc[2] + gc[2]) + bc[2]))
-			binary.BigEndian.PutUint64(dst[x*8:], rv<<48|gv<<32|bv<<16|0xffff)
-		}
-		return true
-	}
-	for x, si := 0, 0; x < width; x, si = x+1, si+step {
-		rc, gc, bc := &rCol[byte(r0[si])], &gCol[byte(g0[si])], &bCol[byte(b0[si])]
-		rv := uint64(displayLinearWord((rc[0] + gc[0]) + bc[0]))
-		gv := uint64(displayLinearWord((rc[1] + gc[1]) + bc[1]))
-		bv := uint64(displayLinearWord((rc[2] + gc[2]) + bc[2]))
-		av := uint64(byte(a0[si])) * 0x0101
-		binary.BigEndian.PutUint64(dst[x*8:], rv<<48|gv<<32|bv<<16|av)
-	}
+	jxrICCFast8NRGBA64Row(f, r0, g0, b0, a0, step, width, dst)
 	return true
 }
 
@@ -776,47 +699,753 @@ func (transform *jxrICCTransform) convertRowLinear(r0, g0, b0, a0 []uint16, step
 	if a0 != nil {
 		_ = a0[last]
 	}
-	rCol, gCol, bCol := &f.rCol, &f.gCol, &f.bCol
-	if step == 1 {
-		if a0 == nil {
-			for x := range width {
-				rc, gc, bc := &rCol[byte(r0[x])], &gCol[byte(g0[x])], &bCol[byte(b0[x])]
-				di := x * 4
-				dst[di] = (rc[0] + gc[0]) + bc[0]
-				dst[di+1] = (rc[1] + gc[1]) + bc[1]
-				dst[di+2] = (rc[2] + gc[2]) + bc[2]
-				dst[di+3] = 1
+	jxrICCFast8LinearRow(f, r0, g0, b0, a0, step, width, dst)
+	return true
+}
+
+// isIdentity 判断ICC曲线在单位区间内是否为无变化的恒等映射
+// 返回: bool 为单位区间恒等曲线时为真
+func (curve *jxrICCCurve) isIdentity() bool {
+	return len(curve.table) == 0 && curve.function == 0 && curve.params[0] == 1
+}
+
+// jxrEvalICCTableChunk 对整块双精度浮点缓冲执行传统单通道ICC查找表线性插值
+// 入参: table 依次排列的单通道表, channel 表索引, entries 每表样本数, precision 每样本字节数, buf 待原地变换的分量切片, n 元素数量, needClamp 是否需要NaN保护与单位区间裁剪
+func jxrEvalICCTableChunk(table []byte, channel, entries, precision int, buf []float64, n int, needClamp bool) {
+	last := entries - 1
+	lastF := float64(last)
+	if precision == 1 {
+		base := channel * entries
+		tab := table[base : base+entries]
+		_ = tab[last]
+		if !needClamp {
+			for i := range n {
+				pos := float64(buf[i] * lastF)
+				low := int(pos)
+				hi := low + 1
+				if hi > last {
+					hi = last
+				}
+				a := jxrByteToFloat64[tab[low]]
+				b := jxrByteToFloat64[tab[hi]]
+				buf[i] = a + float64((b-a)*(pos-float64(low)))
 			}
-			return true
+			return
 		}
-		for x := range width {
-			rc, gc, bc := &rCol[byte(r0[x])], &gCol[byte(g0[x])], &bCol[byte(b0[x])]
-			di := x * 4
-			dst[di] = (rc[0] + gc[0]) + bc[0]
-			dst[di+1] = (rc[1] + gc[1]) + bc[1]
-			dst[di+2] = (rc[2] + gc[2]) + bc[2]
-			dst[di+3] = jxrByteToFloat64[byte(a0[x])]
+		for i := range n {
+			v := buf[i]
+			if math.IsNaN(v) || v < 0 {
+				v = 0
+			} else if v > 1 {
+				v = 1
+			}
+			pos := float64(v * lastF)
+			low := int(pos)
+			hi := low + 1
+			if hi > last {
+				hi = last
+			}
+			a := jxrByteToFloat64[tab[low]]
+			b := jxrByteToFloat64[tab[hi]]
+			buf[i] = a + float64((b-a)*(pos-float64(low)))
+		}
+		return
+	}
+	base := channel * entries * 2
+	tab := table[base : base+entries*2]
+	_ = tab[entries*2-1]
+	if !needClamp {
+		for i := range n {
+			pos := float64(buf[i] * lastF)
+			low := int(pos)
+			hi := low + 1
+			if hi > last {
+				hi = last
+			}
+			a := float64(binary.BigEndian.Uint16(tab[low*2:])) / 65535
+			b := float64(binary.BigEndian.Uint16(tab[hi*2:])) / 65535
+			buf[i] = a + float64((b-a)*(pos-float64(low)))
+		}
+		return
+	}
+	for i := range n {
+		v := buf[i]
+		if math.IsNaN(v) || v < 0 {
+			v = 0
+		} else if v > 1 {
+			v = 1
+		}
+		pos := float64(v * lastF)
+		low := int(pos)
+		hi := low + 1
+		if hi > last {
+			hi = last
+		}
+		a := float64(binary.BigEndian.Uint16(tab[low*2:])) / 65535
+		b := float64(binary.BigEndian.Uint16(tab[hi*2:])) / 65535
+		buf[i] = a + float64((b-a)*(pos-float64(low)))
+	}
+}
+
+// jxrEvalICCCurveChunk 对整块双精度缓冲原地应用ICC单通道曲线求值，恒等且无需裁剪时直接跳过
+// 入参: curve ICC单通道曲线指针, buf 待原地变换的分量切片, n 元素数量, needClamp 是否可能越界需要裁剪
+func jxrEvalICCCurveChunk(curve *jxrICCCurve, buf []float64, n int, needClamp bool) {
+	if curve.isIdentity() {
+		if !needClamp {
+			return
+		}
+		for i := range n {
+			buf[i] = colorClamp(buf[i])
+		}
+		return
+	}
+	for i := range n {
+		buf[i] = curve.value(buf[i])
+	}
+}
+
+// canFastCLUTRow 判断ICC转换是否支持三维或四维整数CLUT的SIMD整行批处理
+// 返回: bool 满足三维或四维三输出整数CLUT整行批处理条件时为真
+func (transform *jxrICCTransform) canFastCLUTRow() bool {
+	if transform == nil || transform.lut == nil || transform.floating != nil || transform.yccPre != nil {
+		return false
+	}
+	if transform.channels != 3 && transform.channels != 4 {
+		return false
+	}
+	lut := transform.lut
+	return lut.outputs == 3 && len(lut.grid.data) != 0 && (lut.grid.precision == 1 || lut.grid.precision == 2)
+}
+
+// canFastMatrix16Row 判断ICC转换是否支持十六位无符号三通道矩阵曲线的SIMD整行批处理
+// 返回: bool 满足十六位三通道矩阵曲线整行批处理条件时为真
+func (transform *jxrICCTransform) canFastMatrix16Row() bool {
+	return transform != nil && transform.fast8 == nil && transform.lut == nil && transform.floating == nil &&
+		transform.yccPre == nil && transform.channels == 3 && !transform.extended && !transform.directOutput
+}
+
+// buildCLUTInput8LUT 为八位无符号且无输入矩阵的CLUT转换在栈上构建零误差每通道256项输入映射表
+// 入参: table 目标栈上通道查找表数组指针
+// 返回: bool 已成功构建输入查找表时为真
+func (transform *jxrICCTransform) buildCLUTInput8LUT(table *[4][256]float64) bool {
+	lut := transform.lut
+	if lut.stages != nil {
+		for ch := range transform.channels {
+			curve := &lut.stages.a[ch]
+			if curve.isIdentity() {
+				table[ch] = jxrByteToFloat64
+				continue
+			}
+			for v := range 256 {
+				table[ch][v] = curve.value(jxrByteToFloat64[v])
+			}
 		}
 		return true
+	}
+	if lut.hasMatrix {
+		return false
+	}
+	precision := lut.grid.precision
+	for ch := range transform.channels {
+		for v := range 256 {
+			table[ch][v] = jxrICCTableValue(lut.input, ch, lut.inputEntries, precision, jxrByteToFloat64[v])
+		}
+	}
+	return true
+}
+
+// finishCLUTChunk 执行三维或四维CLUT网格之后的阶段、目标空间PCS解码与可选D50到sRGB三阶矩阵乘
+// 入参: out0, out1, out2 网格输出并原地覆盖的最终三通道缓冲, n 元素数量
+func (transform *jxrICCTransform) finishCLUTChunk(out0, out1, out2 []float64, n int) {
+	lut := transform.lut
+	if lut.stages != nil {
+		stages := lut.stages
+		if stages.affine {
+			jxrEvalICCCurveChunk(&stages.m[0], out0, n, true)
+			jxrEvalICCCurveChunk(&stages.m[1], out1, n, true)
+			jxrEvalICCCurveChunk(&stages.m[2], out2, n, true)
+			mat := [3][3]float64{
+				{stages.matrix[0], stages.matrix[1], stages.matrix[2]},
+				{stages.matrix[3], stages.matrix[4], stages.matrix[5]},
+				{stages.matrix[6], stages.matrix[7], stages.matrix[8]},
+			}
+			jxrMat3RowF64(out0, out1, out2, &mat, n)
+			o0, o1, o2 := stages.matrix[9], stages.matrix[10], stages.matrix[11]
+			if o0 != 0 || o1 != 0 || o2 != 0 {
+				for i := range n {
+					out0[i] += o0
+					out1[i] += o1
+					out2[i] += o2
+				}
+			}
+		}
+		jxrEvalICCCurveChunk(&stages.b[0], out0, n, true)
+		jxrEvalICCCurveChunk(&stages.b[1], out1, n, true)
+		jxrEvalICCCurveChunk(&stages.b[2], out2, n, true)
+	} else {
+		precision := lut.grid.precision
+		jxrEvalICCTableChunk(lut.output, 0, lut.outputEntries, precision, out0, n, true)
+		jxrEvalICCTableChunk(lut.output, 1, lut.outputEntries, precision, out1, n, true)
+		jxrEvalICCTableChunk(lut.output, 2, lut.outputEntries, precision, out2, n, true)
+	}
+	switch lut.target {
+	case jxrICCTargetRGB:
+		return
+	case jxrICCTargetXYZ:
+		scale := 65535.0 / 32768.0
+		if lut.stages == nil && lut.grid.precision == 1 {
+			scale = 255.0 / 128.0
+		}
+		for i := range n {
+			out0[i] *= scale
+			out1[i] *= scale
+			out2[i] *= scale
+		}
+	default:
+		if lut.legacyLab {
+			const labScale = 65535.0 / 65280.0
+			for i := range n {
+				out0[i] *= labScale
+				out1[i] *= labScale
+				out2[i] *= labScale
+			}
+		}
+		for i := range n {
+			xyz := jxrICCLabXYZ(100*out0[i], float64(255*out1[i])-128, float64(255*out2[i])-128)
+			out0[i], out1[i], out2[i] = xyz[0], xyz[1], xyz[2]
+		}
+	}
+	if !transform.directOutput {
+		jxrMat3RowF64(out0, out1, out2, &transform.matrix, n)
+	}
+}
+
+// evalRowCLUTChunk 对长度不超过分块上限的一段源样本执行完整的CLUT前处理、SIMD网格插值与后段变换
+// 入参: c0, c1, c2, c3 源三通道或四通道行切片起点, step 像素步长, n 本段像素数, is8 是否八位无符号源, inLUT 可选八位预建输入表指针, useInLUT 是否启用预建输入表, out0, out1, out2 输出三通道缓冲
+func (transform *jxrICCTransform) evalRowCLUTChunk(c0, c1, c2, c3 []uint16, step, n int, is8 bool, inLUT *[4][256]float64, useInLUT bool, out0, out1, out2 []float64) {
+	var in0, in1, in2, in3 [jxrICCRowChunk]float64
+	is4D := transform.channels == 4
+	if useInLUT {
+		l0, l1, l2 := &inLUT[0], &inLUT[1], &inLUT[2]
+		if !is4D {
+			if step == 1 {
+				for i := range n {
+					in0[i] = l0[byte(c0[i])]
+					in1[i] = l1[byte(c1[i])]
+					in2[i] = l2[byte(c2[i])]
+				}
+			} else {
+				for i, si := 0, 0; i < n; i, si = i+1, si+step {
+					in0[i] = l0[byte(c0[si])]
+					in1[i] = l1[byte(c1[si])]
+					in2[i] = l2[byte(c2[si])]
+				}
+			}
+		} else {
+			l3 := &inLUT[3]
+			if step == 1 {
+				for i := range n {
+					in0[i] = l0[byte(c0[i])]
+					in1[i] = l1[byte(c1[i])]
+					in2[i] = l2[byte(c2[i])]
+					in3[i] = l3[byte(c3[i])]
+				}
+			} else {
+				for i, si := 0, 0; i < n; i, si = i+1, si+step {
+					in0[i] = l0[byte(c0[si])]
+					in1[i] = l1[byte(c1[si])]
+					in2[i] = l2[byte(c2[si])]
+					in3[i] = l3[byte(c3[si])]
+				}
+			}
+		}
+	} else {
+		if is8 {
+			if !is4D {
+				if step == 1 {
+					for i := range n {
+						in0[i] = jxrByteToFloat64[byte(c0[i])]
+						in1[i] = jxrByteToFloat64[byte(c1[i])]
+						in2[i] = jxrByteToFloat64[byte(c2[i])]
+					}
+				} else {
+					for i, si := 0, 0; i < n; i, si = i+1, si+step {
+						in0[i] = jxrByteToFloat64[byte(c0[si])]
+						in1[i] = jxrByteToFloat64[byte(c1[si])]
+						in2[i] = jxrByteToFloat64[byte(c2[si])]
+					}
+				}
+			} else {
+				if step == 1 {
+					for i := range n {
+						in0[i] = jxrByteToFloat64[byte(c0[i])]
+						in1[i] = jxrByteToFloat64[byte(c1[i])]
+						in2[i] = jxrByteToFloat64[byte(c2[i])]
+						in3[i] = jxrByteToFloat64[byte(c3[i])]
+					}
+				} else {
+					for i, si := 0, 0; i < n; i, si = i+1, si+step {
+						in0[i] = jxrByteToFloat64[byte(c0[si])]
+						in1[i] = jxrByteToFloat64[byte(c1[si])]
+						in2[i] = jxrByteToFloat64[byte(c2[si])]
+						in3[i] = jxrByteToFloat64[byte(c3[si])]
+					}
+				}
+			}
+		} else {
+			if !is4D {
+				if step == 1 {
+					for i := range n {
+						in0[i] = float64(c0[i]) / 65535.0
+						in1[i] = float64(c1[i]) / 65535.0
+						in2[i] = float64(c2[i]) / 65535.0
+					}
+				} else {
+					for i, si := 0, 0; i < n; i, si = i+1, si+step {
+						in0[i] = float64(c0[si]) / 65535.0
+						in1[i] = float64(c1[si]) / 65535.0
+						in2[i] = float64(c2[si]) / 65535.0
+					}
+				}
+			} else {
+				if step == 1 {
+					for i := range n {
+						in0[i] = float64(c0[i]) / 65535.0
+						in1[i] = float64(c1[i]) / 65535.0
+						in2[i] = float64(c2[i]) / 65535.0
+						in3[i] = float64(c3[i]) / 65535.0
+					}
+				} else {
+					for i, si := 0, 0; i < n; i, si = i+1, si+step {
+						in0[i] = float64(c0[si]) / 65535.0
+						in1[i] = float64(c1[si]) / 65535.0
+						in2[i] = float64(c2[si]) / 65535.0
+						in3[i] = float64(c3[si]) / 65535.0
+					}
+				}
+			}
+		}
+		lut := transform.lut
+		if lut.stages != nil {
+			jxrEvalICCCurveChunk(&lut.stages.a[0], in0[:n], n, false)
+			jxrEvalICCCurveChunk(&lut.stages.a[1], in1[:n], n, false)
+			jxrEvalICCCurveChunk(&lut.stages.a[2], in2[:n], n, false)
+			if is4D {
+				jxrEvalICCCurveChunk(&lut.stages.a[3], in3[:n], n, false)
+			}
+		} else {
+			needClamp := false
+			if lut.hasMatrix {
+				im := &lut.inputMatrix
+				mat := [3][3]float64{{im[0], im[1], im[2]}, {im[3], im[4], im[5]}, {im[6], im[7], im[8]}}
+				jxrMat3RowF64(in0[:n], in1[:n], in2[:n], &mat, n)
+				needClamp = true
+			}
+			precision := lut.grid.precision
+			jxrEvalICCTableChunk(lut.input, 0, lut.inputEntries, precision, in0[:n], n, needClamp)
+			jxrEvalICCTableChunk(lut.input, 1, lut.inputEntries, precision, in1[:n], n, needClamp)
+			jxrEvalICCTableChunk(lut.input, 2, lut.inputEntries, precision, in2[:n], n, needClamp)
+			if is4D {
+				jxrEvalICCTableChunk(lut.input, 3, lut.inputEntries, precision, in3[:n], n, needClamp)
+			}
+		}
+	}
+	if !is4D {
+		jxrEvalCLUT3DRow(&transform.lut.grid, in0[:n], in1[:n], in2[:n], out0[:n], out1[:n], out2[:n], n)
+	} else {
+		jxrEvalCLUT4DRow(&transform.lut.grid, in0[:n], in1[:n], in2[:n], in3[:n], out0[:n], out1[:n], out2[:n], n)
+	}
+	transform.finishCLUTChunk(out0[:n], out1[:n], out2[:n], n)
+}
+
+// jxrPackICCChunkNRGBA8 将一段已变换的线性scRGB或直出sRGB浮点三通道与可选透明度打包为八位NRGBA字节
+// 入参: out0, out1, out2 三通道浮点切片, a0 可选透明度源切片, step 透明度像素步长, n 元素数量, directOutput 是否直出sRGB值, is8 透明度是否八位无符号, dst 目标八位RGBA切片
+func jxrPackICCChunkNRGBA8(out0, out1, out2 []float64, a0 []uint16, step, n int, directOutput, is8 bool, dst []byte) {
+	if directOutput {
+		if a0 == nil {
+			for i := range n {
+				di := i * 4
+				dst[di], dst[di+1], dst[di+2], dst[di+3] = displayByte(out0[i]), displayByte(out1[i]), displayByte(out2[i]), 0xff
+			}
+			return
+		}
+		if is8 {
+			for i, si := 0, 0; i < n; i, si = i+1, si+step {
+				di := i * 4
+				dst[di], dst[di+1], dst[di+2], dst[di+3] = displayByte(out0[i]), displayByte(out1[i]), displayByte(out2[i]), byte(a0[si])
+			}
+			return
+		}
+		for i, si := 0, 0; i < n; i, si = i+1, si+step {
+			di := i * 4
+			dst[di], dst[di+1], dst[di+2], dst[di+3] = displayByte(out0[i]), displayByte(out1[i]), displayByte(out2[i]), displayByte(float64(a0[si])/65535.0)
+		}
+		return
 	}
 	if a0 == nil {
-		for x, si := 0, 0; x < width; x, si = x+1, si+step {
-			rc, gc, bc := &rCol[byte(r0[si])], &gCol[byte(g0[si])], &bCol[byte(b0[si])]
-			di := x * 4
-			dst[di] = (rc[0] + gc[0]) + bc[0]
-			dst[di+1] = (rc[1] + gc[1]) + bc[1]
-			dst[di+2] = (rc[2] + gc[2]) + bc[2]
-			dst[di+3] = 1
+		for i := range n {
+			di := i * 4
+			dst[di], dst[di+1], dst[di+2], dst[di+3] = srgbEncodeLinear8(out0[i]), srgbEncodeLinear8(out1[i]), srgbEncodeLinear8(out2[i]), 0xff
 		}
+		return
+	}
+	if is8 {
+		for i, si := 0, 0; i < n; i, si = i+1, si+step {
+			di := i * 4
+			dst[di], dst[di+1], dst[di+2], dst[di+3] = srgbEncodeLinear8(out0[i]), srgbEncodeLinear8(out1[i]), srgbEncodeLinear8(out2[i]), byte(a0[si])
+		}
+		return
+	}
+	for i, si := 0, 0; i < n; i, si = i+1, si+step {
+		di := i * 4
+		dst[di], dst[di+1], dst[di+2], dst[di+3] = srgbEncodeLinear8(out0[i]), srgbEncodeLinear8(out1[i]), srgbEncodeLinear8(out2[i]), displayByte(float64(a0[si])/65535.0)
+	}
+}
+
+// jxrPackICCChunkNRGBA64 将一段已变换的线性scRGB或直出sRGB浮点三通道与可选透明度打包为大端十六位NRGBA64字节
+// 入参: out0, out1, out2 三通道浮点切片, a0 可选透明度源切片, step 透明度像素步长, n 元素数量, directOutput 是否直出sRGB值, is8 透明度是否八位无符号, dst 目标大端十六位RGBA切片
+func jxrPackICCChunkNRGBA64(out0, out1, out2 []float64, a0 []uint16, step, n int, directOutput, is8 bool, dst []byte) {
+	if directOutput {
+		if a0 == nil {
+			for i := range n {
+				rv, gv, bv := uint64(displayWord(out0[i])), uint64(displayWord(out1[i])), uint64(displayWord(out2[i]))
+				binary.BigEndian.PutUint64(dst[i*8:], rv<<48|gv<<32|bv<<16|0xffff)
+			}
+			return
+		}
+		if is8 {
+			for i, si := 0, 0; i < n; i, si = i+1, si+step {
+				rv, gv, bv, av := uint64(displayWord(out0[i])), uint64(displayWord(out1[i])), uint64(displayWord(out2[i])), uint64(byte(a0[si]))*0x0101
+				binary.BigEndian.PutUint64(dst[i*8:], rv<<48|gv<<32|bv<<16|av)
+			}
+			return
+		}
+		for i, si := 0, 0; i < n; i, si = i+1, si+step {
+			rv, gv, bv, av := uint64(displayWord(out0[i])), uint64(displayWord(out1[i])), uint64(displayWord(out2[i])), uint64(a0[si])
+			binary.BigEndian.PutUint64(dst[i*8:], rv<<48|gv<<32|bv<<16|av)
+		}
+		return
+	}
+	if a0 == nil {
+		for i := range n {
+			rv, gv, bv := uint64(displayLinearWord(out0[i])), uint64(displayLinearWord(out1[i])), uint64(displayLinearWord(out2[i]))
+			binary.BigEndian.PutUint64(dst[i*8:], rv<<48|gv<<32|bv<<16|0xffff)
+		}
+		return
+	}
+	if is8 {
+		for i, si := 0, 0; i < n; i, si = i+1, si+step {
+			rv, gv, bv, av := uint64(displayLinearWord(out0[i])), uint64(displayLinearWord(out1[i])), uint64(displayLinearWord(out2[i])), uint64(byte(a0[si]))*0x0101
+			binary.BigEndian.PutUint64(dst[i*8:], rv<<48|gv<<32|bv<<16|av)
+		}
+		return
+	}
+	for i, si := 0, 0; i < n; i, si = i+1, si+step {
+		rv, gv, bv, av := uint64(displayLinearWord(out0[i])), uint64(displayLinearWord(out1[i])), uint64(displayLinearWord(out2[i])), uint64(a0[si])
+		binary.BigEndian.PutUint64(dst[i*8:], rv<<48|gv<<32|bv<<16|av)
+	}
+}
+
+// jxrPackICCChunkLinear 将一段已变换的线性scRGB或直出sRGB浮点三通道与可选透明度写入线性scRGB浮点目标切片
+// 入参: out0, out1, out2 三通道浮点切片, a0 可选透明度源切片, step 透明度像素步长, n 元素数量, directOutput 是否直出sRGB值, is8 透明度是否八位无符号, dst 目标线性浮点切片
+func jxrPackICCChunkLinear(out0, out1, out2 []float64, a0 []uint16, step, n int, directOutput, is8 bool, dst []float64) {
+	if directOutput {
+		if a0 == nil {
+			for i := range n {
+				di := i * 4
+				dst[di] = jxrCICPInverseTransfer(out0[i], 13, true)
+				dst[di+1] = jxrCICPInverseTransfer(out1[i], 13, true)
+				dst[di+2] = jxrCICPInverseTransfer(out2[i], 13, true)
+				dst[di+3] = 1
+			}
+			return
+		}
+		if is8 {
+			for i, si := 0, 0; i < n; i, si = i+1, si+step {
+				di := i * 4
+				dst[di] = jxrCICPInverseTransfer(out0[i], 13, true)
+				dst[di+1] = jxrCICPInverseTransfer(out1[i], 13, true)
+				dst[di+2] = jxrCICPInverseTransfer(out2[i], 13, true)
+				dst[di+3] = jxrByteToFloat64[byte(a0[si])]
+			}
+			return
+		}
+		for i, si := 0, 0; i < n; i, si = i+1, si+step {
+			di := i * 4
+			dst[di] = jxrCICPInverseTransfer(out0[i], 13, true)
+			dst[di+1] = jxrCICPInverseTransfer(out1[i], 13, true)
+			dst[di+2] = jxrCICPInverseTransfer(out2[i], 13, true)
+			dst[di+3] = float64(a0[si]) / 65535.0
+		}
+		return
+	}
+	if a0 == nil {
+		for i := range n {
+			di := i * 4
+			dst[di], dst[di+1], dst[di+2], dst[di+3] = out0[i], out1[i], out2[i], 1
+		}
+		return
+	}
+	if is8 {
+		for i, si := 0, 0; i < n; i, si = i+1, si+step {
+			di := i * 4
+			dst[di], dst[di+1], dst[di+2], dst[di+3] = out0[i], out1[i], out2[i], jxrByteToFloat64[byte(a0[si])]
+		}
+		return
+	}
+	for i, si := 0, 0; i < n; i, si = i+1, si+step {
+		di := i * 4
+		dst[di], dst[di+1], dst[di+2], dst[di+3] = out0[i], out1[i], out2[i], float64(a0[si])/65535.0
+	}
+}
+
+// convertRowCLUTNRGBA8 使用三维或四维CLUT SIMD核将满采样八位或十六位源单行批量转换为八位非预乘NRGBA字节
+// 入参: c0, c1, c2, c3 源三通道或四通道行切片, a0 可选透明度行切片, step 像素步长, width 行宽, is8 是否八位无符号源, dst 目标八位RGBA字节切片
+// 返回: bool 是否已由CLUT行批处理路径完成转换
+func (transform *jxrICCTransform) convertRowCLUTNRGBA8(c0, c1, c2, c3, a0 []uint16, step, width int, is8 bool, dst []byte) bool {
+	if !transform.canFastCLUTRow() {
+		return false
+	}
+	if width <= 0 {
 		return true
 	}
-	for x, si := 0, 0; x < width; x, si = x+1, si+step {
-		rc, gc, bc := &rCol[byte(r0[si])], &gCol[byte(g0[si])], &bCol[byte(b0[si])]
-		di := x * 4
-		dst[di] = (rc[0] + gc[0]) + bc[0]
-		dst[di+1] = (rc[1] + gc[1]) + bc[1]
-		dst[di+2] = (rc[2] + gc[2]) + bc[2]
-		dst[di+3] = jxrByteToFloat64[byte(a0[si])]
+	dst = dst[:width*4]
+	_ = dst[width*4-1]
+	last := (width - 1) * step
+	_ = c0[last]
+	_ = c1[last]
+	_ = c2[last]
+	if transform.channels == 4 {
+		_ = c3[last]
+	}
+	if a0 != nil {
+		_ = a0[last]
+	}
+	var inLUT [4][256]float64
+	useInLUT := is8 && width >= 128 && transform.buildCLUTInput8LUT(&inLUT)
+	var out0, out1, out2 [jxrICCRowChunk]float64
+	for x := 0; x < width; x += jxrICCRowChunk {
+		n := min(jxrICCRowChunk, width-x)
+		off := x * step
+		var s3, sa []uint16
+		if transform.channels == 4 {
+			s3 = c3[off:]
+		}
+		if a0 != nil {
+			sa = a0[off:]
+		}
+		transform.evalRowCLUTChunk(c0[off:], c1[off:], c2[off:], s3, step, n, is8, &inLUT, useInLUT, out0[:n], out1[:n], out2[:n])
+		jxrPackICCChunkNRGBA8(out0[:n], out1[:n], out2[:n], sa, step, n, transform.directOutput, is8, dst[x*4:(x+n)*4])
+	}
+	return true
+}
+
+// convertRowCLUTNRGBA64 使用三维或四维CLUT SIMD核将满采样八位或十六位源单行批量转换为大端十六位非预乘NRGBA64字节
+// 入参: c0, c1, c2, c3 源三通道或四通道行切片, a0 可选透明度行切片, step 像素步长, width 行宽, is8 是否八位无符号源, dst 目标大端十六位RGBA字节切片
+// 返回: bool 是否已由CLUT行批处理路径完成转换
+func (transform *jxrICCTransform) convertRowCLUTNRGBA64(c0, c1, c2, c3, a0 []uint16, step, width int, is8 bool, dst []byte) bool {
+	if !transform.canFastCLUTRow() {
+		return false
+	}
+	if width <= 0 {
+		return true
+	}
+	dst = dst[:width*8]
+	_ = dst[width*8-1]
+	last := (width - 1) * step
+	_ = c0[last]
+	_ = c1[last]
+	_ = c2[last]
+	if transform.channels == 4 {
+		_ = c3[last]
+	}
+	if a0 != nil {
+		_ = a0[last]
+	}
+	var inLUT [4][256]float64
+	useInLUT := is8 && width >= 128 && transform.buildCLUTInput8LUT(&inLUT)
+	var out0, out1, out2 [jxrICCRowChunk]float64
+	for x := 0; x < width; x += jxrICCRowChunk {
+		n := min(jxrICCRowChunk, width-x)
+		off := x * step
+		var s3, sa []uint16
+		if transform.channels == 4 {
+			s3 = c3[off:]
+		}
+		if a0 != nil {
+			sa = a0[off:]
+		}
+		transform.evalRowCLUTChunk(c0[off:], c1[off:], c2[off:], s3, step, n, is8, &inLUT, useInLUT, out0[:n], out1[:n], out2[:n])
+		jxrPackICCChunkNRGBA64(out0[:n], out1[:n], out2[:n], sa, step, n, transform.directOutput, is8, dst[x*8:(x+n)*8])
+	}
+	return true
+}
+
+// convertRowCLUTLinear 使用三维或四维CLUT SIMD核将满采样八位或十六位源单行批量转换为未裁剪D65线性scRGB浮点切片
+// 入参: c0, c1, c2, c3 源三通道或四通道行切片, a0 可选透明度行切片, step 像素步长, width 行宽, is8 是否八位无符号源, dst 目标线性浮点切片
+// 返回: bool 是否已由CLUT行批处理路径完成转换
+func (transform *jxrICCTransform) convertRowCLUTLinear(c0, c1, c2, c3, a0 []uint16, step, width int, is8 bool, dst []float64) bool {
+	if !transform.canFastCLUTRow() {
+		return false
+	}
+	if width <= 0 {
+		return true
+	}
+	dst = dst[:width*4]
+	_ = dst[width*4-1]
+	last := (width - 1) * step
+	_ = c0[last]
+	_ = c1[last]
+	_ = c2[last]
+	if transform.channels == 4 {
+		_ = c3[last]
+	}
+	if a0 != nil {
+		_ = a0[last]
+	}
+	var inLUT [4][256]float64
+	useInLUT := is8 && width >= 128 && transform.buildCLUTInput8LUT(&inLUT)
+	var out0, out1, out2 [jxrICCRowChunk]float64
+	for x := 0; x < width; x += jxrICCRowChunk {
+		n := min(jxrICCRowChunk, width-x)
+		off := x * step
+		var s3, sa []uint16
+		if transform.channels == 4 {
+			s3 = c3[off:]
+		}
+		if a0 != nil {
+			sa = a0[off:]
+		}
+		transform.evalRowCLUTChunk(c0[off:], c1[off:], c2[off:], s3, step, n, is8, &inLUT, useInLUT, out0[:n], out1[:n], out2[:n])
+		jxrPackICCChunkLinear(out0[:n], out1[:n], out2[:n], sa, step, n, transform.directOutput, is8, dst[x*4:(x+n)*4])
+	}
+	return true
+}
+
+// evalRowMatrix16Chunk 对一段十六位无符号RGB源样本执行三通道TRC曲线线性化及SIMD三阶矩阵乘
+// 入参: r0, g0, b0 源三通道行切片起点, step 像素步长, n 本段像素数, out0, out1, out2 输出线性scRGB三通道缓冲
+func (transform *jxrICCTransform) evalRowMatrix16Chunk(r0, g0, b0 []uint16, step, n int, out0, out1, out2 []float64) {
+	c0, c1, c2 := &transform.curves[0], &transform.curves[1], &transform.curves[2]
+	if len(c0.lut) == 65536 && len(c1.lut) == 65536 && len(c2.lut) == 65536 {
+		l0, l1, l2 := c0.lut, c1.lut, c2.lut
+		if step == 1 {
+			for i := range n {
+				out0[i] = l0[r0[i]]
+				out1[i] = l1[g0[i]]
+				out2[i] = l2[b0[i]]
+			}
+		} else {
+			for i, si := 0, 0; i < n; i, si = i+1, si+step {
+				out0[i] = l0[r0[si]]
+				out1[i] = l1[g0[si]]
+				out2[i] = l2[b0[si]]
+			}
+		}
+	} else {
+		for i, si := 0, 0; i < n; i, si = i+1, si+step {
+			out0[i] = c0.value(float64(r0[si]) / 65535.0)
+			out1[i] = c1.value(float64(g0[si]) / 65535.0)
+			out2[i] = c2.value(float64(b0[si]) / 65535.0)
+		}
+	}
+	jxrMat3RowF64(out0[:n], out1[:n], out2[:n], &transform.matrix, n)
+}
+
+// convertRowMatrix16NRGBA8 使用SIMD三阶矩阵核将满采样十六位无符号RGB单行批量转换为八位非预乘NRGBA字节
+// 入参: r0, g0, b0 源三通道行切片, a0 可选十六位透明度行切片, step 像素步长, width 行宽, dst 目标八位RGBA字节切片
+// 返回: bool 是否已由十六位矩阵曲线快路径完成转换
+func (transform *jxrICCTransform) convertRowMatrix16NRGBA8(r0, g0, b0, a0 []uint16, step, width int, dst []byte) bool {
+	if !transform.canFastMatrix16Row() {
+		return false
+	}
+	if width <= 0 {
+		return true
+	}
+	dst = dst[:width*4]
+	_ = dst[width*4-1]
+	last := (width - 1) * step
+	_ = r0[last]
+	_ = g0[last]
+	_ = b0[last]
+	if a0 != nil {
+		_ = a0[last]
+	}
+	var out0, out1, out2 [jxrICCRowChunk]float64
+	for x := 0; x < width; x += jxrICCRowChunk {
+		n := min(jxrICCRowChunk, width-x)
+		off := x * step
+		var sa []uint16
+		if a0 != nil {
+			sa = a0[off:]
+		}
+		transform.evalRowMatrix16Chunk(r0[off:], g0[off:], b0[off:], step, n, out0[:n], out1[:n], out2[:n])
+		jxrPackICCChunkNRGBA8(out0[:n], out1[:n], out2[:n], sa, step, n, false, false, dst[x*4:(x+n)*4])
+	}
+	return true
+}
+
+// convertRowMatrix16NRGBA64 使用SIMD三阶矩阵核将满采样十六位无符号RGB单行批量转换为大端十六位非预乘NRGBA64字节
+// 入参: r0, g0, b0 源三通道行切片, a0 可选十六位透明度行切片, step 像素步长, width 行宽, dst 目标大端十六位RGBA字节切片
+// 返回: bool 是否已由十六位矩阵曲线快路径完成转换
+func (transform *jxrICCTransform) convertRowMatrix16NRGBA64(r0, g0, b0, a0 []uint16, step, width int, dst []byte) bool {
+	if !transform.canFastMatrix16Row() {
+		return false
+	}
+	if width <= 0 {
+		return true
+	}
+	dst = dst[:width*8]
+	_ = dst[width*8-1]
+	last := (width - 1) * step
+	_ = r0[last]
+	_ = g0[last]
+	_ = b0[last]
+	if a0 != nil {
+		_ = a0[last]
+	}
+	var out0, out1, out2 [jxrICCRowChunk]float64
+	for x := 0; x < width; x += jxrICCRowChunk {
+		n := min(jxrICCRowChunk, width-x)
+		off := x * step
+		var sa []uint16
+		if a0 != nil {
+			sa = a0[off:]
+		}
+		transform.evalRowMatrix16Chunk(r0[off:], g0[off:], b0[off:], step, n, out0[:n], out1[:n], out2[:n])
+		jxrPackICCChunkNRGBA64(out0[:n], out1[:n], out2[:n], sa, step, n, false, false, dst[x*8:(x+n)*8])
+	}
+	return true
+}
+
+// convertRowMatrix16Linear 使用SIMD三阶矩阵核将满采样十六位无符号RGB单行批量转换为未裁剪D65线性scRGB浮点切片
+// 入参: r0, g0, b0 源三通道行切片, a0 可选十六位透明度行切片, step 像素步长, width 行宽, dst 目标线性浮点切片
+// 返回: bool 是否已由十六位矩阵曲线快路径完成转换
+func (transform *jxrICCTransform) convertRowMatrix16Linear(r0, g0, b0, a0 []uint16, step, width int, dst []float64) bool {
+	if !transform.canFastMatrix16Row() {
+		return false
+	}
+	if width <= 0 {
+		return true
+	}
+	dst = dst[:width*4]
+	_ = dst[width*4-1]
+	last := (width - 1) * step
+	_ = r0[last]
+	_ = g0[last]
+	_ = b0[last]
+	if a0 != nil {
+		_ = a0[last]
+	}
+	var out0, out1, out2 [jxrICCRowChunk]float64
+	for x := 0; x < width; x += jxrICCRowChunk {
+		n := min(jxrICCRowChunk, width-x)
+		off := x * step
+		var sa []uint16
+		if a0 != nil {
+			sa = a0[off:]
+		}
+		transform.evalRowMatrix16Chunk(r0[off:], g0[off:], b0[off:], step, n, out0[:n], out1[:n], out2[:n])
+		jxrPackICCChunkLinear(out0[:n], out1[:n], out2[:n], sa, step, n, false, false, dst[x*4:(x+n)*4])
 	}
 	return true
 }
@@ -1089,7 +1718,7 @@ func (transform *jxrICCTransform) linearColor(ctx context.Context, values []floa
 	}
 	var rgb [3]float64
 	for i, row := range transform.matrix {
-		rgb[i] = row[0]*out[0] + row[1]*out[1] + row[2]*out[2]
+		rgb[i] = (float64(row[0]*out[0]) + float64(row[1]*out[1])) + float64(row[2]*out[2])
 	}
 	return rgb[0], rgb[1], rgb[2], nil
 }
@@ -1474,20 +2103,20 @@ func jxrICCPowPositive(base, exponent float64) float64 {
 func (curve *jxrICCCurve) value(input float64) float64 {
 	x := colorClamp(input)
 	if len(curve.lut) != 0 {
-		idx := int(x*curve.lutScale + 0.5)
+		idx := int(float64(x*curve.lutScale) + 0.5)
 		if idx >= 0 && idx < len(curve.lut) && float64(idx)/curve.lutScale == x {
 			return curve.lut[idx]
 		}
 	}
 	if len(curve.table) != 0 {
 		end := len(curve.table)/2 - 1
-		position := x * float64(end)
+		position := float64(x * float64(end))
 		lo := min(int(position), end)
 		hi := min(lo+1, end)
 		weight := position - float64(lo)
 		a := float64(binary.BigEndian.Uint16(curve.table[2*lo:]))
 		b := float64(binary.BigEndian.Uint16(curve.table[2*hi:]))
-		return (a + (b-a)*weight) / 65535
+		return (a + float64((b-a)*weight)) / 65535
 	}
 	p := &curve.params
 	if curve.function == 0 {
@@ -1505,10 +2134,10 @@ func (curve *jxrICCCurve) value(input float64) float64 {
 		case 3:
 			return colorClamp(p[3] * x)
 		default:
-			return colorClamp(p[3]*x + p[6])
+			return colorClamp(float64(p[3]*x) + p[6])
 		}
 	}
-	y := math.Pow(max(0, p[1]*x+p[2]), p[0])
+	y := math.Pow(max(0, float64(p[1]*x)+p[2]), p[0])
 	switch curve.function {
 	case 2:
 		y += p[3]
@@ -1639,7 +2268,7 @@ func (grid *jxrICCGrid) value(input, result []float64) {
 		}
 		value = colorClamp(value)
 		last := int(grid.points[index]) - 1
-		position := value * float64(last)
+		position := float64(value * float64(last))
 		base := int(position)
 		stride := grid.strides[index]
 		at += base * stride
@@ -1691,11 +2320,11 @@ func (grid *jxrICCGrid) value(input, result []float64) {
 		vertex := at + offsets[corner]
 		weight := 1.0
 		for _, axis := range axes[:count] {
-			grid.addVertex(result, vertex, weights[corner]*(weight-axis.fraction))
+			grid.addVertex(result, vertex, float64(weights[corner]*(weight-axis.fraction)))
 			vertex += axis.stride
 			weight = axis.fraction
 		}
-		grid.addVertex(result, vertex, weights[corner]*weight)
+		grid.addVertex(result, vertex, float64(weights[corner]*weight))
 	}
 }
 
@@ -1703,7 +2332,7 @@ func (grid *jxrICCGrid) value(input, result []float64) {
 // 入参: result 插值累加值, at 已校验顶点字节位置, weight 顶点权重
 func (grid *jxrICCGrid) addVertex(result []float64, at int, weight float64) {
 	for index := range result {
-		result[index] += weight * jxrICCGridSample(grid.data, at+index*grid.precision, grid.precision)
+		result[index] += float64(weight * jxrICCGridSample(grid.data, at+index*grid.precision, grid.precision))
 	}
 }
 
@@ -1735,12 +2364,12 @@ func jxrICCTableValue(table []byte, channel, entries, precision int, value float
 		value = 0
 	}
 	last := entries - 1
-	position := colorClamp(value) * float64(last)
+	position := float64(colorClamp(value) * float64(last))
 	low := int(position)
 	base := channel * entries
 	a := jxrICCNormalized(table, (base+low)*precision, precision)
 	b := jxrICCNormalized(table, (base+min(low+1, last))*precision, precision)
-	return a + (b-a)*(position-float64(low))
+	return a + float64((b-a)*(position-float64(low)))
 }
 
 // xyz 解释查表输出的PCS或设备目标编码，PCS转为D50 XYZ，目标RGB/灰度保持归一化设备值
@@ -1757,7 +2386,11 @@ func (lut *jxrICCLUT) xyz(values []float64) [3]float64 {
 		if lut.hasMatrix {
 			x, y, z := values[0], values[1], values[2]
 			m := &lut.inputMatrix
-			mapped = [3]float64{m[0]*x + m[1]*y + m[2]*z, m[3]*x + m[4]*y + m[5]*z, m[6]*x + m[7]*y + m[8]*z}
+			mapped = [3]float64{
+				(float64(m[0]*x) + float64(m[1]*y)) + float64(m[2]*z),
+				(float64(m[3]*x) + float64(m[4]*y)) + float64(m[5]*z),
+				(float64(m[6]*x) + float64(m[7]*y)) + float64(m[8]*z),
+			}
 			in = mapped[:]
 		}
 		precision := lut.grid.precision
@@ -1789,7 +2422,7 @@ func (lut *jxrICCLUT) xyz(values []float64) [3]float64 {
 				pcs[index] *= 65535.0 / 65280.0
 			}
 		}
-		return jxrICCLabXYZ(100*pcs[0], 255*pcs[1]-128, 255*pcs[2]-128)
+		return jxrICCLabXYZ(100*pcs[0], float64(255*pcs[1])-128, float64(255*pcs[2])-128)
 	}
 }
 
@@ -2422,9 +3055,15 @@ func (stages *jxrICCStages) value(grid *jxrICCGrid, values []float64, outputs in
 			pcs[index] = stages.m[index].value(pcs[index])
 		}
 		x, y, z := pcs[0], pcs[1], pcs[2]
+		o0, o1, o2 := stages.matrix[9], stages.matrix[10], stages.matrix[11]
+		hasOff := o0 != 0 || o1 != 0 || o2 != 0
 		for index := range pcs {
 			row := stages.matrix[3*index:]
-			pcs[index] = row[0]*x + row[1]*y + row[2]*z + stages.matrix[9+index]
+			v := (float64(row[0]*x) + float64(row[1]*y)) + float64(row[2]*z)
+			if hasOff {
+				v += stages.matrix[9+index]
+			}
+			pcs[index] = v
 		}
 	}
 	for index := range outputs {
