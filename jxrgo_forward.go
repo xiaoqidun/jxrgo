@@ -121,6 +121,223 @@ func newJXRTransformPlane(ctx context.Context, h *jxrHeader, p *jxrPlane, maxWor
 	return &plane, nil
 }
 
+// jxrForwardFirstBlocksFallback 在正向首级批处理触发安全边界回退时逐块执行三十二位快路或六十四位精确范围校验
+// 入参: high 源与目标连续高通切片, low 接收块直流的连续低通切片, count 块数, longWord 是否使用三十二位范围
+// 返回: error 数值范围错误
+func jxrForwardFirstBlocksFallback(high, low []int32, count int, longWord bool) error {
+	for b := range count {
+		src := high[b*16 : b*16+16]
+		block := (*[16]int32)(src)
+		if jxrSafeBlock16Int32(block, longWord) {
+			jxrForward4Int32(block)
+			low[b] = block[0]
+			block[0] = 0
+			continue
+		}
+		values := [16]int64{
+			int64(src[0]), int64(src[1]), int64(src[2]), int64(src[3]),
+			int64(src[4]), int64(src[5]), int64(src[6]), int64(src[7]),
+			int64(src[8]), int64(src[9]), int64(src[10]), int64(src[11]),
+			int64(src[12]), int64(src[13]), int64(src[14]), int64(src[15]),
+		}
+		if err := checkJXRWords(values[:], longWord); err != nil {
+			return err
+		}
+		check := newJXRArithmetic(longWord)
+		jxrForward4(&values, &check)
+		if err := check.error(); err != nil {
+			return err
+		}
+		low[b] = int32(values[0])
+		src[0] = 0
+		for j := 1; j < 16; j++ {
+			src[j] = int32(values[j])
+		}
+	}
+	return nil
+}
+
+// jxrForwardSecondBlock 原地执行单个通道块的二级低通正变换，安全范围内走三十二位快路，超界回退六十四位精确校验路径
+// 入参: src 长度十六的低通切片, index 通道下标, color 内部颜色格式, scaled 是否存在色度缩放, longWord 是否使用三十二位范围
+// 返回: error 数值范围错误
+func jxrForwardSecondBlock(src []int32, index int, color uint8, scaled, longWord bool) error {
+	count := 16
+	if index != 0 && color == 1 {
+		count = 4
+	} else if index != 0 && color == 2 {
+		count = 8
+	}
+	if count == 4 {
+		v0, v1, v2, v3 := src[0], src[1], src[2], src[3]
+		if jxrSafeValues4Int32(v0, v1, v2, v3, longWord) {
+			if index != 0 && scaled {
+				v0, v1, v2, v3 = v0>>1, v1>>1, v2>>1, v3>>1
+			}
+			v0, v1, v2, v3 = jxrT2x2FastInt32(v0, v2, v1, v3, 0)
+			src[0], src[1], src[2], src[3] = v0, v1, v2, v3
+			return nil
+		}
+	} else if count == 8 {
+		block8 := (*[8]int32)(src)
+		if jxrSafeBlock8Int32(block8, longWord) {
+			if index != 0 && scaled {
+				for j := range 8 {
+					block8[j] >>= 1
+				}
+			}
+			block8[4], block8[6], block8[5], block8[7] = jxrT2x2FastInt32(block8[4], block8[5], block8[6], block8[7], 0)
+			block8[0], block8[1], block8[2], block8[3] = jxrT2x2FastInt32(block8[0], block8[2], block8[1], block8[3], 0)
+			block8[0], block8[4] = jxrForward2FastInt32(block8[0], block8[4])
+			return nil
+		}
+	} else {
+		block := (*[16]int32)(src)
+		if jxrSafeBlock16Int32(block, longWord) {
+			if index != 0 && scaled {
+				for j := range 16 {
+					block[j] >>= 1
+				}
+			}
+			jxrForward4Int32(block)
+			return nil
+		}
+	}
+	var values [16]int64
+	for j := range count {
+		values[j] = int64(src[j])
+	}
+	if err := checkJXRWords(values[:count], longWord); err != nil {
+		return err
+	}
+	if index != 0 && scaled {
+		for j := range count {
+			values[j] >>= 1
+		}
+	}
+	check := newJXRArithmetic(longWord)
+	if count == 4 {
+		values[1], values[2] = values[2], values[1]
+		values[0], values[1], values[2], values[3] = jxrT2x2(values[0], values[1], values[2], values[3], 0, &check)
+	} else if count == 8 {
+		values[5], values[6] = values[6], values[5]
+		values[4], values[6], values[5], values[7] = jxrT2x2(values[4], values[6], values[5], values[7], 0, &check)
+		values[1], values[2] = values[2], values[1]
+		values[0], values[1], values[2], values[3] = jxrT2x2(values[0], values[1], values[2], values[3], 0, &check)
+		values[0], values[4] = jxrForward2(values[0], values[4], &check)
+	} else {
+		jxrForward4(&values, &check)
+	}
+	if err := check.error(); err != nil {
+		return err
+	}
+	for j := range count {
+		src[j] = int32(values[j])
+	}
+	return nil
+}
+
+// jxrChromaWeights 返回指定色度采样相位对应的双点线性加权系数，权重之和恒为四
+// 入参: phase 标准色度采样相位编码（0至4或7）
+// 返回: [2]int64 偶位置与奇位置权重
+func jxrChromaWeights(phase uint8) [2]int64 {
+	switch phase {
+	case 0:
+		return [2]int64{4, 0}
+	case 1:
+		return [2]int64{3, 1}
+	case 3:
+		return [2]int64{1, 3}
+	case 4:
+		return [2]int64{0, 4}
+	default:
+		return [2]int64{2, 2}
+	}
+}
+
+// jxrInputSamples 按原生位模式选择整数、浮点或共享指数预处理，不执行颜色变换
+// 入参: h 图像头, p 目标平面, bits 原生位模式, values 样本缓冲, alpha 是否为透明度, exact 是否要求输入精确恢复
+// 返回: int 输入分量数, error 格式、精度或数值范围错误
+func jxrInputSamples(h *jxrHeader, p *jxrPlane, bits []uint32, values []int64, alpha, exact bool) (int, error) {
+	if h.depth == 4 || h.depth == 7 {
+		return jxrFloatInput(h, p, bits, values, alpha, exact)
+	}
+	if h.color == 8 && !alpha {
+		return jxrRGBEInput(h, p, bits, values, exact)
+	}
+	return jxrIntegerInput(h, p, bits, values, alpha, exact)
+}
+
+// jxrForwardColor 执行输出颜色转换的可逆正向运算，不处理偏置、数值缩放或色度抽样
+// 入参: h 图像头, p 目标平面, values 已去偏置及预缩放的颜色分量，原地替换, alpha 是否为透明度平面
+// 返回: int 目标分量数, error 颜色、分量或数值范围错误
+func jxrForwardColor(h *jxrHeader, p *jxrPlane, values []int64, alpha bool) (int, error) {
+	color := h.color
+	if alpha {
+		color = 0
+	}
+	if !jxrPlaneColorAllowed(color, h.depth, p.color) || p.channels < 1 || p.channels > rasterMaxComponents {
+		return 0, fmt.Errorf("%w: JPEG XR forward color combination", ErrInvalid)
+	}
+	count := p.channels
+	switch color {
+	case 0:
+		count = 1
+	case 1, 2, 3, 7, 8:
+		count = 3
+	case 4, 5:
+		count = 4
+	}
+	internal := p.channels
+	switch p.color {
+	case 0:
+		internal = 1
+	case 1, 2, 3:
+		internal = 3
+	case 4:
+		internal = 4
+	}
+	if p.channels != internal || len(values) < count {
+		return 0, fmt.Errorf("%w: JPEG XR forward component count", ErrInvalid)
+	}
+	if err := checkJXRWords(values[:count], true); err != nil {
+		return 0, err
+	}
+	check := newJXRArithmetic(true)
+	switch color {
+	case 0, 1, 2, 6:
+	case 3:
+		if p.color == 0 && (values[1] != 0 || values[2] != 0) {
+			return 0, fmt.Errorf("%w: nonzero chroma for reversible grayscale input", ErrUnsupported)
+		}
+	case 4:
+		v := check.value(values[0] - values[2])
+		u := check.value(values[0] - values[1] - (v >> 1))
+		y := check.value(values[3] - values[1] - (u >> 1))
+		k := check.value(values[3] - (y >> 1))
+		values[0], values[1], values[2], values[3] = y, u, v, k
+	case 5:
+		values[0], values[1], values[2], values[3] = values[3], values[0], values[1], values[2]
+	case 7, 8:
+		if p.color == 0 {
+			if values[0] != values[1] || values[0] != values[2] {
+				return 0, fmt.Errorf("%w: unequal RGB for reversible grayscale input", ErrUnsupported)
+			}
+			break
+		}
+		if !h.redBlue && (h.depth == 8 || h.depth == 9 || h.depth == 10) {
+			values[0], values[2] = values[2], values[0]
+		}
+		v := check.value(values[2] - values[0])
+		t := check.value(values[0] - values[1] + ((v + 1) >> 1))
+		y := check.value(values[1] + (t >> 1))
+		values[0], values[1], values[2] = y, check.value(-t), v
+	}
+	if err := check.error(); err != nil {
+		return 0, err
+	}
+	return internal, nil
+}
+
 // forward 将已填充的完整样本网格转换为两级系数，不执行预测、量化或熵编码
 // 入参: ctx 已规范化Context, h 图像头
 // 返回: error 变换、资源或取消错误
@@ -217,42 +434,6 @@ func (c *jxrCoefficients) forwardFirstRange(ctx context.Context, h *jxrHeader, r
 		}
 	}
 	return ctx.Err()
-}
-
-// jxrForwardFirstBlocksFallback 在正向首级批处理触发安全边界回退时逐块执行三十二位快路或六十四位精确范围校验
-// 入参: high 源与目标连续高通切片, low 接收块直流的连续低通切片, count 块数, longWord 是否使用三十二位范围
-// 返回: error 数值范围错误
-func jxrForwardFirstBlocksFallback(high, low []int32, count int, longWord bool) error {
-	for b := range count {
-		src := high[b*16 : b*16+16]
-		block := (*[16]int32)(src)
-		if jxrSafeBlock16Int32(block, longWord) {
-			jxrForward4Int32(block)
-			low[b] = block[0]
-			block[0] = 0
-			continue
-		}
-		values := [16]int64{
-			int64(src[0]), int64(src[1]), int64(src[2]), int64(src[3]),
-			int64(src[4]), int64(src[5]), int64(src[6]), int64(src[7]),
-			int64(src[8]), int64(src[9]), int64(src[10]), int64(src[11]),
-			int64(src[12]), int64(src[13]), int64(src[14]), int64(src[15]),
-		}
-		if err := checkJXRWords(values[:], longWord); err != nil {
-			return err
-		}
-		check := newJXRArithmetic(longWord)
-		jxrForward4(&values, &check)
-		if err := check.error(); err != nil {
-			return err
-		}
-		low[b] = int32(values[0])
-		src[0] = 0
-		for j := 1; j < 16; j++ {
-			src[j] = int32(values[j])
-		}
-	}
-	return nil
 }
 
 // forwardSecond 对宏块低通网格执行正变换，按标准色度编码布局组织系数
@@ -386,85 +567,6 @@ func (c *jxrCoefficients) forwardSecondRange(ctx context.Context, h *jxrHeader, 
 		}
 	}
 	return ctx.Err()
-}
-
-// jxrForwardSecondBlock 原地执行单个通道块的二级低通正变换，安全范围内走三十二位快路，超界回退六十四位精确校验路径
-// 入参: src 长度十六的低通切片, index 通道下标, color 内部颜色格式, scaled 是否存在色度缩放, longWord 是否使用三十二位范围
-// 返回: error 数值范围错误
-func jxrForwardSecondBlock(src []int32, index int, color uint8, scaled, longWord bool) error {
-	count := 16
-	if index != 0 && color == 1 {
-		count = 4
-	} else if index != 0 && color == 2 {
-		count = 8
-	}
-	if count == 4 {
-		v0, v1, v2, v3 := src[0], src[1], src[2], src[3]
-		if jxrSafeValues4Int32(v0, v1, v2, v3, longWord) {
-			if index != 0 && scaled {
-				v0, v1, v2, v3 = v0>>1, v1>>1, v2>>1, v3>>1
-			}
-			v0, v1, v2, v3 = jxrT2x2FastInt32(v0, v2, v1, v3, 0)
-			src[0], src[1], src[2], src[3] = v0, v1, v2, v3
-			return nil
-		}
-	} else if count == 8 {
-		block8 := (*[8]int32)(src)
-		if jxrSafeBlock8Int32(block8, longWord) {
-			if index != 0 && scaled {
-				for j := range 8 {
-					block8[j] >>= 1
-				}
-			}
-			block8[4], block8[6], block8[5], block8[7] = jxrT2x2FastInt32(block8[4], block8[5], block8[6], block8[7], 0)
-			block8[0], block8[1], block8[2], block8[3] = jxrT2x2FastInt32(block8[0], block8[2], block8[1], block8[3], 0)
-			block8[0], block8[4] = jxrForward2FastInt32(block8[0], block8[4])
-			return nil
-		}
-	} else {
-		block := (*[16]int32)(src)
-		if jxrSafeBlock16Int32(block, longWord) {
-			if index != 0 && scaled {
-				for j := range 16 {
-					block[j] >>= 1
-				}
-			}
-			jxrForward4Int32(block)
-			return nil
-		}
-	}
-	var values [16]int64
-	for j := range count {
-		values[j] = int64(src[j])
-	}
-	if err := checkJXRWords(values[:count], longWord); err != nil {
-		return err
-	}
-	if index != 0 && scaled {
-		for j := range count {
-			values[j] >>= 1
-		}
-	}
-	check := newJXRArithmetic(longWord)
-	if count == 4 {
-		values[1], values[2] = values[2], values[1]
-		values[0], values[1], values[2], values[3] = jxrT2x2(values[0], values[1], values[2], values[3], 0, &check)
-	} else if count == 8 {
-		values[5], values[6] = values[6], values[5]
-		values[4], values[6], values[5], values[7] = jxrT2x2(values[4], values[6], values[5], values[7], 0, &check)
-		values[1], values[2] = values[2], values[1]
-		values[0], values[1], values[2], values[3] = jxrT2x2(values[0], values[1], values[2], values[3], 0, &check)
-		values[0], values[4] = jxrForward2(values[0], values[4], &check)
-	} else {
-		jxrForward4(&values, &check)
-	}
-	if err := check.error(); err != nil {
-		return err
-	}
-	for j := range count {
-		src[j] = int32(values[j])
-	}
-	return nil
 }
 
 // loadSamplesWindow 按图像头或显式样本窗将原生图像反映射到编码网格并以边缘样本填充窗口外区域
@@ -608,24 +710,6 @@ func (c *jxrCoefficients) loadSamplesWindow(ctx context.Context, raster *Raster,
 		bits, values = bits[:count], values[:count]
 	}
 	return c.loadFullSamplesRange(ctx, h, components, views, alpha, exact, cw, ch, offX, offY, 0, views[0].height, bits, values)
-}
-
-// jxrChromaWeights 返回指定色度采样相位对应的双点线性加权系数，权重之和恒为四
-// 入参: phase 标准色度采样相位编码（0至4或7）
-// 返回: [2]int64 偶位置与奇位置权重
-func jxrChromaWeights(phase uint8) [2]int64 {
-	switch phase {
-	case 0:
-		return [2]int64{4, 0}
-	case 1:
-		return [2]int64{3, 1}
-	case 3:
-		return [2]int64{1, 3}
-	case 4:
-		return [2]int64{0, 4}
-	default:
-		return [2]int64{2, 2}
-	}
 }
 
 // loadDownsampledSamples 对全采样RGB或YCC444源执行正向色彩变换并按声明相位加权下采样到YUV422或YUV420视图
@@ -1517,90 +1601,6 @@ func (c *jxrCoefficients) loadFullUnsignedFast(ctx context.Context, h *jxrHeader
 		}
 	}
 	return true, ctx.Err()
-}
-
-// jxrInputSamples 按原生位模式选择整数、浮点或共享指数预处理，不执行颜色变换
-// 入参: h 图像头, p 目标平面, bits 原生位模式, values 样本缓冲, alpha 是否为透明度, exact 是否要求输入精确恢复
-// 返回: int 输入分量数, error 格式、精度或数值范围错误
-func jxrInputSamples(h *jxrHeader, p *jxrPlane, bits []uint32, values []int64, alpha, exact bool) (int, error) {
-	if h.depth == 4 || h.depth == 7 {
-		return jxrFloatInput(h, p, bits, values, alpha, exact)
-	}
-	if h.color == 8 && !alpha {
-		return jxrRGBEInput(h, p, bits, values, exact)
-	}
-	return jxrIntegerInput(h, p, bits, values, alpha, exact)
-}
-
-// jxrForwardColor 执行输出颜色转换的可逆正向运算，不处理偏置、数值缩放或色度抽样
-// 入参: h 图像头, p 目标平面, values 已去偏置及预缩放的颜色分量，原地替换, alpha 是否为透明度平面
-// 返回: int 目标分量数, error 颜色、分量或数值范围错误
-func jxrForwardColor(h *jxrHeader, p *jxrPlane, values []int64, alpha bool) (int, error) {
-	color := h.color
-	if alpha {
-		color = 0
-	}
-	if !jxrPlaneColorAllowed(color, h.depth, p.color) || p.channels < 1 || p.channels > rasterMaxComponents {
-		return 0, fmt.Errorf("%w: JPEG XR forward color combination", ErrInvalid)
-	}
-	count := p.channels
-	switch color {
-	case 0:
-		count = 1
-	case 1, 2, 3, 7, 8:
-		count = 3
-	case 4, 5:
-		count = 4
-	}
-	internal := p.channels
-	switch p.color {
-	case 0:
-		internal = 1
-	case 1, 2, 3:
-		internal = 3
-	case 4:
-		internal = 4
-	}
-	if p.channels != internal || len(values) < count {
-		return 0, fmt.Errorf("%w: JPEG XR forward component count", ErrInvalid)
-	}
-	if err := checkJXRWords(values[:count], true); err != nil {
-		return 0, err
-	}
-	check := newJXRArithmetic(true)
-	switch color {
-	case 0, 1, 2, 6:
-	case 3:
-		if p.color == 0 && (values[1] != 0 || values[2] != 0) {
-			return 0, fmt.Errorf("%w: nonzero chroma for reversible grayscale input", ErrUnsupported)
-		}
-	case 4:
-		v := check.value(values[0] - values[2])
-		u := check.value(values[0] - values[1] - (v >> 1))
-		y := check.value(values[3] - values[1] - (u >> 1))
-		k := check.value(values[3] - (y >> 1))
-		values[0], values[1], values[2], values[3] = y, u, v, k
-	case 5:
-		values[0], values[1], values[2], values[3] = values[3], values[0], values[1], values[2]
-	case 7, 8:
-		if p.color == 0 {
-			if values[0] != values[1] || values[0] != values[2] {
-				return 0, fmt.Errorf("%w: unequal RGB for reversible grayscale input", ErrUnsupported)
-			}
-			break
-		}
-		if !h.redBlue && (h.depth == 8 || h.depth == 9 || h.depth == 10) {
-			values[0], values[2] = values[2], values[0]
-		}
-		v := check.value(values[2] - values[0])
-		t := check.value(values[0] - values[1] + ((v + 1) >> 1))
-		y := check.value(values[1] + (t >> 1))
-		values[0], values[1], values[2] = y, check.value(-t), v
-	}
-	if err := check.error(); err != nil {
-		return 0, err
-	}
-	return internal, nil
 }
 
 // forwardWindow 对软重叠邻域仅执行核心及其必要依赖，子采样低通使用自身网格及真实角部规则

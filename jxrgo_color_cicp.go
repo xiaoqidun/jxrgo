@@ -299,24 +299,6 @@ func jxrBuildYCCDecoder(info Info, specification ColorEncoding) (jxrYCCDecoder, 
 	return dec, true
 }
 
-// rgb 将已采样YCC三通道解码为未裁剪的非线性设备RGB
-// 入参: samples 归一化或扩展范围YCC三通道
-// 返回: [3]float64 未裁剪非线性设备RGB
-func (dec *jxrYCCDecoder) rgb(samples []float64) [3]float64 {
-	if dec.matrixCode == 8 || dec.matrixCode == 16 || dec.matrixCode == 17 {
-		return dec.ycgco.rgb(samples)
-	}
-	signal := [3]float64{
-		(samples[0] - dec.offset[0]) * dec.scale[0],
-		(samples[1] - dec.offset[1]) * dec.scale[1],
-		(samples[2] - dec.offset[2]) * dec.scale[2],
-	}
-	if dec.matrixCode == 0 {
-		return [3]float64{signal[2], signal[0], signal[1]}
-	}
-	return jxrCICPYCCToRGB(signal, dec.red, dec.blue)
-}
-
 // jxrCICPDisplay 准备SDR、数字影院XYZ、PQ或HLG到sRGB的转换，PQ和HLG采用BT.2446方法A
 // 入参: info 原生分量描述, specification PTM颜色声明, peakNits 可选HDR峰值亮度，零值对PQ默认10000、对HLG默认1000
 // 返回: jxrDisplayMapping 转换, bool 是否支持声明及样本组合
@@ -491,203 +473,6 @@ func jxrRGBChromaticityMatrix(xy [3][2]float64, whiteXY [2]float64) ([3][3]float
 		}
 	}
 	return toRGB, weights[0] * xyz[0][1], weights[2] * xyz[2][1], true
-}
-
-// color 执行颜色矩阵逆变换，再应用传递函数和源基色转换
-// 入参: info 原生描述, samples 归一化原生样本, alpha 原透明度
-// 返回: float64 非预乘红、绿、蓝sRGB值
-func (display *jxrCICPColorDisplay) color(info Info, samples []float64, alpha float64) (float64, float64, float64) {
-	if info.Premultiplied {
-		if !(alpha > 0) || !geometryFinite(alpha) {
-			return 0, 0, 0
-		}
-		jxrUnpremultiplyDisplay(samples[:info.Channels], alpha)
-	}
-	var rgb [3]float64
-	for index := range info.Channels {
-		rgb[index] = (samples[index] - display.offset[index]) * display.scale[index]
-	}
-	hdr := display.transfer == 16 || display.transfer == 18
-	if info.Channels == 1 && !hdr {
-		value := rgb[0]
-		if display.transfer != jxrCICPDirectSRGB {
-			value = displayLinear(jxrCICPInverseTransfer(value, display.transfer, jxrHasSignedSamples(info)))
-		}
-		return value, value, value
-	}
-	ycc := info.ColorSpace == ColorYCC
-	constant := display.matrixCode == 10 || display.matrixCode == 13
-	if ycc {
-		switch display.matrixCode {
-		case 0:
-			rgb = [3]float64{rgb[2], rgb[0], rgb[1]}
-		case 8, 16, 17:
-			rgb = display.ycgco.rgb(samples)
-		case 10, 13:
-			rgb = display.constant.linear(rgb, display.red, display.blue, display.transfer)
-		case 11:
-			rgb = jxrCICPSMPTE2085ToRGB(rgb)
-		case 14, 15:
-		default:
-			rgb = jxrCICPYCCToRGB(rgb, display.red, display.blue)
-		}
-	}
-	if display.transfer == jxrCICPDirectSRGB {
-		return rgb[0], rgb[1], rgb[2]
-	}
-	if hdr {
-		if info.Channels == 1 {
-			rgb[1], rgb[2] = rgb[0], rgb[0]
-		}
-		if !constant {
-			rgb = jxrBT2100Linear(rgb, display.transfer, display.matrixCode)
-		}
-		if display.transfer == 18 {
-			rgb = jxrHLGDisplayLight(rgb, display.hlgLuma, display.peakNits)
-		}
-		if display.peakNits <= 100 {
-			scale := 100.0
-			if display.transfer == 18 {
-				scale = display.peakNits / 100
-			}
-			for index := range rgb {
-				rgb[index] *= scale
-			}
-			srgb := jxrApplyColorMatrix(display.linearMatrix, rgb)
-			return displayLinear(colorClamp(srgb[0])), displayLinear(colorClamp(srgb[1])), displayLinear(colorClamp(srgb[2]))
-		}
-		if display.transfer == 16 && display.peakNits != 10000 {
-			scale := 10000 / display.peakNits
-			for index := range rgb {
-				rgb[index] *= scale
-			}
-		}
-		if display.peakNits < 200 {
-			scale := display.peakNits / 100
-			var directSrc [3]float64
-			for index, value := range rgb {
-				directSrc[index] = value * scale
-			}
-			directSRGB := jxrApplyColorMatrix(display.linearMatrix, directSrc)
-			for index, value := range directSRGB {
-				directSRGB[index] = colorClamp(value)
-			}
-			bt2020 := rgb
-			if display.toBT2020 != nil {
-				bt2020 = jxrApplyColorMatrix(*display.toBT2020, bt2020)
-			}
-			mappedBT2020 := jxrBT2446MethodACore(bt2020, display.peakNits)
-			mappedSRGB := jxrApplyColorMatrix(display.matrix, mappedBT2020)
-			t := math.Log2(display.peakNits / 100)
-			var srgb [3]float64
-			for index := range srgb {
-				srgb[index] = displayLinear(directSRGB[index]*(1-t) + mappedSRGB[index]*t)
-			}
-			return srgb[0], srgb[1], srgb[2]
-		}
-		if display.toBT2020 != nil {
-			rgb = jxrApplyColorMatrix(*display.toBT2020, rgb)
-		}
-		rgb = jxrBT2446MethodACore(rgb, display.peakNits)
-	} else if !constant {
-		signed := ycc || jxrHasSignedSamples(info)
-		for index, value := range rgb {
-			rgb[index] = jxrCICPInverseTransfer(value, display.transfer, signed)
-		}
-	}
-	var srgb [3]float64
-	for index, row := range display.matrix {
-		srgb[index] = displayLinear(row[0]*rgb[0] + row[1]*rgb[1] + row[2]*rgb[2])
-	}
-	return srgb[0], srgb[1], srgb[2]
-}
-
-// linearColor 执行CICP逆矩阵与传递函数线性化，输出未裁剪的D65线性scRGB，PQ与HLG相对100 cd/m²归一化
-// 入参: info 原生描述, samples 归一化原生样本, alpha 原透明度, unpremultiply 是否解除预乘
-// 返回: float64 线性红、绿、蓝scRGB分量
-func (display *jxrCICPColorDisplay) linearColor(info Info, samples []float64, alpha float64, unpremultiply bool) (float64, float64, float64) {
-	ycc := info.ColorSpace == ColorYCC
-	pureLinear := display.transfer == 8 && (display.matrixCode == 0 || info.Channels == 1) && !ycc
-	repremultiply := false
-	if info.Premultiplied {
-		if !pureLinear || unpremultiply {
-			if !(alpha > 0) || !geometryFinite(alpha) {
-				return 0, 0, 0
-			}
-			for index := range info.Channels {
-				samples[index] /= alpha
-			}
-			repremultiply = !unpremultiply
-		}
-	}
-	var rgb [3]float64
-	for index := range info.Channels {
-		rgb[index] = (samples[index] - display.offset[index]) * display.scale[index]
-	}
-	hdr := display.transfer == 16 || display.transfer == 18
-	if info.Channels == 1 && !hdr {
-		transfer := display.transfer
-		if transfer == jxrCICPDirectSRGB {
-			transfer = 13
-		}
-		value := jxrCICPInverseTransfer(rgb[0], transfer, jxrHasSignedSamples(info))
-		if repremultiply {
-			value *= alpha
-		}
-		return value, value, value
-	}
-	constant := display.matrixCode == 10 || display.matrixCode == 13
-	if ycc {
-		switch display.matrixCode {
-		case 0:
-			rgb = [3]float64{rgb[2], rgb[0], rgb[1]}
-		case 8, 16, 17:
-			rgb = display.ycgco.rgb(samples)
-		case 10, 13:
-			rgb = display.constant.linear(rgb, display.red, display.blue, display.transfer)
-		case 11:
-			rgb = jxrCICPSMPTE2085ToRGB(rgb)
-		case 14, 15:
-		default:
-			rgb = jxrCICPYCCToRGB(rgb, display.red, display.blue)
-		}
-	}
-	if hdr {
-		if info.Channels == 1 {
-			rgb[1], rgb[2] = rgb[0], rgb[0]
-		}
-		if !constant {
-			rgb = jxrBT2100Linear(rgb, display.transfer, display.matrixCode)
-		}
-		scale := 100.0
-		if display.transfer == 18 {
-			rgb = jxrHLGDisplayLight(rgb, display.hlgLuma, display.peakNits)
-			scale = display.peakNits / 100.0
-		}
-		for index := range rgb {
-			scaled := rgb[index] * scale
-			if !geometryFinite(scaled) || math.Abs(scaled) > jxrHDRMaxLinear {
-				scaled = math.Copysign(jxrHDRMaxLinear, rgb[index])
-			}
-			rgb[index] = scaled
-		}
-	} else if !constant {
-		transfer := display.transfer
-		if transfer == jxrCICPDirectSRGB {
-			transfer = 13
-		}
-		signed := ycc || jxrHasSignedSamples(info)
-		for index, value := range rgb {
-			rgb[index] = jxrCICPInverseTransfer(value, transfer, signed)
-		}
-	}
-	out := jxrApplyColorMatrix(display.linearMatrix, rgb)
-	if repremultiply {
-		for index := range out {
-			out[index] *= alpha
-		}
-	}
-	return out[0], out[1], out[2]
 }
 
 // jxrCICPYCCToRGB 反解非恒定亮度颜色矩阵
@@ -991,28 +776,6 @@ func jxrNewCICPYCgCo(info Info, matrix uint16, full bool) (jxrCICPYCgCo, bool) {
 	return quant, true
 }
 
-// rgb 执行YCgCo或YCgCo-R逆变换恢复非线性RGB并撤销RGB量化
-// 入参: samples 归一化的Y、Cg、Co码值
-// 返回: [3]float64 非线性RGB
-func (quant *jxrCICPYCgCo) rgb(samples []float64) [3]float64 {
-	y, cg, co := samples[0]*quant.yMax, samples[1]*quant.cMax, samples[2]*quant.cMax
-	var rgb [3]float64
-	if quant.lifted {
-		y, cg, co = math.Round(y), math.Round(cg)-quant.center, math.Round(co)-quant.center
-		t := y - math.Floor(cg/2)
-		b := min(quant.rgbMax, max(0, t-math.Floor(co/2)))
-		rgb = [3]float64{b + co, t + cg, b}
-	} else {
-		cg, co = cg-quant.center, co-quant.center
-		t := y - cg
-		rgb = [3]float64{t + co, y + cg, t - co}
-	}
-	for index, code := range rgb {
-		rgb[index] = (min(quant.rgbMax, max(0, code)) - quant.offset) * quant.scale
-	}
-	return rgb
-}
-
 // jxrCICPSMPTE2085ToRGB 反解YDzDx亮度及色差信号
 // 入参: signal 归一化YDzDx信号
 // 返回: [3]float64 线性三刺激分量
@@ -1042,30 +805,6 @@ func jxrNewCICPConstantLuminance(kr, kb float64, transfer uint16) jxrCICPConstan
 		blueNegative: 2 * encode(1-kb), bluePositive: 2 * (1 - encode(kb)),
 		redNegative: 2 * encode(1-kr), redPositive: 2 * (1 - encode(kr)),
 	}
-}
-
-// linear 从恒定亮度信号恢复线性RGB，绿色由线性亮度方程求得
-// 入参: signal 已撤销量化的亮度及色差, kr,kb 红蓝权重, transfer 已支持的H.273传递代码
-// 返回: [3]float64 线性RGB，PQ以10000 cd/m²参考显示光为单位，HLG为场景光
-func (constant *jxrCICPConstantLuminance) linear(signal [3]float64, kr, kb float64, transfer uint16) [3]float64 {
-	y, cb, cr := signal[0], signal[1], signal[2]
-	b, r := constant.bluePositive, constant.redPositive
-	if cb < 0 {
-		b = constant.blueNegative
-	}
-	if cr < 0 {
-		r = constant.redNegative
-	}
-	linear := [3]float64{y + r*cr, y, y + b*cb}
-	for i, value := range linear {
-		if transfer == 16 || transfer == 18 {
-			linear[i] = jxrHDRInverseTransfer(value, transfer)
-		} else {
-			linear[i] = jxrCICPInverseTransfer(value, transfer, true)
-		}
-	}
-	linear[1] = (linear[1] - kr*linear[0] - kb*linear[2]) / (1 - kr - kb)
-	return linear
 }
 
 // jxrApplyColorMatrix 将三个颜色分量变换到目标坐标系
@@ -1138,4 +877,265 @@ func jxrInvertCompositionMatrix(m [3][3]float64) [3][3]float64 {
 		{c01 / det, c11 / det, c21 / det},
 		{c02 / det, c12 / det, c22 / det},
 	}
+}
+
+// rgb 将已采样YCC三通道解码为未裁剪的非线性设备RGB
+// 入参: samples 归一化或扩展范围YCC三通道
+// 返回: [3]float64 未裁剪非线性设备RGB
+func (dec *jxrYCCDecoder) rgb(samples []float64) [3]float64 {
+	if dec.matrixCode == 8 || dec.matrixCode == 16 || dec.matrixCode == 17 {
+		return dec.ycgco.rgb(samples)
+	}
+	signal := [3]float64{
+		(samples[0] - dec.offset[0]) * dec.scale[0],
+		(samples[1] - dec.offset[1]) * dec.scale[1],
+		(samples[2] - dec.offset[2]) * dec.scale[2],
+	}
+	if dec.matrixCode == 0 {
+		return [3]float64{signal[2], signal[0], signal[1]}
+	}
+	return jxrCICPYCCToRGB(signal, dec.red, dec.blue)
+}
+
+// color 执行颜色矩阵逆变换，再应用传递函数和源基色转换
+// 入参: info 原生描述, samples 归一化原生样本, alpha 原透明度
+// 返回: float64 非预乘红、绿、蓝sRGB值
+func (display *jxrCICPColorDisplay) color(info Info, samples []float64, alpha float64) (float64, float64, float64) {
+	if info.Premultiplied {
+		if !(alpha > 0) || !geometryFinite(alpha) {
+			return 0, 0, 0
+		}
+		jxrUnpremultiplyDisplay(samples[:info.Channels], alpha)
+	}
+	var rgb [3]float64
+	for index := range info.Channels {
+		rgb[index] = (samples[index] - display.offset[index]) * display.scale[index]
+	}
+	hdr := display.transfer == 16 || display.transfer == 18
+	if info.Channels == 1 && !hdr {
+		value := rgb[0]
+		if display.transfer != jxrCICPDirectSRGB {
+			value = displayLinear(jxrCICPInverseTransfer(value, display.transfer, jxrHasSignedSamples(info)))
+		}
+		return value, value, value
+	}
+	ycc := info.ColorSpace == ColorYCC
+	constant := display.matrixCode == 10 || display.matrixCode == 13
+	if ycc {
+		switch display.matrixCode {
+		case 0:
+			rgb = [3]float64{rgb[2], rgb[0], rgb[1]}
+		case 8, 16, 17:
+			rgb = display.ycgco.rgb(samples)
+		case 10, 13:
+			rgb = display.constant.linear(rgb, display.red, display.blue, display.transfer)
+		case 11:
+			rgb = jxrCICPSMPTE2085ToRGB(rgb)
+		case 14, 15:
+		default:
+			rgb = jxrCICPYCCToRGB(rgb, display.red, display.blue)
+		}
+	}
+	if display.transfer == jxrCICPDirectSRGB {
+		return rgb[0], rgb[1], rgb[2]
+	}
+	if hdr {
+		if info.Channels == 1 {
+			rgb[1], rgb[2] = rgb[0], rgb[0]
+		}
+		if !constant {
+			rgb = jxrBT2100Linear(rgb, display.transfer, display.matrixCode)
+		}
+		if display.transfer == 18 {
+			rgb = jxrHLGDisplayLight(rgb, display.hlgLuma, display.peakNits)
+		}
+		if display.peakNits <= 100 {
+			scale := 100.0
+			if display.transfer == 18 {
+				scale = display.peakNits / 100
+			}
+			for index := range rgb {
+				rgb[index] *= scale
+			}
+			srgb := jxrApplyColorMatrix(display.linearMatrix, rgb)
+			return displayLinear(colorClamp(srgb[0])), displayLinear(colorClamp(srgb[1])), displayLinear(colorClamp(srgb[2]))
+		}
+		if display.transfer == 16 && display.peakNits != 10000 {
+			scale := 10000 / display.peakNits
+			for index := range rgb {
+				rgb[index] *= scale
+			}
+		}
+		if display.peakNits < 200 {
+			scale := display.peakNits / 100
+			var directSrc [3]float64
+			for index, value := range rgb {
+				directSrc[index] = value * scale
+			}
+			directSRGB := jxrApplyColorMatrix(display.linearMatrix, directSrc)
+			for index, value := range directSRGB {
+				directSRGB[index] = colorClamp(value)
+			}
+			bt2020 := rgb
+			if display.toBT2020 != nil {
+				bt2020 = jxrApplyColorMatrix(*display.toBT2020, bt2020)
+			}
+			mappedBT2020 := jxrBT2446MethodACore(bt2020, display.peakNits)
+			mappedSRGB := jxrApplyColorMatrix(display.matrix, mappedBT2020)
+			t := math.Log2(display.peakNits / 100)
+			var srgb [3]float64
+			for index := range srgb {
+				srgb[index] = displayLinear(directSRGB[index]*(1-t) + mappedSRGB[index]*t)
+			}
+			return srgb[0], srgb[1], srgb[2]
+		}
+		if display.toBT2020 != nil {
+			rgb = jxrApplyColorMatrix(*display.toBT2020, rgb)
+		}
+		rgb = jxrBT2446MethodACore(rgb, display.peakNits)
+	} else if !constant {
+		signed := ycc || jxrHasSignedSamples(info)
+		for index, value := range rgb {
+			rgb[index] = jxrCICPInverseTransfer(value, display.transfer, signed)
+		}
+	}
+	var srgb [3]float64
+	for index, row := range display.matrix {
+		srgb[index] = displayLinear(row[0]*rgb[0] + row[1]*rgb[1] + row[2]*rgb[2])
+	}
+	return srgb[0], srgb[1], srgb[2]
+}
+
+// linearColor 执行CICP逆矩阵与传递函数线性化，输出未裁剪的D65线性scRGB，PQ与HLG相对100 cd/m²归一化
+// 入参: info 原生描述, samples 归一化原生样本, alpha 原透明度, unpremultiply 是否解除预乘
+// 返回: float64 线性红、绿、蓝scRGB分量
+func (display *jxrCICPColorDisplay) linearColor(info Info, samples []float64, alpha float64, unpremultiply bool) (float64, float64, float64) {
+	ycc := info.ColorSpace == ColorYCC
+	pureLinear := display.transfer == 8 && (display.matrixCode == 0 || info.Channels == 1) && !ycc
+	repremultiply := false
+	if info.Premultiplied {
+		if !pureLinear || unpremultiply {
+			if !(alpha > 0) || !geometryFinite(alpha) {
+				return 0, 0, 0
+			}
+			for index := range info.Channels {
+				samples[index] /= alpha
+			}
+			repremultiply = !unpremultiply
+		}
+	}
+	var rgb [3]float64
+	for index := range info.Channels {
+		rgb[index] = (samples[index] - display.offset[index]) * display.scale[index]
+	}
+	hdr := display.transfer == 16 || display.transfer == 18
+	if info.Channels == 1 && !hdr {
+		transfer := display.transfer
+		if transfer == jxrCICPDirectSRGB {
+			transfer = 13
+		}
+		value := jxrCICPInverseTransfer(rgb[0], transfer, jxrHasSignedSamples(info))
+		if repremultiply {
+			value *= alpha
+		}
+		return value, value, value
+	}
+	constant := display.matrixCode == 10 || display.matrixCode == 13
+	if ycc {
+		switch display.matrixCode {
+		case 0:
+			rgb = [3]float64{rgb[2], rgb[0], rgb[1]}
+		case 8, 16, 17:
+			rgb = display.ycgco.rgb(samples)
+		case 10, 13:
+			rgb = display.constant.linear(rgb, display.red, display.blue, display.transfer)
+		case 11:
+			rgb = jxrCICPSMPTE2085ToRGB(rgb)
+		case 14, 15:
+		default:
+			rgb = jxrCICPYCCToRGB(rgb, display.red, display.blue)
+		}
+	}
+	if hdr {
+		if info.Channels == 1 {
+			rgb[1], rgb[2] = rgb[0], rgb[0]
+		}
+		if !constant {
+			rgb = jxrBT2100Linear(rgb, display.transfer, display.matrixCode)
+		}
+		scale := 100.0
+		if display.transfer == 18 {
+			rgb = jxrHLGDisplayLight(rgb, display.hlgLuma, display.peakNits)
+			scale = display.peakNits / 100.0
+		}
+		for index := range rgb {
+			scaled := rgb[index] * scale
+			if !geometryFinite(scaled) || math.Abs(scaled) > jxrHDRMaxLinear {
+				scaled = math.Copysign(jxrHDRMaxLinear, rgb[index])
+			}
+			rgb[index] = scaled
+		}
+	} else if !constant {
+		transfer := display.transfer
+		if transfer == jxrCICPDirectSRGB {
+			transfer = 13
+		}
+		signed := ycc || jxrHasSignedSamples(info)
+		for index, value := range rgb {
+			rgb[index] = jxrCICPInverseTransfer(value, transfer, signed)
+		}
+	}
+	out := jxrApplyColorMatrix(display.linearMatrix, rgb)
+	if repremultiply {
+		for index := range out {
+			out[index] *= alpha
+		}
+	}
+	return out[0], out[1], out[2]
+}
+
+// rgb 执行YCgCo或YCgCo-R逆变换恢复非线性RGB并撤销RGB量化
+// 入参: samples 归一化的Y、Cg、Co码值
+// 返回: [3]float64 非线性RGB
+func (quant *jxrCICPYCgCo) rgb(samples []float64) [3]float64 {
+	y, cg, co := samples[0]*quant.yMax, samples[1]*quant.cMax, samples[2]*quant.cMax
+	var rgb [3]float64
+	if quant.lifted {
+		y, cg, co = math.Round(y), math.Round(cg)-quant.center, math.Round(co)-quant.center
+		t := y - math.Floor(cg/2)
+		b := min(quant.rgbMax, max(0, t-math.Floor(co/2)))
+		rgb = [3]float64{b + co, t + cg, b}
+	} else {
+		cg, co = cg-quant.center, co-quant.center
+		t := y - cg
+		rgb = [3]float64{t + co, y + cg, t - co}
+	}
+	for index, code := range rgb {
+		rgb[index] = (min(quant.rgbMax, max(0, code)) - quant.offset) * quant.scale
+	}
+	return rgb
+}
+
+// linear 从恒定亮度信号恢复线性RGB，绿色由线性亮度方程求得
+// 入参: signal 已撤销量化的亮度及色差, kr,kb 红蓝权重, transfer 已支持的H.273传递代码
+// 返回: [3]float64 线性RGB，PQ以10000 cd/m²参考显示光为单位，HLG为场景光
+func (constant *jxrCICPConstantLuminance) linear(signal [3]float64, kr, kb float64, transfer uint16) [3]float64 {
+	y, cb, cr := signal[0], signal[1], signal[2]
+	b, r := constant.bluePositive, constant.redPositive
+	if cb < 0 {
+		b = constant.blueNegative
+	}
+	if cr < 0 {
+		r = constant.redNegative
+	}
+	linear := [3]float64{y + r*cr, y, y + b*cb}
+	for i, value := range linear {
+		if transfer == 16 || transfer == 18 {
+			linear[i] = jxrHDRInverseTransfer(value, transfer)
+		} else {
+			linear[i] = jxrCICPInverseTransfer(value, transfer, true)
+		}
+	}
+	linear[1] = (linear[1] - kr*linear[0] - kb*linear[2]) / (1 - kr - kb)
+	return linear
 }

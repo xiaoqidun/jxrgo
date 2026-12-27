@@ -1161,9 +1161,7 @@ func makeJXREncodingPlanRetained(ctx context.Context, raster *Raster, opts *Enco
 		}
 		retained = nextRetained
 	}
-	if output.stream.maxBytes == 0 {
-		output.stream.maxBytes = 64 << 20
-	}
+	output.stream.maxBytes = resolveJXRMaxOutputBytes(output.stream.maxBytes, limits)
 	if retained > limits.MaxMemoryBytes {
 		return jxrStream{}, output, errJXREncodingPlanMemory
 	}
@@ -1374,30 +1372,64 @@ func jxrFloatSampleBound(raw uint32, mantissa, bias uint8) int64 {
 }
 
 // jxrVerifyFloatLosslessCapacity 在极端跨指数区间按宏块核验实际无损单精度像素是否超出三十二位变换与高通字长
-// 入参: ctx Context, raster 原生图像, base 首分量下标, count 需覆盖的分量数, isRGB 前三通道是否执行RGB正向色彩变换, scaled 是否启用预缩放, overlap 重叠滤波级别, mantissa 候选尾数位数, bias 候选无符号指数偏置
+// 入参: ctx 上下文, raster 原生图像, base 首分量下标, count 需覆盖的分量数, isRGB 前三通道是否执行RGB正向色彩变换, scaled 是否启用预缩放, overlap 重叠滤波级别, mantissa 候选尾数位数, bias 候选无符号指数偏置
 // 返回: error 无法无损容纳或取消错误
 func jxrVerifyFloatLosslessCapacity(ctx context.Context, raster *Raster, base, count int, isRGB, scaled bool, overlap Overlap, mantissa, bias uint8) error {
-	var comps [4]Component
+	var wordsStack [16][]uint32
+	var strideStack [16]int
+	var indexStack [16]int
+	chanWords := wordsStack[:]
+	chanStride := strideStack[:]
+	chanIndex := indexStack[:]
+	if count > len(chanWords) {
+		chanWords = make([][]uint32, count)
+		chanStride = make([]int, count)
+		chanIndex = make([]int, count)
+	} else {
+		chanWords = chanWords[:count]
+		chanStride = chanStride[:count]
+		chanIndex = chanIndex[:count]
+	}
+	w, h := 0, 0
 	for index := range count {
 		component, err := raster.component(base + index)
 		if err != nil {
 			return err
 		}
-		comps[index] = component
+		src := component.source
+		cw, ch := src.bounds.Dx(), src.bounds.Dy()
+		if index == 0 {
+			w, h = cw, ch
+		} else if cw != w || ch != h {
+			return fmt.Errorf("%w: JPEG XR float32 plane geometry mismatch", ErrInvalid)
+		}
+		stride := src.channels
+		if src.alpha {
+			stride++
+		}
+		chanWords[index] = src.words
+		chanStride[index] = stride
+		chanIndex[index] = component.index
 	}
-	src := comps[0].source
-	stride := src.channels
-	if src.alpha {
-		stride++
-	}
-	w, h := src.bounds.Dx(), src.bounds.Dy()
-	words := src.words
 	mbW, mbH := (w+15)/16, (h+15)/16
 	ovNum, ovDen := int64(1), int64(1)
 	if overlap == OverlapOne {
 		ovNum, ovDen = 5, 4
 	} else if overlap == OverlapTwo {
 		ovNum, ovDen = 3, 2
+	}
+	var sumsStack [16]int64
+	var maxAbsStack [16]int64
+	var valsStack [16]int64
+	sums, maxAbs, vals := sumsStack[:], maxAbsStack[:], valsStack[:]
+	if count > len(sums) {
+		sums = make([]int64, count)
+		maxAbs = make([]int64, count)
+		vals = make([]int64, count)
+	} else {
+		sums = sums[:count]
+		maxAbs = maxAbs[:count]
+		vals = vals[:count]
 	}
 	for my := range mbH {
 		if err := ctx.Err(); err != nil {
@@ -1409,17 +1441,16 @@ func jxrVerifyFloatLosslessCapacity(ctx context.Context, raster *Raster, base, c
 					return err
 				}
 			}
-			var sums [4]int64
-			var maxAbs [4]int64
+			clear(sums)
+			clear(maxAbs)
 			for dy := range 16 {
 				cy := min(my*16+dy, h-1)
-				rowOff := cy * w * stride
+				rowPix := cy * w
 				for dx := range 16 {
 					cx := min(mx*16+dx, w-1)
-					pixOff := rowOff + cx*stride
-					var vals [4]int64
+					pixIdx := rowPix + cx
 					for i := range count {
-						v, err := jxrFloatInputBits(words[pixOff+comps[i].index], 7, mantissa, bias, false)
+						v, err := jxrFloatInputBits(chanWords[i][pixIdx*chanStride[i]+chanIndex[i]], 7, mantissa, bias, false)
 						if err != nil {
 							return fmt.Errorf("%w: JPEG XR lossless float32 dynamic range", ErrUnsupported)
 						}
@@ -2532,8 +2563,8 @@ func writeEncoderOutput(ctx context.Context, w io.Writer, data []byte) error {
 	return ctx.Err()
 }
 
-// sameInterfaceTarget 比较两个Interface值是否指向同一底层对象，不可比较类型安全返回false
-// 入参: a, b Interface值
+// sameInterfaceTarget 比较两个接口值是否指向同一底层对象，不可比较类型安全返回false
+// 入参: a, b 接口值
 // 返回: bool 是否为同一对象
 func sameInterfaceTarget(a, b any) (same bool) {
 	defer func() {
@@ -2629,60 +2660,6 @@ func encodeJXRForwardPasses(ctx context.Context, w io.Writer, plan *jxrForwardPl
 	return encode(&forward)
 }
 
-// Write 累加本次虚拟写入范围，不分配输出缓冲或忽略有符号地址溢出
-// 入参: data 当前头部、包或回填字节
-// 返回: int 计入长度, error 地址错误
-func (w *jxrCountingSeeker) Write(data []byte) (int, error) {
-	if w.position < 0 || int64(len(data)) > math.MaxInt64-w.position {
-		return 0, fmt.Errorf("%w: sequential count address", ErrLimit)
-	}
-	w.position += int64(len(data))
-	w.length = max(w.length, w.position)
-	return len(data), nil
-}
-
-// Seek 模拟已经写入范围内的索引回填，不允许创建空洞或无效位置
-// 入参: offset 位移, whence 定位基准
-// 返回: int64 新位置, error 定位错误
-func (w *jxrCountingSeeker) Seek(offset int64, whence int) (int64, error) {
-	base := int64(0)
-	switch whence {
-	case io.SeekStart:
-	case io.SeekCurrent:
-		base = w.position
-	case io.SeekEnd:
-		base = w.length
-	default:
-		return 0, fmt.Errorf("%w: sequential count seek origin", ErrInvalid)
-	}
-	if offset < -base || offset > w.length-base {
-		return 0, fmt.Errorf("%w: sequential count seek range", ErrInvalid)
-	}
-	w.position = base + offset
-	return w.position, nil
-}
-
-// Write 原样转发顺序写入并仅累计合法的实际写入量，协议错误仍交由共用写入检查传播
-// 入参: data 当前输出字节
-// 返回: int 实际写入量, error 原始写入错误
-func (w *jxrForwardWriter) Write(data []byte) (int, error) {
-	count, err := w.writer.Write(data)
-	if count >= 0 && count <= len(data) {
-		w.position += int64(count)
-	}
-	return count, err
-}
-
-// Seek 只允许查询当前位置，任何需要回退或跳过的生产路径都属于非定位输出能力错误
-// 入参: offset 须为零, whence 须为SeekCurrent
-// 返回: int64 当前位置, error 不支持的定位请求
-func (w *jxrForwardWriter) Seek(offset int64, whence int) (int64, error) {
-	if offset != 0 || whence != io.SeekCurrent {
-		return 0, fmt.Errorf("%w: sequential output cannot seek", ErrUnsupported)
-	}
-	return w.position, nil
-}
-
 // jxrSyncRasterChroma 当原生子采样图像显式指定色度相位时构造浅拷贝视图以匹配编码平面声明，不修改调用方元数据
 // 入参: raster 原始图像, s 已规划的编码码流头部
 // 返回: *Raster 原始图像或同步相位后的浅拷贝视图
@@ -2715,10 +2692,7 @@ func encodeUncompressedJXR(ctx context.Context, raster *Raster, options EncodeOp
 		return nil, err
 	}
 	limits := options.Limits.normalized()
-	maxBytes := options.MaxOutputBytes
-	if maxBytes == 0 {
-		maxBytes = 64 << 20
-	}
+	maxBytes := resolveJXRMaxOutputBytes(options.MaxOutputBytes, limits)
 	rasterWork, err := jxrRasterWork(raster, limits.MaxMemoryBytes)
 	if err != nil {
 		return nil, err
@@ -2863,4 +2837,58 @@ func jxrPackUncompressedImage(ctx context.Context, raster *Raster, layout *jxrUn
 		}
 	}
 	return mainData, alphaData, ctx.Err()
+}
+
+// Write 累加本次虚拟写入范围，不分配输出缓冲或忽略有符号地址溢出
+// 入参: data 当前头部、包或回填字节
+// 返回: int 计入长度, error 地址错误
+func (w *jxrCountingSeeker) Write(data []byte) (int, error) {
+	if w.position < 0 || int64(len(data)) > math.MaxInt64-w.position {
+		return 0, fmt.Errorf("%w: sequential count address", ErrLimit)
+	}
+	w.position += int64(len(data))
+	w.length = max(w.length, w.position)
+	return len(data), nil
+}
+
+// Seek 模拟已经写入范围内的索引回填，不允许创建空洞或无效位置
+// 入参: offset 位移, whence 定位基准
+// 返回: int64 新位置, error 定位错误
+func (w *jxrCountingSeeker) Seek(offset int64, whence int) (int64, error) {
+	base := int64(0)
+	switch whence {
+	case io.SeekStart:
+	case io.SeekCurrent:
+		base = w.position
+	case io.SeekEnd:
+		base = w.length
+	default:
+		return 0, fmt.Errorf("%w: sequential count seek origin", ErrInvalid)
+	}
+	if offset < -base || offset > w.length-base {
+		return 0, fmt.Errorf("%w: sequential count seek range", ErrInvalid)
+	}
+	w.position = base + offset
+	return w.position, nil
+}
+
+// Write 原样转发顺序写入并仅累计合法的实际写入量，协议错误仍交由共用写入检查传播
+// 入参: data 当前输出字节
+// 返回: int 实际写入量, error 原始写入错误
+func (w *jxrForwardWriter) Write(data []byte) (int, error) {
+	count, err := w.writer.Write(data)
+	if count >= 0 && count <= len(data) {
+		w.position += int64(count)
+	}
+	return count, err
+}
+
+// Seek 只允许查询当前位置，任何需要回退或跳过的生产路径都属于非定位输出能力错误
+// 入参: offset 须为零, whence 须为SeekCurrent
+// 返回: int64 当前位置, error 不支持的定位请求
+func (w *jxrForwardWriter) Seek(offset int64, whence int) (int64, error) {
+	if offset != 0 || whence != io.SeekCurrent {
+		return 0, fmt.Errorf("%w: sequential output cannot seek", ErrUnsupported)
+	}
+	return w.position, nil
 }

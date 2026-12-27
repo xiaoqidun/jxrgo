@@ -479,121 +479,6 @@ func jxrTileCoderSlots(workers, maxBatch int, tileMax, packetLimit uint64) int {
 	return min(resolveJXRWorkers(workers, maxBatch), 1+int(min(extra, uint64(maxBatch-1))))
 }
 
-// init 为单块编码工作槽预分配最大局部样本、双平面变换缓冲、高通临时宏块与频带包写入器
-// 入参: ctx 已规范化Context, codedInfo 当前码流原生描述, streamPlan 预规划最大工作区, source 全局编码头, options 输出选项, packetMaxBytes 初始包字节上限, budget 单槽写预算指针（nil时绑定自身budget字段）
-// 返回: error 分配、预算或取消错误
-func (c *jxrTileCoder) init(ctx context.Context, codedInfo Info, streamPlan *jxrHardTileStreamPlan, source *jxrStream, options *jxrStreamOutput, packetMaxBytes uint64, budget *jxrWriteBudget) error {
-	targetBudget := budget
-	if targetBudget == nil {
-		targetBudget = &c.budget
-	}
-	c.output = jxrTileOutput{exact: options.exact, validated: true, maxMemory: options.maxMemory}
-	for band := range streamPlan.bands {
-		c.packets[band] = newJXRBitWriter(ctx, packetMaxBytes, targetBudget.limit)
-		c.packets[band].budget = targetBudget
-		if c.packets[band].err != nil {
-			return c.packets[band].err
-		}
-		c.output.packet[band] = &c.packets[band]
-	}
-	for index, plane := range [2]*jxrPlane{&source.primary, source.alpha} {
-		if plane != nil {
-			c.output.macro[index].high = make([]int64, plane.channels*256)
-		}
-	}
-	local, err := resizeJXRHardTile(ctx, codedInfo, streamPlan.largest, streamPlan.largest.rawWork, nil)
-	if err != nil {
-		return err
-	}
-	available := streamPlan.tileMax - streamPlan.largest.rawWork
-	allocated := uint64(0)
-	for index, plane := range [2]*jxrPlane{&streamPlan.template.primary, streamPlan.template.alpha} {
-		if plane != nil {
-			c.planes[index], err = newJXRTransformPlane(ctx, &streamPlan.template.header, plane, available-allocated)
-			if err != nil {
-				c.release()
-				return err
-			}
-			allocated += uint64(cap(c.planes[index].low)+cap(c.planes[index].high))*4 + uint64(cap(c.planes[index].info))*6
-		}
-	}
-	c.local = local
-	return nil
-}
-
-// release 归还单块编码工作槽持有的池化正变换系数缓冲并清理引用
-func (c *jxrTileCoder) release() {
-	for index := range c.planes {
-		if c.planes[index] != nil {
-			c.planes[index].release()
-			c.planes[index] = nil
-		}
-	}
-}
-
-// encodeLocal 在当前槽位已装载local样本前提下执行正变换与熵编码，结果写入本槽位独占的packets缓冲
-// 入参: ctx 已规范化Context, source 只读全局编码头, options 码流输出选项, streamPlan 预规划最大工作区, tile 编码分块序号, plan 分块窗口计划, packetMaxBytes 本块允许最大输出字节数
-// 返回: error 正变换、预算、精度、取消或编码错误
-func (c *jxrTileCoder) encodeLocal(ctx context.Context, source *jxrStream, options *jxrStreamOutput, streamPlan *jxrHardTileStreamPlan, tile int, plan *jxrHardTileInput, packetMaxBytes uint64) error {
-	frame := *source
-	var horizontal, vertical [4]uint32
-	var offset [36]uint64
-	window, localTile := jxrBuildTileFrame(&frame, source.header.frequency, streamPlan.bands, plan, &horizontal, &vertical, &offset)
-	selected := *options
-	selected.workers = 1
-	setting := &options.tiles[0]
-	if len(options.tiles) != 1 {
-		selected.tiles = options.tiles[tile : tile+1 : tile+1]
-		setting = &options.tiles[tile]
-	}
-	c.output.quant, c.output.trim = setting.quant, setting.trim
-	noCancel := ctx == context.Background() || ctx == context.TODO()
-	for band := range streamPlan.bands {
-		packet := &c.packets[band]
-		clear(packet.data)
-		packet.data, packet.bit, packet.maxBytes, packet.ctx = packet.data[:0], 0, packetMaxBytes, ctx
-		packet.noCancel, packet.checks, packet.err, packet.maxBytesExceeded = noCancel, 0, nil, false
-	}
-	available := streamPlan.tileMax - streamPlan.largest.rawWork
-	state, err := forwardJXRNativeWindowStorage(ctx, c.local, &frame, &selected, available, &c.planes, window)
-	if err != nil {
-		return err
-	}
-	working, ok := jxrWorkTotal(options.maxMemory, state.outputWork(&frame), jxrHardTileReserve, c.output.packet[0].budget.limit)
-	if !ok {
-		required := jxrSaturatedAdd(state.outputWork(&frame), jxrSaturatedAdd(jxrHardTileReserve, c.output.packet[0].budget.limit))
-		return &LimitError{Resource: "local tile output memory", Limit: options.maxMemory, Required: required}
-	}
-	c.output.maxMemory = working
-	_, err = state.writeTile(ctx, &frame, localTile, &c.output)
-	return err
-}
-
-// resetPackets 释放本槽位包写入器持有的字节容量并归还共享写缓冲预算
-// 入参: bands 有效频带数
-func (c *jxrTileCoder) resetPackets(bands int) {
-	for band := range bands {
-		c.packets[band].reset()
-	}
-}
-
-// setPacketLimit 更新本槽位包写入器与独立预算的内存上限
-// 入参: bands 有效频带数, limit 新包内存上限
-func (c *jxrTileCoder) setPacketLimit(bands int, limit uint64) {
-	c.budget.limit = limit
-	for band := range bands {
-		c.packets[band].maxMemory = limit
-	}
-}
-
-// unbindContext 清除本槽位包写入器持有的Context引用
-// 入参: bands 有效频带数
-func (c *jxrTileCoder) unbindContext(bands int) {
-	for band := range bands {
-		c.packets[band].ctx = nil
-	}
-}
-
 // encodeJXRHardTileSourceTo 共用完整原图与逐块提供器的局部变换，预算充足时按同分块行多列并发正变换与熵编码并按序提交
 // 入参: ctx Context, w 可定位输出, info 完整原生元数据, source 完整编码头, options 除源元数据外的工作上限, concurrentLoad 装载器是否支持多槽只读并发调用, load 当前分块装载器
 // 返回: error 预检、样本提供、变换、编码、取消或I/O错误
@@ -966,35 +851,6 @@ func encodeJXRRows(ctx context.Context, w io.WriteSeeker, info Info, read Raster
 	return encodeJXRCodestreamTileInput(ctx, w, info, source.load, &settings, true)
 }
 
-// load 将逐块需要的显示窗口从行环形缓存投影到目标，源回调只按递增行号读取一次
-// 入参: ctx Context, region 已校验的完整图像显示窗口, target 当前局部原生图像
-// 返回: error 资源、顺序、源或取消错误
-func (source *jxrRowInput) load(ctx context.Context, region image.Rectangle, target *Raster) error {
-	if source.cache == nil {
-		cache, err := newRasterContext(ctx, source.info, Limits{MaxPixels: uint64(source.info.Bounds.Dx()) * uint64(source.info.Bounds.Dy()), MaxMemoryBytes: source.maxWork})
-		if err != nil {
-			return err
-		}
-		source.cache = cache
-		source.row.info = source.info
-		source.row.info.Components = cloneComponentInfo(source.info.Components)
-		source.row.planes = make([]imageComponents, len(source.info.Components))
-	}
-	capacity := source.cache.Bounds().Dy()
-	if region.Min.Y < max(0, source.next-capacity) || region.Max.Y > source.height || region.Dy() > capacity {
-		return fmt.Errorf("%w: row cache window order", ErrInvalid)
-	}
-	for source.next < region.Max.Y {
-		if err := source.readNext(ctx); err != nil {
-			return err
-		}
-	}
-	if region.Min.Y < max(0, source.next-capacity) {
-		return fmt.Errorf("%w: row cache overwritten window", ErrInvalid)
-	}
-	return jxrProjectRingRegion(ctx, source.cache, target, region)
-}
-
 // jxrRingHeight 计算单遍流式行编码所需的有界环形行缓存高度，转置方向按实际最大列块宽度对齐并按软重叠追加邻域行
 // 入参: info 已规范化原生描述, color 输出像素颜色编码, settings 已解析编码选项
 // 返回: int 环形缓存高度, error 方向冲突错误
@@ -1091,25 +947,6 @@ func jxrProjectRingRegion(ctx context.Context, ring, target *Raster, region imag
 		}
 	}
 	return ctx.Err()
-}
-
-// readNext 将下一条原生行带直接填入环形存储，清零行视图且不为每行分配样本
-// 入参: ctx Context
-// 返回: error 源、顺序或取消错误
-func (source *jxrRowInput) readNext(ctx context.Context) error {
-	if err := ctx.Err(); err != nil {
-		return err
-	}
-	height := min(source.step, source.height-source.next)
-	view := jxrBindRingRowView(source.cache, &source.row, &source.view, source.next, height)
-	if err := source.read(ctx, source.next, view); err != nil {
-		return err
-	}
-	if err := ctx.Err(); err != nil {
-		return err
-	}
-	source.next += height
-	return nil
 }
 
 // EncodeTiles 从有界逐块样本源按Format写入JXR文件或独立码流，自动适配可定位输出与顺序输出
@@ -1475,10 +1312,7 @@ func encodeJXRRowsUncompressedPreparedAt(ctx context.Context, w io.WriteSeeker, 
 	if retained >= limits.MaxMemoryBytes {
 		return 0, 0, &LimitError{Resource: "max memory bytes", Limit: limits.MaxMemoryBytes, Required: jxrSaturatedAdd(retained, 1), Detail: "uncompressed row retained metadata"}
 	}
-	maxBytes := settings.MaxOutputBytes
-	if maxBytes == 0 {
-		maxBytes = 64 << 20
-	}
+	maxBytes := resolveJXRMaxOutputBytes(settings.MaxOutputBytes, limits)
 	delta := start - 8
 	maxBytes = min(maxBytes, uint64(math.MaxUint32)-delta)
 	prefix, err := prepareJXRUncompressedPrefix(ctx, info, settings, maxBytes, limits.MaxMemoryBytes-retained)
@@ -1809,4 +1643,167 @@ func jxrScatterUncompressedRowTransposed(ctx context.Context, info Info, rowPlan
 		}
 	}
 	return ctx.Err()
+}
+
+// init 为单块编码工作槽预分配最大局部样本、双平面变换缓冲、高通临时宏块与频带包写入器
+// 入参: ctx 已规范化Context, codedInfo 当前码流原生描述, streamPlan 预规划最大工作区, source 全局编码头, options 输出选项, packetMaxBytes 初始包字节上限, budget 单槽写预算指针（nil时绑定自身budget字段）
+// 返回: error 分配、预算或取消错误
+func (c *jxrTileCoder) init(ctx context.Context, codedInfo Info, streamPlan *jxrHardTileStreamPlan, source *jxrStream, options *jxrStreamOutput, packetMaxBytes uint64, budget *jxrWriteBudget) error {
+	targetBudget := budget
+	if targetBudget == nil {
+		targetBudget = &c.budget
+	}
+	c.output = jxrTileOutput{exact: options.exact, validated: true, maxMemory: options.maxMemory}
+	for band := range streamPlan.bands {
+		c.packets[band] = newJXRBitWriter(ctx, packetMaxBytes, targetBudget.limit)
+		c.packets[band].budget = targetBudget
+		if c.packets[band].err != nil {
+			return c.packets[band].err
+		}
+		c.output.packet[band] = &c.packets[band]
+	}
+	for index, plane := range [2]*jxrPlane{&source.primary, source.alpha} {
+		if plane != nil {
+			c.output.macro[index].high = make([]int64, plane.channels*256)
+		}
+	}
+	local, err := resizeJXRHardTile(ctx, codedInfo, streamPlan.largest, streamPlan.largest.rawWork, nil)
+	if err != nil {
+		return err
+	}
+	available := streamPlan.tileMax - streamPlan.largest.rawWork
+	allocated := uint64(0)
+	for index, plane := range [2]*jxrPlane{&streamPlan.template.primary, streamPlan.template.alpha} {
+		if plane != nil {
+			c.planes[index], err = newJXRTransformPlane(ctx, &streamPlan.template.header, plane, available-allocated)
+			if err != nil {
+				c.release()
+				return err
+			}
+			allocated += uint64(cap(c.planes[index].low)+cap(c.planes[index].high))*4 + uint64(cap(c.planes[index].info))*6
+		}
+	}
+	c.local = local
+	return nil
+}
+
+// release 归还单块编码工作槽持有的池化正变换系数缓冲并清理引用
+func (c *jxrTileCoder) release() {
+	for index := range c.planes {
+		if c.planes[index] != nil {
+			c.planes[index].release()
+			c.planes[index] = nil
+		}
+	}
+}
+
+// encodeLocal 在当前槽位已装载local样本前提下执行正变换与熵编码，结果写入本槽位独占的packets缓冲
+// 入参: ctx 已规范化Context, source 只读全局编码头, options 码流输出选项, streamPlan 预规划最大工作区, tile 编码分块序号, plan 分块窗口计划, packetMaxBytes 本块允许最大输出字节数
+// 返回: error 正变换、预算、精度、取消或编码错误
+func (c *jxrTileCoder) encodeLocal(ctx context.Context, source *jxrStream, options *jxrStreamOutput, streamPlan *jxrHardTileStreamPlan, tile int, plan *jxrHardTileInput, packetMaxBytes uint64) error {
+	frame := *source
+	var horizontal, vertical [4]uint32
+	var offset [36]uint64
+	window, localTile := jxrBuildTileFrame(&frame, source.header.frequency, streamPlan.bands, plan, &horizontal, &vertical, &offset)
+	selected := *options
+	selected.workers = 1
+	setting := &options.tiles[0]
+	if len(options.tiles) != 1 {
+		selected.tiles = options.tiles[tile : tile+1 : tile+1]
+		setting = &options.tiles[tile]
+	}
+	c.output.quant, c.output.trim = setting.quant, setting.trim
+	noCancel := ctx == context.Background() || ctx == context.TODO()
+	for band := range streamPlan.bands {
+		packet := &c.packets[band]
+		clear(packet.data)
+		packet.data, packet.bit, packet.maxBytes, packet.ctx = packet.data[:0], 0, packetMaxBytes, ctx
+		packet.noCancel, packet.checks, packet.err, packet.maxBytesExceeded = noCancel, 0, nil, false
+	}
+	available := streamPlan.tileMax - streamPlan.largest.rawWork
+	state, err := forwardJXRNativeWindowStorage(ctx, c.local, &frame, &selected, available, &c.planes, window)
+	if err != nil {
+		return err
+	}
+	working, ok := jxrWorkTotal(options.maxMemory, state.outputWork(&frame), jxrHardTileReserve, c.output.packet[0].budget.limit)
+	if !ok {
+		required := jxrSaturatedAdd(state.outputWork(&frame), jxrSaturatedAdd(jxrHardTileReserve, c.output.packet[0].budget.limit))
+		return &LimitError{Resource: "local tile output memory", Limit: options.maxMemory, Required: required}
+	}
+	c.output.maxMemory = working
+	_, err = state.writeTile(ctx, &frame, localTile, &c.output)
+	return err
+}
+
+// resetPackets 释放本槽位包写入器持有的字节容量并归还共享写缓冲预算
+// 入参: bands 有效频带数
+func (c *jxrTileCoder) resetPackets(bands int) {
+	for band := range bands {
+		c.packets[band].reset()
+	}
+}
+
+// setPacketLimit 更新本槽位包写入器与独立预算的内存上限
+// 入参: bands 有效频带数, limit 新包内存上限
+func (c *jxrTileCoder) setPacketLimit(bands int, limit uint64) {
+	c.budget.limit = limit
+	for band := range bands {
+		c.packets[band].maxMemory = limit
+	}
+}
+
+// unbindContext 清除本槽位包写入器持有的Context引用
+// 入参: bands 有效频带数
+func (c *jxrTileCoder) unbindContext(bands int) {
+	for band := range bands {
+		c.packets[band].ctx = nil
+	}
+}
+
+// load 将逐块需要的显示窗口从行环形缓存投影到目标，源回调只按递增行号读取一次
+// 入参: ctx Context, region 已校验的完整图像显示窗口, target 当前局部原生图像
+// 返回: error 资源、顺序、源或取消错误
+func (source *jxrRowInput) load(ctx context.Context, region image.Rectangle, target *Raster) error {
+	if source.cache == nil {
+		cache, err := newRasterContext(ctx, source.info, Limits{MaxPixels: uint64(source.info.Bounds.Dx()) * uint64(source.info.Bounds.Dy()), MaxMemoryBytes: source.maxWork})
+		if err != nil {
+			return err
+		}
+		source.cache = cache
+		source.row.info = source.info
+		source.row.info.Components = cloneComponentInfo(source.info.Components)
+		source.row.planes = make([]imageComponents, len(source.info.Components))
+	}
+	capacity := source.cache.Bounds().Dy()
+	if region.Min.Y < max(0, source.next-capacity) || region.Max.Y > source.height || region.Dy() > capacity {
+		return fmt.Errorf("%w: row cache window order", ErrInvalid)
+	}
+	for source.next < region.Max.Y {
+		if err := source.readNext(ctx); err != nil {
+			return err
+		}
+	}
+	if region.Min.Y < max(0, source.next-capacity) {
+		return fmt.Errorf("%w: row cache overwritten window", ErrInvalid)
+	}
+	return jxrProjectRingRegion(ctx, source.cache, target, region)
+}
+
+// readNext 将下一条原生行带直接填入环形存储，清零行视图且不为每行分配样本
+// 入参: ctx Context
+// 返回: error 源、顺序或取消错误
+func (source *jxrRowInput) readNext(ctx context.Context) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	height := min(source.step, source.height-source.next)
+	view := jxrBindRingRowView(source.cache, &source.row, &source.view, source.next, height)
+	if err := source.read(ctx, source.next, view); err != nil {
+		return err
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	source.next += height
+	return nil
 }

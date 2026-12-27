@@ -53,6 +53,91 @@ type jxrCallbackError struct {
 	err error
 }
 
+// wrapJXRError 将公开入口返回的哨兵错误统一包装为指针结构化错误，并保留取消、关闭与I/O语义
+// 入参: op 公开操作名, err 待归一化错误
+// 返回: error 归一化后的错误
+func wrapJXRError(op string, err error) error {
+	if err == nil {
+		return nil
+	}
+	var cbErr jxrCallbackError
+	if errors.As(err, &cbErr) {
+		return cbErr.err
+	}
+	var formatErr *FormatError
+	if errors.As(err, &formatErr) {
+		return err
+	}
+	var unsupportedErr *UnsupportedError
+	if errors.As(err, &unsupportedErr) {
+		return err
+	}
+	var limitErr *LimitError
+	if errors.As(err, &limitErr) {
+		return err
+	}
+	if errors.Is(err, ErrClosed) || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+		return err
+	}
+	if errors.Is(err, ErrLimit) {
+		detail := jxrErrorDetail(err, ErrLimit)
+		if detail == "" {
+			return &LimitError{Resource: op, err: err}
+		}
+		return &LimitError{Resource: detail, Detail: op, err: err}
+	}
+	if errors.Is(err, ErrUnsupported) {
+		return &UnsupportedError{Op: op, Detail: jxrErrorDetail(err, ErrUnsupported), err: err}
+	}
+	if errors.Is(err, ErrInvalid) {
+		return &FormatError{Op: op, Detail: jxrErrorDetail(err, ErrInvalid), err: err}
+	}
+	return err
+}
+
+// jxrSaturatedAdd 计算两个无符号整数的和并在溢出时饱和为最大值
+// 入参: a, b 无符号加数
+// 返回: uint64 饱和求和结果
+func jxrSaturatedAdd(a, b uint64) uint64 {
+	if a > ^uint64(0)-b {
+		return ^uint64(0)
+	}
+	return a + b
+}
+
+// jxrSaturatedMul 计算两个无符号整数的积并在溢出时饱和为最大值
+// 入参: a, b 无符号乘数
+// 返回: uint64 饱和求积结果
+func jxrSaturatedMul(a, b uint64) uint64 {
+	if a == 0 || b == 0 {
+		return 0
+	}
+	if a > ^uint64(0)/b {
+		return ^uint64(0)
+	}
+	return a * b
+}
+
+// isJXRMaxOutputBytesError 判断错误是否为输出字节上限超限
+// 入参: err 待判断错误
+// 返回: bool 是否由输出字节上限触发
+func isJXRMaxOutputBytesError(err error) bool {
+	var limitErr *LimitError
+	return errors.As(err, &limitErr) && limitErr.Resource == "max output bytes"
+}
+
+// jxrErrorDetail 从已包装哨兵的错误文本中剥离重复的哨兵前缀
+// 入参: err 原始错误, sentinel 匹配的哨兵错误
+// 返回: string 精简后的原因描述
+func jxrErrorDetail(err, sentinel error) string {
+	msg := err.Error()
+	prefix := sentinel.Error()
+	if msg == prefix {
+		return ""
+	}
+	return strings.TrimPrefix(msg, prefix+": ")
+}
+
 // Error 返回外部回调原始错误的描述
 // 返回: string 原始错误描述
 func (e jxrCallbackError) Error() string {
@@ -165,89 +250,4 @@ func (e *LimitError) Unwrap() error {
 		return e.err
 	}
 	return ErrLimit
-}
-
-// wrapJXRError 将公开入口返回的哨兵错误统一包装为指针结构化错误，并保留取消、关闭与I/O语义
-// 入参: op 公开操作名, err 待归一化错误
-// 返回: error 归一化后的错误
-func wrapJXRError(op string, err error) error {
-	if err == nil {
-		return nil
-	}
-	var cbErr jxrCallbackError
-	if errors.As(err, &cbErr) {
-		return cbErr.err
-	}
-	var formatErr *FormatError
-	if errors.As(err, &formatErr) {
-		return err
-	}
-	var unsupportedErr *UnsupportedError
-	if errors.As(err, &unsupportedErr) {
-		return err
-	}
-	var limitErr *LimitError
-	if errors.As(err, &limitErr) {
-		return err
-	}
-	if errors.Is(err, ErrClosed) || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
-		return err
-	}
-	if errors.Is(err, ErrLimit) {
-		detail := jxrErrorDetail(err, ErrLimit)
-		if detail == "" {
-			return &LimitError{Resource: op, err: err}
-		}
-		return &LimitError{Resource: detail, Detail: op, err: err}
-	}
-	if errors.Is(err, ErrUnsupported) {
-		return &UnsupportedError{Op: op, Detail: jxrErrorDetail(err, ErrUnsupported), err: err}
-	}
-	if errors.Is(err, ErrInvalid) {
-		return &FormatError{Op: op, Detail: jxrErrorDetail(err, ErrInvalid), err: err}
-	}
-	return err
-}
-
-// jxrSaturatedAdd 计算两个无符号整数的和并在溢出时饱和为最大值
-// 入参: a, b 无符号加数
-// 返回: uint64 饱和求和结果
-func jxrSaturatedAdd(a, b uint64) uint64 {
-	if a > ^uint64(0)-b {
-		return ^uint64(0)
-	}
-	return a + b
-}
-
-// jxrSaturatedMul 计算两个无符号整数的积并在溢出时饱和为最大值
-// 入参: a, b 无符号乘数
-// 返回: uint64 饱和求积结果
-func jxrSaturatedMul(a, b uint64) uint64 {
-	if a == 0 || b == 0 {
-		return 0
-	}
-	if a > ^uint64(0)/b {
-		return ^uint64(0)
-	}
-	return a * b
-}
-
-// isJXRMaxOutputBytesError 判断错误是否为输出字节上限超限
-// 入参: err 待判断错误
-// 返回: bool 是否由输出字节上限触发
-func isJXRMaxOutputBytesError(err error) bool {
-	var limitErr *LimitError
-	return errors.As(err, &limitErr) && limitErr.Resource == "max output bytes"
-}
-
-// jxrErrorDetail 从已包装哨兵的错误文本中剥离重复的哨兵前缀
-// 入参: err 原始错误, sentinel 匹配的哨兵错误
-// 返回: string 精简后的原因描述
-func jxrErrorDetail(err, sentinel error) string {
-	msg := err.Error()
-	prefix := sentinel.Error()
-	if msg == prefix {
-		return ""
-	}
-	return strings.TrimPrefix(msg, prefix+": ")
 }

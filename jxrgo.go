@@ -33,10 +33,11 @@ const (
 	FormatCodestream
 )
 
-// rasterMaxWork与rasterMaxComponents保存默认最大工作内存上限与最大颜色分量数
+// rasterMaxWork、defaultMaxOutputBytes与rasterMaxComponents保存默认最大工作内存、默认最大输出字节及最大颜色分量数
 const (
-	rasterMaxWork       = 1 << 27
-	rasterMaxComponents = (1 << 12) + 15
+	rasterMaxWork         = 1 << 30
+	defaultMaxOutputBytes = rasterMaxWork
+	rasterMaxComponents   = (1 << 12) + 15
 )
 
 const (
@@ -178,8 +179,8 @@ var ErrUnsupported = errors.New("unsupported image feature")
 // ErrLimit 表示输入、输出、像素或工作内存超过资源或表示容量上限
 var ErrLimit = errors.New("image resource limit exceeded")
 
-// ErrClosed 表示解码器已经关闭
-var ErrClosed = errors.New("decoder is closed")
+// ErrClosed 表示解码器或编码器已经关闭
+var ErrClosed = errors.New("codec is closed")
 
 // jxrSRGB8Threshold 保存二十位定点线性光到八位sRGB码值的单调递增临界阈值表
 var jxrSRGB8Threshold = func() [256]uint32 {
@@ -275,7 +276,7 @@ type ImageDescription struct {
 // Quality取0保持默认无损或显式Quantization，取1至100且未手动指定Quantization时自动映射标准T.832量化参数；Resolution非nil时优先于源Info写入0xBC82/0xBC83
 // PreserveYCbCr为真时Encode与EncodeContext对边界对齐的4:4:4/4:2:2/4:2:0标准YCbCr保留原生YCC分量；Profiles、ICCProfile、ColorHint、ColorEncoding、EXIF、GPS、XMP、IPTC与Description非空时优先于源Info写入容器
 // Uncompressed启用0xBC03无压缩容器模式，Window指定编码窗口边距，ChromaCenteringX与ChromaCenteringY指定色度采样相位（0至4或7）
-// Scratch提供可选顺序流临时暂存，须支持从零点随机定位读写并可跨当前末尾定位扩展；Workers零值自动，MaxOutputBytes零值采用64MiB
+// Scratch提供可选顺序流临时暂存，须支持从零点随机定位读写并可跨当前末尾定位扩展；Workers零值自动，MaxOutputBytes零值默认对齐工作内存上限（至少1GiB）
 type EncodeOptions struct {
 	Format                   Format
 	Layout                   Layout
@@ -479,10 +480,20 @@ type imageComponents struct {
 	words    []uint32
 }
 
-// DefaultLimits 返回默认输入、像素及工作内存上限
+// DefaultLimits 返回默认输入、像素及工作内存上限（256MiB输入、134MP像素、1GiB工作内存）
 // 返回: Limits 资源上限
 func DefaultLimits() Limits {
-	return Limits{MaxInputBytes: 64 << 20, MaxPixels: 1 << 24, MaxMemoryBytes: rasterMaxWork}
+	return Limits{MaxInputBytes: 256 << 20, MaxPixels: 1 << 27, MaxMemoryBytes: rasterMaxWork}
+}
+
+// resolveJXRMaxOutputBytes 归一化编码输出字节上限，零值默认对齐工作内存上限（至少1GiB）
+// 入参: maxOutputBytes 调用方指定的最大输出字节数，零值使用默认上限, limits 资源限制配置
+// 返回: uint64 生效的最大输出字节数
+func resolveJXRMaxOutputBytes(maxOutputBytes uint64, limits Limits) uint64 {
+	if maxOutputBytes != 0 {
+		return maxOutputBytes
+	}
+	return max(defaultMaxOutputBytes, limits.normalized().MaxMemoryBytes)
 }
 
 // NewDecoderBytes 零拷贝直读只读字节切片并检查容器文件或独立码流的头部，不复制输入也不重建像素
@@ -553,15 +564,6 @@ func newDecoderBytesResolved(ctx context.Context, data []byte, resolved DecodeOp
 	}
 	parser.emitWarnings()
 	return decoder, nil
-}
-
-// Info 返回图像信息副本，不共享容器元数据、描述标签、颜色声明及分量网格切片
-// 返回: Info 图像信息
-func (r *Raster) Info() Info {
-	if r == nil {
-		return Info{}
-	}
-	return cloneInfo(r.info)
 }
 
 // cloneBytes 按精确容量复制可选字节切片，空切片统一返回nil
@@ -649,6 +651,775 @@ func cloneComponentInfo(components []ComponentInfo) []ComponentInfo {
 	result := make([]ComponentInfo, len(components))
 	copy(result, components)
 	return result
+}
+
+// jxrNRGBAByte 按源位深将八位或十六位无符号样本转为八位显示字节
+// 入参: v 原始无符号样本, scale16 是否为十六位输入
+// 返回: byte 八位显示字节
+func jxrNRGBAByte(v uint16, scale16 bool) byte {
+	if scale16 {
+		return jxrScale16To8(v)
+	}
+	return byte(v)
+}
+
+// jxrWriteNRGBAGrayAlpha 将单行含透明度灰度样本展开并按需解预乘写入八位NRGBA缓冲
+// 入参: g,a 灰度与透明度样本切片, step 样本步长, width 行宽, premul 是否预乘, scale16 是否为十六位输入, dst 目标字节切片
+func jxrWriteNRGBAGrayAlpha(g, a []uint16, step, width int, premul, scale16 bool, dst []byte) {
+	for x := range width {
+		si, di := x*step, x*4
+		v, av := g[si], a[si]
+		if premul {
+			if av == 0 {
+				dst[di], dst[di+1], dst[di+2], dst[di+3] = 0, 0, 0, 0
+				continue
+			}
+			b := jxrUnpremultiplyByte(v, av)
+			dst[di], dst[di+1], dst[di+2], dst[di+3] = b, b, b, jxrNRGBAByte(av, scale16)
+			continue
+		}
+		b := jxrNRGBAByte(v, scale16)
+		dst[di], dst[di+1], dst[di+2], dst[di+3] = b, b, b, jxrNRGBAByte(av, scale16)
+	}
+}
+
+// jxrWriteNRGBAColorRow 将单行RGB或RGBA无符号样本展开并按需解预乘写入八位NRGBA缓冲
+// 入参: r0,g0,b0,a0 源分量切片（无透明度时a0为空）, step 样本步长, width 行宽, premul 是否预乘, scale16 是否为十六位输入, dst 目标字节切片
+func jxrWriteNRGBAColorRow(r0, g0, b0, a0 []uint16, step, width int, premul, scale16 bool, dst []byte) {
+	if a0 == nil {
+		for x := range width {
+			si, di := x*step, x*4
+			dst[di], dst[di+1], dst[di+2], dst[di+3] = jxrNRGBAByte(r0[si], scale16), jxrNRGBAByte(g0[si], scale16), jxrNRGBAByte(b0[si], scale16), 0xff
+		}
+		return
+	}
+	for x := range width {
+		si, di := x*step, x*4
+		rv, gv, bv, av := r0[si], g0[si], b0[si], a0[si]
+		if premul {
+			if av == 0 {
+				dst[di], dst[di+1], dst[di+2], dst[di+3] = 0, 0, 0, 0
+				continue
+			}
+			dst[di], dst[di+1], dst[di+2], dst[di+3] = jxrUnpremultiplyByte(rv, av), jxrUnpremultiplyByte(gv, av), jxrUnpremultiplyByte(bv, av), jxrNRGBAByte(av, scale16)
+			continue
+		}
+		dst[di], dst[di+1], dst[di+2], dst[di+3] = jxrNRGBAByte(rv, scale16), jxrNRGBAByte(gv, scale16), jxrNRGBAByte(bv, scale16), jxrNRGBAByte(av, scale16)
+	}
+}
+
+// jxrSample16 按源位深将八位或十六位无符号样本归一到十六位无符号整数
+// 入参: v 原始无符号样本, expand8 是否为八位输入
+// 返回: uint16 十六位无符号样本
+func jxrSample16(v uint16, expand8 bool) uint16 {
+	if expand8 {
+		return v * 257
+	}
+	return v
+}
+
+// jxrUnpremultiply16 在纯整数域按非零透明度解除八位或十六位预乘并舍入为十六位无符号样本
+// 入参: c 预乘颜色样本, a 非零透明度样本
+// 返回: uint16 非预乘十六位无符号样本
+func jxrUnpremultiply16(c, a uint16) uint16 {
+	if c >= a {
+		return 65535
+	}
+	return uint16((uint64(c)*65535 + uint64(a)/2) / uint64(a))
+}
+
+// jxrWriteNRGBA64GrayAlpha 将单行含透明度灰度样本展开并按需解预乘写入大端十六位NRGBA缓冲
+// 入参: g,a 灰度与透明度样本切片, step 样本步长, width 行宽, premul 是否预乘, expand8 是否为八位输入, dst 目标字节切片
+func jxrWriteNRGBA64GrayAlpha(g, a []uint16, step, width int, premul, expand8 bool, dst []byte) {
+	for x := range width {
+		si, di := x*step, x*8
+		v, av := g[si], a[si]
+		var w, aw uint16
+		if premul {
+			if av == 0 {
+				dst[di], dst[di+1], dst[di+2], dst[di+3], dst[di+4], dst[di+5], dst[di+6], dst[di+7] = 0, 0, 0, 0, 0, 0, 0, 0
+				continue
+			}
+			w, aw = jxrUnpremultiply16(v, av), jxrSample16(av, expand8)
+		} else {
+			w, aw = jxrSample16(v, expand8), jxrSample16(av, expand8)
+		}
+		hi, lo := byte(w>>8), byte(w)
+		dst[di], dst[di+1], dst[di+2], dst[di+3], dst[di+4], dst[di+5], dst[di+6], dst[di+7] = hi, lo, hi, lo, hi, lo, byte(aw>>8), byte(aw)
+	}
+}
+
+// jxrWriteNRGBA64ColorRow 将单行RGB或RGBA无符号样本展开并按需解预乘写入大端十六位NRGBA缓冲
+// 入参: r0,g0,b0,a0 源分量切片（无透明度时a0为空）, step 样本步长, width 行宽, premul 是否预乘, expand8 是否为八位输入, dst 目标字节切片
+func jxrWriteNRGBA64ColorRow(r0, g0, b0, a0 []uint16, step, width int, premul, expand8 bool, dst []byte) {
+	if a0 == nil {
+		for x := range width {
+			si, di := x*step, x*8
+			rw, gw, bw := jxrSample16(r0[si], expand8), jxrSample16(g0[si], expand8), jxrSample16(b0[si], expand8)
+			dst[di], dst[di+1], dst[di+2], dst[di+3], dst[di+4], dst[di+5], dst[di+6], dst[di+7] = byte(rw>>8), byte(rw), byte(gw>>8), byte(gw), byte(bw>>8), byte(bw), 0xff, 0xff
+		}
+		return
+	}
+	for x := range width {
+		si, di := x*step, x*8
+		rv, gv, bv, av := r0[si], g0[si], b0[si], a0[si]
+		var rw, gw, bw, aw uint16
+		if premul {
+			if av == 0 {
+				dst[di], dst[di+1], dst[di+2], dst[di+3], dst[di+4], dst[di+5], dst[di+6], dst[di+7] = 0, 0, 0, 0, 0, 0, 0, 0
+				continue
+			}
+			rw, gw, bw, aw = jxrUnpremultiply16(rv, av), jxrUnpremultiply16(gv, av), jxrUnpremultiply16(bv, av), jxrSample16(av, expand8)
+		} else {
+			rw, gw, bw, aw = jxrSample16(rv, expand8), jxrSample16(gv, expand8), jxrSample16(bv, expand8), jxrSample16(av, expand8)
+		}
+		dst[di], dst[di+1], dst[di+2], dst[di+3], dst[di+4], dst[di+5], dst[di+6], dst[di+7] = byte(rw>>8), byte(rw), byte(gw>>8), byte(gw), byte(bw>>8), byte(bw), byte(aw>>8), byte(aw)
+	}
+}
+
+// jxrScale16To8 将十六位无符号样本在整数域精确舍入到八位无符号字节
+// 入参: v 十六位无符号样本
+// 返回: byte 八位无符号字节
+func jxrScale16To8(v uint16) byte {
+	return byte((uint32(v) + 128) / 257)
+}
+
+// jxrUnpremultiplyByte 在纯整数域按非零透明度解除八位或十六位预乘并舍入为八位无符号字节
+// 入参: c 预乘颜色样本, a 非零透明度样本
+// 返回: byte 非预乘八位无符号字节
+func jxrUnpremultiplyByte(c, a uint16) byte {
+	if c >= a {
+		return 255
+	}
+	return byte((uint32(c)*255 + uint32(a)/2) / uint32(a))
+}
+
+// jxrRGBEByte 使用二十位定点阈值表将原生RGBE位模式在纯整数域转换为八位sRGB字节
+// 入参: bits 低八位尾数与高八位共享指数
+// 返回: byte 八位sRGB字节
+func jxrRGBEByte(bits uint32) byte {
+	e := bits >> 8
+	m := bits & 255
+	if m == 0 || e < 116 {
+		return 0
+	}
+	if e >= 136 {
+		return 255
+	}
+	lin := m << (e - 116)
+	if lin >= 1<<20 {
+		return 255
+	}
+	lo, hi := uint32(0), uint32(255)
+	for lo < hi {
+		mid := (lo + hi + 1) >> 1
+		if lin >= jxrSRGB8Threshold[mid] {
+			lo = mid
+		} else {
+			hi = mid - 1
+		}
+	}
+	return byte(lo)
+}
+
+// checkJXRDimensions 分别校验标准尺寸、宿主坐标和像素预算，在乘法前拒绝不能表示的面积
+// 入参: width, height 正数轴长, maxPixels 像素预算
+// 返回: error 标准范围或资源容量错误
+func checkJXRDimensions(width, height, maxPixels uint64) error {
+	if width == 0 || height == 0 || width > jxrDimensionLimit || height > jxrDimensionLimit {
+		return fmt.Errorf("%w: JPEG XR image dimension fields", ErrInvalid)
+	}
+	maxInt := uint64(^uint(0) >> 1)
+	if width > maxInt || height > maxInt {
+		return &LimitError{Resource: "max dimension", Limit: maxInt, Required: max(width, height), Detail: "JPEG XR image dimension capacity"}
+	}
+	if width > maxPixels/height {
+		return &LimitError{Resource: "max pixels", Limit: maxPixels, Required: jxrSaturatedMul(width, height), Detail: "JPEG XR image pixel count"}
+	}
+	return nil
+}
+
+// jxrWorkTotal 在指定额度内累计同时驻留容量，避免求和溢出后误判为较小工作量
+// 入参: maximum 工作额度, amounts 各项活动容量
+// 返回: uint64 总容量，超出额度时为零, bool 是否满足额度
+func jxrWorkTotal(maximum uint64, amounts ...uint64) (uint64, bool) {
+	work := uint64(0)
+	for _, amount := range amounts {
+		if amount > maximum-work {
+			return 0, false
+		}
+		work += amount
+	}
+	return work, true
+}
+
+// readJXRPixelFormat 解释标准像素格式标识，不把未知格式当作损坏数据或任意RGB
+// 入参: data 按文件顺序排列的十六字节标识
+// 返回: jxrPixelFormat 像素格式, error 数据或格式能力错误
+func readJXRPixelFormat(data []byte) (jxrPixelFormat, error) {
+	if len(data) != 16 {
+		return jxrPixelFormat{}, fmt.Errorf("%w: JPEG XR pixel format length", ErrInvalid)
+	}
+	if string(data[:15]) != jxrPixelPrefix {
+		return jxrPixelFormat{}, fmt.Errorf("%w: JPEG XR pixel format identifier", ErrUnsupported)
+	}
+	id := data[15]
+	if format, ok := jxrLookupPixelFormatID(id, 0); ok {
+		return format, nil
+	}
+	return jxrPixelFormat{}, fmt.Errorf("%w: JPEG XR pixel format %x", ErrUnsupported, id)
+}
+
+// jxrLookupPixelFormatID 从标准GUID表中按末字节检索像素格式，并在二值反向时对齐位深十五
+// 入参: id 标准GUID末字节, targetDepth 目标位深，仅在十五且名称为BlackWhite时调整
+// 返回: jxrPixelFormat 标准像素格式, bool 是否为已知标准标识
+func jxrLookupPixelFormatID(id, targetDepth uint8) (jxrPixelFormat, bool) {
+	if int(id) >= len(jxrStandardPixelFormats) {
+		return jxrPixelFormat{}, false
+	}
+	format := jxrStandardPixelFormats[id]
+	if format.name == "" {
+		return jxrPixelFormat{}, false
+	}
+	if format.name == "BlackWhite" && targetDepth == 15 {
+		format.depth = 15
+	}
+	return format, true
+}
+
+// jxrPixelFormatMatches 比较两种像素格式的通道、颜色、位深、数值编码和透明度属性
+// 入参: a, b 待比较像素格式
+// 返回: bool 核心编码属性是否完全一致
+func jxrPixelFormatMatches(a, b jxrPixelFormat) bool {
+	return a.channels == b.channels && a.color == b.color && a.depth == b.depth && a.number == b.number && a.alpha == b.alpha && a.premultiply == b.premultiply
+}
+
+// jxrColorSpace 将标准输出颜色格式映射为分量颜色解释
+// 入参: color 标准输出颜色格式
+// 返回: ColorSpace 分量颜色空间
+func jxrColorSpace(color uint8) ColorSpace {
+	switch color {
+	case 0:
+		return ColorGray
+	case 1, 2, 3:
+		return ColorYCC
+	case 4:
+		return ColorCMYK
+	case 5:
+		return ColorCMYKDirect
+	case 6:
+		return ColorMultiChannel
+	case 7, 8:
+		return ColorRGB
+	default:
+		return ColorUnknown
+	}
+}
+
+// NewRaster 创建样本全零的原生图像并复制元数据，输入元数据不计入新图像内存预算
+// 缺省的Channels、采样间隔、分量范围、全采样定位及像素格式名称均由分量与数值编码自动补齐
+// 入参: info 图像及完整数值编码信息, limits 新图像资源限制，零值采用默认上限
+// 返回: *Raster 独立原生图像, error 元数据或资源错误
+func NewRaster(info Info, limits Limits) (*Raster, error) {
+	raster, err := newRasterContext(context.Background(), info, limits)
+	if err != nil {
+		return nil, wrapJXRError("NewRaster", err)
+	}
+	return raster, nil
+}
+
+// newRasterContext 在分配前检查全部样本及元数据容量，分配和复制期间检查取消状态
+// 入参: ctx 已规范化Context, info 图像信息, limits 新图像资源限制
+// 返回: *Raster 独立原生图像, error 元数据、资源或取消错误
+func newRasterContext(ctx context.Context, info Info, limits Limits) (*Raster, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	limits = limits.normalized()
+	if len(info.Components) == 0 || len(info.Components) > rasterMaxComponents+1 {
+		return nil, fmt.Errorf("%w: raster component count", ErrInvalid)
+	}
+	memory := uint64(512) + uint64(len(info.Components))*256 + uint64(len(info.ICCProfile)) + uint64(len(info.EXIF)) + uint64(len(info.GPS)) + uint64(len(info.XMP)) + uint64(len(info.IPTC)) + jxrDescriptionWork(info.Description)
+	if info.ColorEncoding != nil {
+		memory += 4
+	}
+	if memory > limits.MaxMemoryBytes {
+		return nil, &LimitError{Resource: "max memory bytes", Limit: limits.MaxMemoryBytes, Required: memory, Detail: "raster metadata storage"}
+	}
+	if info.Bounds.Empty() || info.Bounds.Min != (image.Point{}) || uint64(info.Bounds.Max.X) > 1<<32 || uint64(info.Bounds.Max.Y) > 1<<32 {
+		return nil, fmt.Errorf("%w: raster image bounds", ErrInvalid)
+	}
+	width, height := uint64(info.Bounds.Dx()), uint64(info.Bounds.Dy())
+	if width > limits.MaxPixels/height {
+		return nil, &LimitError{Resource: "max pixels", Limit: limits.MaxPixels, Required: jxrSaturatedMul(width, height), Detail: "raster image pixels"}
+	}
+	info.Components = cloneComponentInfo(info.Components)
+	if err := normalizeRasterInfo(&info); err != nil {
+		return nil, err
+	}
+	for _, component := range info.Components {
+		count := uint64(component.Bounds.Dx()) * uint64(component.Bounds.Dy())
+		bytes := component.storageBytes()
+		if count > uint64(^uint(0)>>1)/bytes {
+			return nil, &LimitError{Resource: "max memory bytes", Limit: uint64(^uint(0) >> 1), Required: jxrSaturatedMul(count, bytes), Detail: "raster sample storage"}
+		}
+		if count > (limits.MaxMemoryBytes-memory)/bytes {
+			return nil, &LimitError{Resource: "max memory bytes", Limit: limits.MaxMemoryBytes, Required: jxrSaturatedAdd(memory, jxrSaturatedMul(count, bytes)), Detail: "raster sample storage"}
+		}
+		memory += count * bytes
+	}
+	raster := &Raster{info: info, planes: make([]imageComponents, len(info.Components))}
+	raster.info.ColorEncoding = cloneColorEncoding(info.ColorEncoding)
+	raster.info.EXIF = cloneBytes(info.EXIF)
+	raster.info.GPS = cloneBytes(info.GPS)
+	raster.info.XMP = cloneBytes(info.XMP)
+	raster.info.IPTC = cloneBytes(info.IPTC)
+	raster.info.Description = cloneImageDescription(info.Description)
+	if len(info.ICCProfile) != 0 {
+		raster.info.ICCProfile = make([]byte, len(info.ICCProfile))
+		for at := 0; at < len(info.ICCProfile); {
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
+			end := at + min(32768, len(info.ICCProfile)-at)
+			copy(raster.info.ICCProfile[at:end], info.ICCProfile[at:end])
+			at = end
+		}
+	} else {
+		raster.info.ICCProfile = nil
+	}
+	for index, component := range info.Components {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		plane := imageComponents{bounds: component.Bounds, channels: 1}
+		count := component.Bounds.Dx() * component.Bounds.Dy()
+		if component.Precision > 16 {
+			plane.words = make([]uint32, count)
+		} else {
+			plane.values = make([]uint16, count)
+		}
+		raster.planes[index] = plane
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	return raster, nil
+}
+
+// newImageComponents 检查通道、样本宽度和存储预算后分配连续样本
+// 入参: bounds 图像范围, channels 颜色通道数, alpha 是否包含透明度, width 每个样本的存储字节数, maxPixels 剩余RGBA64等价容量
+// 返回: *imageComponents 原生分量图像, error 结构或资源错误
+func newImageComponents(bounds image.Rectangle, channels int, alpha bool, width uint64, maxPixels uint64) (*imageComponents, error) {
+	if bounds.Empty() || bounds.Min.X != 0 || bounds.Min.Y != 0 || channels < 1 || channels > rasterMaxComponents || width != 2 && width != 4 {
+		return nil, fmt.Errorf("%w: image component layout", ErrInvalid)
+	}
+	stride := channels
+	if alpha {
+		stride++
+	}
+	units := (uint64(stride)*width + 7) / 8
+	if err := checkJXRDimensions(uint64(bounds.Dx()), uint64(bounds.Dy()), maxPixels/units); err != nil {
+		return nil, err
+	}
+	count := uint64(bounds.Dx()) * uint64(bounds.Dy())
+	if count > uint64(^uint(0)>>1)/(width*uint64(stride)) {
+		return nil, fmt.Errorf("%w: image component storage", ErrLimit)
+	}
+	output := &imageComponents{bounds: bounds, channels: channels, alpha: alpha}
+	if width == 4 {
+		output.words = make([]uint32, int(count)*stride)
+	} else {
+		output.values = make([]uint16, int(count)*stride)
+	}
+	return output, nil
+}
+
+// normalizeRasterInfo 补充默认网格并校验图像的颜色、数值编码和采样布局
+// 入参: info 已独立复制的图像信息
+// 返回: error 元数据错误
+func normalizeRasterInfo(info *Info) error {
+	count := len(info.Components)
+	if info.Alpha {
+		count--
+	}
+	if info.Channels == 0 {
+		info.Channels = count
+	}
+	if count < 1 || count > rasterMaxComponents || info.Channels != count || info.Premultiplied && !info.Alpha || info.Format > FormatCodestream || info.ImageType&^3 != 0 || info.Orientation > OrientationRotate90FlipXY {
+		return fmt.Errorf("%w: raster channels or format", ErrInvalid)
+	}
+	for _, resolution := range []float64{info.Resolution.X, info.Resolution.Y} {
+		if !geometryFinite(resolution) || resolution < 0 || resolution > 0 && (float32(resolution) == 0 || math.IsInf(float64(float32(resolution)), 0)) {
+			return fmt.Errorf("%w: raster resolution", ErrInvalid)
+		}
+	}
+	for index := range info.Components {
+		component := &info.Components[index]
+		if component.XStep == 0 {
+			component.XStep = 1
+		}
+		if component.YStep == 0 {
+			component.YStep = 1
+		}
+		if component.XStep > 2 || component.YStep > 2 || info.Bounds.Dx()%int(component.XStep) != 0 || info.Bounds.Dy()%int(component.YStep) != 0 {
+			return fmt.Errorf("%w: raster sampling interval", ErrInvalid)
+		}
+		bounds := image.Rect(0, 0, info.Bounds.Dx()/int(component.XStep), info.Bounds.Dy()/int(component.YStep))
+		if component.Bounds == (image.Rectangle{}) {
+			component.Bounds = bounds
+		} else if component.Bounds != bounds {
+			return fmt.Errorf("%w: raster component bounds", ErrInvalid)
+		}
+		if !geometryFinite(component.XOffset) || !geometryFinite(component.YOffset) {
+			return fmt.Errorf("%w: raster sampling position", ErrInvalid)
+		}
+		if component.XStep == 1 && component.XOffset != 0 || component.YStep == 1 && component.YOffset != 0 {
+			return fmt.Errorf("%w: raster full-rate sampling position", ErrInvalid)
+		}
+		if component.XStep == 1 {
+			component.XPositionKnown = true
+		}
+		if component.YStep == 1 {
+			component.YPositionKnown = true
+		}
+		offsets := [2]float64{component.XOffset, component.YOffset}
+		steps := [2]uint8{component.XStep, component.YStep}
+		for axis, known := range [2]bool{component.XPositionKnown, component.YPositionKnown} {
+			offset := offsets[axis]
+			if known && (offset < 0 || offset > float64(steps[axis]-1) || offset*4 != math.Trunc(offset*4)) {
+				return fmt.Errorf("%w: raster chroma position", ErrInvalid)
+			}
+		}
+	}
+	format, err := rasterPixelFormat(*info)
+	if err != nil {
+		return err
+	}
+	if err := checkJXRColorMetadata(format, info.ColorHint, info.ColorEncoding); err != nil {
+		return err
+	}
+	linear := jxrInfoLinear(format)
+	if info.Linear && !linear {
+		return fmt.Errorf("%w: raster linear representation", ErrInvalid)
+	}
+	info.Linear = linear
+	name := codedPixelFormatName(format)
+	if info.PixelFormat == "" {
+		info.PixelFormat = name
+	} else if info.PixelFormat != name && !rasterFormatNameMatches(info.PixelFormat, format) {
+		return fmt.Errorf("%w: raster pixel format name", ErrInvalid)
+	}
+	return nil
+}
+
+// rasterPixelFormat 按原生分量描述确定标准输出格式，不根据通道数量猜测颜色空间
+// 入参: info 已补充默认网格的图像信息
+// 返回: jxrPixelFormat 标准输出格式, error 颜色、数值或采样错误
+func rasterPixelFormat(info Info) (jxrPixelFormat, error) {
+	format := jxrPixelFormat{channels: info.Channels, alpha: info.Alpha, premultiply: info.Premultiplied}
+	first := info.Components[0]
+	switch info.ColorSpace {
+	case ColorGray:
+		format.color = 0
+		if info.Channels != 1 {
+			return format, fmt.Errorf("%w: grayscale channel count", ErrInvalid)
+		}
+	case ColorRGB:
+		format.color = 7
+		if info.Channels != 3 {
+			return format, fmt.Errorf("%w: RGB channel count", ErrInvalid)
+		}
+		if first.Format == SampleRGBE {
+			format.color = 8
+		}
+	case ColorCMYK, ColorCMYKDirect:
+		format.color = 4
+		if info.ColorSpace == ColorCMYKDirect {
+			format.color = 5
+		}
+		if info.Channels != 4 {
+			return format, fmt.Errorf("%w: CMYK channel count", ErrInvalid)
+		}
+	case ColorYCC:
+		if info.Channels != 3 {
+			return format, fmt.Errorf("%w: YCC channel count", ErrInvalid)
+		}
+		chroma, other := info.Components[1], info.Components[2]
+		sameGrid := chroma.Bounds == other.Bounds && chroma.XStep == other.XStep && chroma.YStep == other.YStep
+		if !sameGrid || !jxrSharedChromaPhase(chroma, other) {
+			return format, fmt.Errorf("%w: raster chroma grid agreement", ErrInvalid)
+		}
+		format.color = 3
+		if chroma.XStep == 2 && chroma.YStep == 2 {
+			format.color = 1
+		} else if max(chroma.XStep, chroma.YStep) > 1 {
+			format.color = 2
+		}
+	case ColorMultiChannel:
+		format.color = 6
+	default:
+		return format, fmt.Errorf("%w: raster color space", ErrInvalid)
+	}
+	switch first.Format {
+	case SampleUnsigned:
+		switch first.Precision {
+		case 1:
+			if first.Inverted {
+				format.depth = 15
+			}
+		case 8:
+			format.depth = 1
+		case 16:
+			format.depth = 2
+		case 5:
+			format.depth = 8
+			if info.Channels == 3 && info.Components[1].Precision == 6 {
+				format.depth = 10
+			}
+		case 10:
+			format.depth = 9
+		default:
+			return format, fmt.Errorf("%w: raster unsigned precision", ErrInvalid)
+		}
+	case SampleFixed:
+		format.depth, format.number = 3, jxrFixed16
+		if first.Precision == 32 {
+			format.depth, format.number = 6, jxrFixed32
+		}
+	case SampleFloat:
+		format.depth, format.number = 4, jxrHalf
+		if first.Precision == 32 {
+			format.depth, format.number = 7, jxrFloat
+		}
+	case SampleRGBE:
+		format.depth, format.number = 1, jxrRGBE
+	default:
+		return format, fmt.Errorf("%w: raster sample encoding", ErrInvalid)
+	}
+	if format.number == jxrRGBE && format.color != 8 {
+		return format, fmt.Errorf("%w: raster RGBE color space", ErrInvalid)
+	}
+	if jxrOutputDepth[format.color]&(1<<format.depth) == 0 {
+		return format, fmt.Errorf("%w: raster color and precision combination", ErrInvalid)
+	}
+	for index, component := range info.Components {
+		expected := jxrSampleInfo(format, index)
+		if !jxrSameSampleEncoding(component, expected) {
+			return format, fmt.Errorf("%w: raster component encoding", ErrInvalid)
+		}
+		if info.ColorSpace != ColorYCC || index == 0 || index == info.Channels {
+			if component.XStep != 1 || component.YStep != 1 {
+				return format, fmt.Errorf("%w: raster full-rate component", ErrInvalid)
+			}
+		}
+	}
+	return format, nil
+}
+
+// jxrSharedChromaPhase 检查两个分量能否使用同一JPEG XR码流采样相位字段
+// 入参: a, b 待比较的两个色度分量描述
+// 返回: bool 相位是否一致
+func jxrSharedChromaPhase(a, b ComponentInfo) bool {
+	return a.XPositionKnown == b.XPositionKnown && a.YPositionKnown == b.YPositionKnown &&
+		(!a.XPositionKnown || a.XOffset == b.XOffset) && (!a.YPositionKnown || a.YOffset == b.YOffset)
+}
+
+// jxrSameSampleEncoding 比较不包含空间位置的数值表示
+// 入参: a, b 待比较的两个分量描述
+// 返回: bool 样本数值编码是否完全一致
+func jxrSameSampleEncoding(a, b ComponentInfo) bool {
+	return a.Format == b.Format && a.Precision == b.Precision && a.FractionBits == b.FractionBits && a.Inverted == b.Inverted
+}
+
+// rasterFormatNameMatches 校验像素格式名称与实际分量信息一致，支持文件及独立码流名称
+// 入参: name 像素格式名称, format 实际标准输出格式
+// 返回: bool 名称是否匹配
+func rasterFormatNameMatches(name string, format jxrPixelFormat) bool {
+	if name == codedPixelFormatName(format) {
+		return true
+	}
+	for id := byte(5); id <= 0x56; id++ {
+		candidate, ok := jxrLookupPixelFormatID(id, format.depth)
+		if !ok || candidate.name != name {
+			continue
+		}
+		return jxrPixelFormatMatches(candidate, format)
+	}
+	return false
+}
+
+// geometryFinite 检查有限数值
+// 入参: values 浮点数列表
+// 返回: bool 所有数值均非NaN或无穷时为真
+func geometryFinite(values ...float64) bool {
+	for _, v := range values {
+		if math.IsNaN(v) || math.IsInf(v, 0) {
+			return false
+		}
+	}
+	return true
+}
+
+// cloneColorEncoding 复制可选颜色声明，不共享调用方可修改的结构
+// 入参: encoding 颜色声明，nil表示未提供
+// 返回: *ColorEncoding 独立副本
+func cloneColorEncoding(encoding *ColorEncoding) *ColorEncoding {
+	if encoding == nil {
+		return nil
+	}
+	value := *encoding
+	return &value
+}
+
+// checkJXRColorMetadata 校验文件颜色声明的像素格式与矩阵约束
+// 入参: format 原生像素格式, hint 文件颜色提示, encoding 可选PTM声明
+// 返回: error 颜色元数据错误
+func checkJXRColorMetadata(format jxrPixelFormat, hint ColorHint, encoding *ColorEncoding) error {
+	if hint != ColorHintNone && hint != ColorHintSRGB && hint != ColorHintUnspecified || hint == ColorHintSRGB && format.number != jxrUnsigned {
+		return fmt.Errorf("%w: JPEG XR color space declaration", ErrInvalid)
+	}
+	if encoding == nil {
+		return nil
+	}
+	if format.color == 7 || format.color == 8 {
+		switch encoding.Matrix {
+		case 1, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17:
+			return fmt.Errorf("%w: JPEG XR RGB color matrix", ErrInvalid)
+		}
+	}
+	return nil
+}
+
+// jxrDisplayColorEncoding 选择标记文件PTM颜色声明，并保留无声明图像的基本显示策略
+// 入参: info 原始图像信息, peakNits 可选HDR峰值亮度，零值采用标准标称峰值
+// 返回: jxrDisplayMapping 到sRGB的转换, error 当前显示颜色解释不受支持
+func jxrDisplayColorEncoding(info Info, peakNits float64) (jxrDisplayMapping, error) {
+	if info.ColorEncoding != nil {
+		if mapping, supported := jxrCICPDisplay(info, *info.ColorEncoding, peakNits); supported {
+			return mapping, nil
+		}
+		return jxrDisplayMapping{}, fmt.Errorf("%w: display CICP color interpretation", ErrUnsupported)
+	}
+	if info.ColorHint == ColorHintUnspecified {
+		return jxrDisplayMapping{}, fmt.Errorf("%w: unspecified display color space", ErrUnsupported)
+	}
+	if info.ColorSpace != ColorGray && info.ColorSpace != ColorRGB && info.ColorSpace != ColorCMYK && info.ColorSpace != ColorCMYKDirect {
+		return jxrDisplayMapping{}, fmt.Errorf("%w: display color interpretation", ErrUnsupported)
+	}
+	return jxrDisplayMapping{linear: info.Linear}, nil
+}
+
+// sampleValueBits 按目标数值格式生成样本位模式，采用最近值及中点取偶舍入
+// 入参: value 分量数值, info 样本编码信息
+// 返回: uint32 原生位模式, error 数值范围或分量能力错误
+func sampleValueBits(value float64, info ComponentInfo) (uint32, error) {
+	switch info.Format {
+	case SampleFloat:
+		if info.Precision == 16 {
+			return uint32(float64HalfBits(value)), nil
+		}
+		return math.Float32bits(float32(value)), nil
+	case SampleFixed:
+		if !geometryFinite(value) {
+			return 0, fmt.Errorf("%w: nonfinite signed sample", ErrInvalid)
+		}
+		value = math.Ldexp(value, int(info.FractionBits))
+		low, high := -float64(uint64(1)<<(info.Precision-1)), float64((uint64(1)<<(info.Precision-1))-1)
+		if value < low || value > high {
+			return 0, fmt.Errorf("%w: signed sample range", ErrInvalid)
+		}
+		return uint32(int64(math.RoundToEven(value))) & uint32((uint64(1)<<info.Precision)-1), nil
+	case SampleUnsigned:
+		if !geometryFinite(value) || value < 0 || value > 1 {
+			return 0, fmt.Errorf("%w: unsigned sample range", ErrInvalid)
+		}
+		if info.Inverted {
+			value = 1 - value
+		}
+		return uint32(math.RoundToEven(value * float64((uint64(1)<<info.Precision)-1))), nil
+	case SampleRGBE:
+		return 0, fmt.Errorf("%w: use Raster.SetRGBE for shared exponent samples", ErrUnsupported)
+	default:
+		return 0, fmt.Errorf("%w: sample encoding", ErrInvalid)
+	}
+}
+
+// sampleValue 解释原生位模式，保留扩展数值范围，不进行显示颜色转换
+// 入参: bits 样本位模式, info 样本编码信息
+// 返回: float64 样本数值，无符号整数归一到单位区间
+func sampleValue(bits uint32, info ComponentInfo) float64 {
+	switch info.Format {
+	case SampleFixed:
+		value := int32(bits)
+		if info.Precision == 16 {
+			value = int32(int16(bits))
+		}
+		return math.Ldexp(float64(value), -int(info.FractionBits))
+	case SampleFloat:
+		if info.Precision == 16 {
+			return jxrHalfValue(uint16(bits))
+		}
+		return float64(math.Float32frombits(bits))
+	case SampleRGBE:
+		if bits>>8 == 0 {
+			return 0
+		}
+		return math.Ldexp(float64(bits&255), int(bits>>8)-136)
+	default:
+		value := float64(bits) / float64((uint64(1)<<info.Precision)-1)
+		if info.Inverted {
+			value = 1 - value
+		}
+		return value
+	}
+}
+
+// jxrSampleInfo 为标准输出分量确定编码、位深及定点标度
+// 入参: format 标准像素格式, index 颜色或透明度通道序号
+// 返回: ComponentInfo 数值编码信息，不含采样网格
+func jxrSampleInfo(format jxrPixelFormat, index int) ComponentInfo {
+	info := ComponentInfo{Format: SampleUnsigned, Precision: 8}
+	number := format.number
+	if index == format.channels && number == jxrRGBE {
+		number = jxrUnsigned
+	}
+	switch number {
+	case jxrFixed16:
+		info.Format, info.Precision, info.FractionBits = SampleFixed, 16, 13
+	case jxrFixed32:
+		info.Format, info.Precision, info.FractionBits = SampleFixed, 32, 24
+	case jxrHalf:
+		info.Format, info.Precision = SampleFloat, 16
+	case jxrFloat:
+		info.Format, info.Precision = SampleFloat, 32
+	case jxrRGBE:
+		info.Format, info.Precision = SampleRGBE, 16
+	default:
+		switch format.depth {
+		case 0, 15:
+			info.Precision, info.Inverted = 1, format.depth == 15
+		case 2:
+			info.Precision = 16
+		case 8, 10:
+			info.Precision = 5
+			if format.depth == 10 && index == 1 {
+				info.Precision = 6
+			}
+		case 9:
+			info.Precision = 10
+		}
+	}
+	return info
+}
+
+// Info 返回图像信息副本，不共享容器元数据、描述标签、颜色声明及分量网格切片
+// 返回: Info 图像信息
+func (r *Raster) Info() Info {
+	if r == nil {
+		return Info{}
+	}
+	return cloneInfo(r.info)
 }
 
 // Bounds 返回方向变换后的像素范围
@@ -834,61 +1605,6 @@ func (r *Raster) readRowRGBENRGBA(row, width, stride int, dst []byte) error {
 		dst[di], dst[di+1], dst[di+2], dst[di+3] = jxrRGBEByte(uint32(r0[x])), jxrRGBEByte(uint32(g0[x])), jxrRGBEByte(uint32(b0[x])), a
 	}
 	return nil
-}
-
-// jxrNRGBAByte 按源位深将八位或十六位无符号样本转为八位显示字节
-// 入参: v 原始无符号样本, scale16 是否为十六位输入
-// 返回: byte 八位显示字节
-func jxrNRGBAByte(v uint16, scale16 bool) byte {
-	if scale16 {
-		return jxrScale16To8(v)
-	}
-	return byte(v)
-}
-
-// jxrWriteNRGBAGrayAlpha 将单行含透明度灰度样本展开并按需解预乘写入八位NRGBA缓冲
-// 入参: g,a 灰度与透明度样本切片, step 样本步长, width 行宽, premul 是否预乘, scale16 是否为十六位输入, dst 目标字节切片
-func jxrWriteNRGBAGrayAlpha(g, a []uint16, step, width int, premul, scale16 bool, dst []byte) {
-	for x := range width {
-		si, di := x*step, x*4
-		v, av := g[si], a[si]
-		if premul {
-			if av == 0 {
-				dst[di], dst[di+1], dst[di+2], dst[di+3] = 0, 0, 0, 0
-				continue
-			}
-			b := jxrUnpremultiplyByte(v, av)
-			dst[di], dst[di+1], dst[di+2], dst[di+3] = b, b, b, jxrNRGBAByte(av, scale16)
-			continue
-		}
-		b := jxrNRGBAByte(v, scale16)
-		dst[di], dst[di+1], dst[di+2], dst[di+3] = b, b, b, jxrNRGBAByte(av, scale16)
-	}
-}
-
-// jxrWriteNRGBAColorRow 将单行RGB或RGBA无符号样本展开并按需解预乘写入八位NRGBA缓冲
-// 入参: r0,g0,b0,a0 源分量切片（无透明度时a0为空）, step 样本步长, width 行宽, premul 是否预乘, scale16 是否为十六位输入, dst 目标字节切片
-func jxrWriteNRGBAColorRow(r0, g0, b0, a0 []uint16, step, width int, premul, scale16 bool, dst []byte) {
-	if a0 == nil {
-		for x := range width {
-			si, di := x*step, x*4
-			dst[di], dst[di+1], dst[di+2], dst[di+3] = jxrNRGBAByte(r0[si], scale16), jxrNRGBAByte(g0[si], scale16), jxrNRGBAByte(b0[si], scale16), 0xff
-		}
-		return
-	}
-	for x := range width {
-		si, di := x*step, x*4
-		rv, gv, bv, av := r0[si], g0[si], b0[si], a0[si]
-		if premul {
-			if av == 0 {
-				dst[di], dst[di+1], dst[di+2], dst[di+3] = 0, 0, 0, 0
-				continue
-			}
-			dst[di], dst[di+1], dst[di+2], dst[di+3] = jxrUnpremultiplyByte(rv, av), jxrUnpremultiplyByte(gv, av), jxrUnpremultiplyByte(bv, av), jxrNRGBAByte(av, scale16)
-			continue
-		}
-		dst[di], dst[di+1], dst[di+2], dst[di+3] = jxrNRGBAByte(rv, scale16), jxrNRGBAByte(gv, scale16), jxrNRGBAByte(bv, scale16), jxrNRGBAByte(av, scale16)
-	}
 }
 
 // readRowNRGBAInteger 在纯整数域完成八位或十六位无符号灰度与RGB行的缩位展开及解预乘输出
@@ -1581,75 +2297,6 @@ func (r *Raster) readRowNRGBA64(y int, dst []byte) error {
 	return nil
 }
 
-// jxrSample16 按源位深将八位或十六位无符号样本归一到十六位无符号整数
-// 入参: v 原始无符号样本, expand8 是否为八位输入
-// 返回: uint16 十六位无符号样本
-func jxrSample16(v uint16, expand8 bool) uint16 {
-	if expand8 {
-		return v * 257
-	}
-	return v
-}
-
-// jxrUnpremultiply16 在纯整数域按非零透明度解除八位或十六位预乘并舍入为十六位无符号样本
-// 入参: c 预乘颜色样本, a 非零透明度样本
-// 返回: uint16 非预乘十六位无符号样本
-func jxrUnpremultiply16(c, a uint16) uint16 {
-	if c >= a {
-		return 65535
-	}
-	return uint16((uint64(c)*65535 + uint64(a)/2) / uint64(a))
-}
-
-// jxrWriteNRGBA64GrayAlpha 将单行含透明度灰度样本展开并按需解预乘写入大端十六位NRGBA缓冲
-// 入参: g,a 灰度与透明度样本切片, step 样本步长, width 行宽, premul 是否预乘, expand8 是否为八位输入, dst 目标字节切片
-func jxrWriteNRGBA64GrayAlpha(g, a []uint16, step, width int, premul, expand8 bool, dst []byte) {
-	for x := range width {
-		si, di := x*step, x*8
-		v, av := g[si], a[si]
-		var w, aw uint16
-		if premul {
-			if av == 0 {
-				dst[di], dst[di+1], dst[di+2], dst[di+3], dst[di+4], dst[di+5], dst[di+6], dst[di+7] = 0, 0, 0, 0, 0, 0, 0, 0
-				continue
-			}
-			w, aw = jxrUnpremultiply16(v, av), jxrSample16(av, expand8)
-		} else {
-			w, aw = jxrSample16(v, expand8), jxrSample16(av, expand8)
-		}
-		hi, lo := byte(w>>8), byte(w)
-		dst[di], dst[di+1], dst[di+2], dst[di+3], dst[di+4], dst[di+5], dst[di+6], dst[di+7] = hi, lo, hi, lo, hi, lo, byte(aw>>8), byte(aw)
-	}
-}
-
-// jxrWriteNRGBA64ColorRow 将单行RGB或RGBA无符号样本展开并按需解预乘写入大端十六位NRGBA缓冲
-// 入参: r0,g0,b0,a0 源分量切片（无透明度时a0为空）, step 样本步长, width 行宽, premul 是否预乘, expand8 是否为八位输入, dst 目标字节切片
-func jxrWriteNRGBA64ColorRow(r0, g0, b0, a0 []uint16, step, width int, premul, expand8 bool, dst []byte) {
-	if a0 == nil {
-		for x := range width {
-			si, di := x*step, x*8
-			rw, gw, bw := jxrSample16(r0[si], expand8), jxrSample16(g0[si], expand8), jxrSample16(b0[si], expand8)
-			dst[di], dst[di+1], dst[di+2], dst[di+3], dst[di+4], dst[di+5], dst[di+6], dst[di+7] = byte(rw>>8), byte(rw), byte(gw>>8), byte(gw), byte(bw>>8), byte(bw), 0xff, 0xff
-		}
-		return
-	}
-	for x := range width {
-		si, di := x*step, x*8
-		rv, gv, bv, av := r0[si], g0[si], b0[si], a0[si]
-		var rw, gw, bw, aw uint16
-		if premul {
-			if av == 0 {
-				dst[di], dst[di+1], dst[di+2], dst[di+3], dst[di+4], dst[di+5], dst[di+6], dst[di+7] = 0, 0, 0, 0, 0, 0, 0, 0
-				continue
-			}
-			rw, gw, bw, aw = jxrUnpremultiply16(rv, av), jxrUnpremultiply16(gv, av), jxrUnpremultiply16(bv, av), jxrSample16(av, expand8)
-		} else {
-			rw, gw, bw, aw = jxrSample16(rv, expand8), jxrSample16(gv, expand8), jxrSample16(bv, expand8), jxrSample16(av, expand8)
-		}
-		dst[di], dst[di+1], dst[di+2], dst[di+3], dst[di+4], dst[di+5], dst[di+6], dst[di+7] = byte(rw>>8), byte(rw), byte(gw>>8), byte(gw), byte(bw>>8), byte(bw), byte(aw>>8), byte(aw)
-	}
-}
-
 // readRowGray 在纯整数域完成八位或十六位无Alpha无符号灰度行到紧凑八位灰度的读取
 // 入参: y 图像行坐标, dst 目标八位灰度字节缓冲
 // 返回: error 参数、坐标、缓冲或格式能力错误
@@ -1935,51 +2582,6 @@ func (r *Raster) writeRowCMYK16(y int, cmyk, alpha []byte) error {
 	return nil
 }
 
-// jxrScale16To8 将十六位无符号样本在整数域精确舍入到八位无符号字节
-// 入参: v 十六位无符号样本
-// 返回: byte 八位无符号字节
-func jxrScale16To8(v uint16) byte {
-	return byte((uint32(v) + 128) / 257)
-}
-
-// jxrUnpremultiplyByte 在纯整数域按非零透明度解除八位或十六位预乘并舍入为八位无符号字节
-// 入参: c 预乘颜色样本, a 非零透明度样本
-// 返回: byte 非预乘八位无符号字节
-func jxrUnpremultiplyByte(c, a uint16) byte {
-	if c >= a {
-		return 255
-	}
-	return byte((uint32(c)*255 + uint32(a)/2) / uint32(a))
-}
-
-// jxrRGBEByte 使用二十位定点阈值表将原生RGBE位模式在纯整数域转换为八位sRGB字节
-// 入参: bits 低八位尾数与高八位共享指数
-// 返回: byte 八位sRGB字节
-func jxrRGBEByte(bits uint32) byte {
-	e := bits >> 8
-	m := bits & 255
-	if m == 0 || e < 116 {
-		return 0
-	}
-	if e >= 136 {
-		return 255
-	}
-	lin := m << (e - 116)
-	if lin >= 1<<20 {
-		return 255
-	}
-	lo, hi := uint32(0), uint32(255)
-	for lo < hi {
-		mid := (lo + hi + 1) >> 1
-		if lin >= jxrSRGB8Threshold[mid] {
-			lo = mid
-		} else {
-			hi = mid - 1
-		}
-	}
-	return byte(lo)
-}
-
 // Component 返回指定通道的共享视图，透明度通道位于颜色通道之后
 // 入参: index 从零开始的通道序号
 // 返回: Component 通道视图, error 序号错误
@@ -2209,37 +2811,6 @@ func (c Component) rowAccess(op string, y, dstLen int) (int, int, int, error) {
 	return base, stride, width, nil
 }
 
-// checkJXRDimensions 分别校验标准尺寸、宿主坐标和像素预算，在乘法前拒绝不能表示的面积
-// 入参: width, height 正数轴长, maxPixels 像素预算
-// 返回: error 标准范围或资源容量错误
-func checkJXRDimensions(width, height, maxPixels uint64) error {
-	if width == 0 || height == 0 || width > jxrDimensionLimit || height > jxrDimensionLimit {
-		return fmt.Errorf("%w: JPEG XR image dimension fields", ErrInvalid)
-	}
-	maxInt := uint64(^uint(0) >> 1)
-	if width > maxInt || height > maxInt {
-		return &LimitError{Resource: "max dimension", Limit: maxInt, Required: max(width, height), Detail: "JPEG XR image dimension capacity"}
-	}
-	if width > maxPixels/height {
-		return &LimitError{Resource: "max pixels", Limit: maxPixels, Required: jxrSaturatedMul(width, height), Detail: "JPEG XR image pixel count"}
-	}
-	return nil
-}
-
-// jxrWorkTotal 在指定额度内累计同时驻留容量，避免求和溢出后误判为较小工作量
-// 入参: maximum 工作额度, amounts 各项活动容量
-// 返回: uint64 总容量，超出额度时为零, bool 是否满足额度
-func jxrWorkTotal(maximum uint64, amounts ...uint64) (uint64, bool) {
-	work := uint64(0)
-	for _, amount := range amounts {
-		if amount > maximum-work {
-			return 0, false
-		}
-		work += amount
-	}
-	return work, true
-}
-
 // normalized 补齐默认资源上限，并将工作内存额度限制在宿主可寻址范围内
 // 返回: Limits 完整资源上限
 func (l Limits) normalized() Limits {
@@ -2255,160 +2826,6 @@ func (l Limits) normalized() Limits {
 	}
 	l.MaxMemoryBytes = min(l.MaxMemoryBytes, uint64(^uint(0)))
 	return l
-}
-
-// readJXRPixelFormat 解释标准像素格式标识，不把未知格式当作损坏数据或任意RGB
-// 入参: data 按文件顺序排列的十六字节标识
-// 返回: jxrPixelFormat 像素格式, error 数据或格式能力错误
-func readJXRPixelFormat(data []byte) (jxrPixelFormat, error) {
-	if len(data) != 16 {
-		return jxrPixelFormat{}, fmt.Errorf("%w: JPEG XR pixel format length", ErrInvalid)
-	}
-	if string(data[:15]) != jxrPixelPrefix {
-		return jxrPixelFormat{}, fmt.Errorf("%w: JPEG XR pixel format identifier", ErrUnsupported)
-	}
-	id := data[15]
-	if format, ok := jxrLookupPixelFormatID(id, 0); ok {
-		return format, nil
-	}
-	return jxrPixelFormat{}, fmt.Errorf("%w: JPEG XR pixel format %x", ErrUnsupported, id)
-}
-
-// jxrLookupPixelFormatID 从标准GUID表中按末字节检索像素格式，并在二值反向时对齐位深十五
-// 入参: id 标准GUID末字节, targetDepth 目标位深，仅在十五且名称为BlackWhite时调整
-// 返回: jxrPixelFormat 标准像素格式, bool 是否为已知标准标识
-func jxrLookupPixelFormatID(id, targetDepth uint8) (jxrPixelFormat, bool) {
-	if int(id) >= len(jxrStandardPixelFormats) {
-		return jxrPixelFormat{}, false
-	}
-	format := jxrStandardPixelFormats[id]
-	if format.name == "" {
-		return jxrPixelFormat{}, false
-	}
-	if format.name == "BlackWhite" && targetDepth == 15 {
-		format.depth = 15
-	}
-	return format, true
-}
-
-// jxrPixelFormatMatches 比较两种像素格式的通道、颜色、位深、数值编码和透明度属性
-// 入参: a, b 待比较像素格式
-// 返回: bool 核心编码属性是否完全一致
-func jxrPixelFormatMatches(a, b jxrPixelFormat) bool {
-	return a.channels == b.channels && a.color == b.color && a.depth == b.depth && a.number == b.number && a.alpha == b.alpha && a.premultiply == b.premultiply
-}
-
-// jxrColorSpace 将标准输出颜色格式映射为分量颜色解释
-// 入参: color 标准输出颜色格式
-// 返回: ColorSpace 分量颜色空间
-func jxrColorSpace(color uint8) ColorSpace {
-	switch color {
-	case 0:
-		return ColorGray
-	case 1, 2, 3:
-		return ColorYCC
-	case 4:
-		return ColorCMYK
-	case 5:
-		return ColorCMYKDirect
-	case 6:
-		return ColorMultiChannel
-	case 7, 8:
-		return ColorRGB
-	default:
-		return ColorUnknown
-	}
-}
-
-// NewRaster 创建样本全零的原生图像并复制元数据，输入元数据不计入新图像内存预算
-// 缺省的Channels、采样间隔、分量范围、全采样定位及像素格式名称均由分量与数值编码自动补齐
-// 入参: info 图像及完整数值编码信息, limits 新图像资源限制，零值采用默认上限
-// 返回: *Raster 独立原生图像, error 元数据或资源错误
-func NewRaster(info Info, limits Limits) (*Raster, error) {
-	raster, err := newRasterContext(context.Background(), info, limits)
-	if err != nil {
-		return nil, wrapJXRError("NewRaster", err)
-	}
-	return raster, nil
-}
-
-// newRasterContext 在分配前检查全部样本及元数据容量，分配和复制期间检查取消状态
-// 入参: ctx 已规范化Context, info 图像信息, limits 新图像资源限制
-// 返回: *Raster 独立原生图像, error 元数据、资源或取消错误
-func newRasterContext(ctx context.Context, info Info, limits Limits) (*Raster, error) {
-	if err := ctx.Err(); err != nil {
-		return nil, err
-	}
-	limits = limits.normalized()
-	if len(info.Components) == 0 || len(info.Components) > rasterMaxComponents+1 {
-		return nil, fmt.Errorf("%w: raster component count", ErrInvalid)
-	}
-	memory := uint64(512) + uint64(len(info.Components))*256 + uint64(len(info.ICCProfile)) + uint64(len(info.EXIF)) + uint64(len(info.GPS)) + uint64(len(info.XMP)) + uint64(len(info.IPTC)) + jxrDescriptionWork(info.Description)
-	if info.ColorEncoding != nil {
-		memory += 4
-	}
-	if memory > limits.MaxMemoryBytes {
-		return nil, &LimitError{Resource: "max memory bytes", Limit: limits.MaxMemoryBytes, Required: memory, Detail: "raster metadata storage"}
-	}
-	if info.Bounds.Empty() || info.Bounds.Min != (image.Point{}) || uint64(info.Bounds.Max.X) > 1<<32 || uint64(info.Bounds.Max.Y) > 1<<32 {
-		return nil, fmt.Errorf("%w: raster image bounds", ErrInvalid)
-	}
-	width, height := uint64(info.Bounds.Dx()), uint64(info.Bounds.Dy())
-	if width > limits.MaxPixels/height {
-		return nil, &LimitError{Resource: "max pixels", Limit: limits.MaxPixels, Required: jxrSaturatedMul(width, height), Detail: "raster image pixels"}
-	}
-	info.Components = cloneComponentInfo(info.Components)
-	if err := normalizeRasterInfo(&info); err != nil {
-		return nil, err
-	}
-	for _, component := range info.Components {
-		count := uint64(component.Bounds.Dx()) * uint64(component.Bounds.Dy())
-		bytes := component.storageBytes()
-		if count > uint64(^uint(0)>>1)/bytes {
-			return nil, &LimitError{Resource: "max memory bytes", Limit: uint64(^uint(0) >> 1), Required: jxrSaturatedMul(count, bytes), Detail: "raster sample storage"}
-		}
-		if count > (limits.MaxMemoryBytes-memory)/bytes {
-			return nil, &LimitError{Resource: "max memory bytes", Limit: limits.MaxMemoryBytes, Required: jxrSaturatedAdd(memory, jxrSaturatedMul(count, bytes)), Detail: "raster sample storage"}
-		}
-		memory += count * bytes
-	}
-	raster := &Raster{info: info, planes: make([]imageComponents, len(info.Components))}
-	raster.info.ColorEncoding = cloneColorEncoding(info.ColorEncoding)
-	raster.info.EXIF = cloneBytes(info.EXIF)
-	raster.info.GPS = cloneBytes(info.GPS)
-	raster.info.XMP = cloneBytes(info.XMP)
-	raster.info.IPTC = cloneBytes(info.IPTC)
-	raster.info.Description = cloneImageDescription(info.Description)
-	if len(info.ICCProfile) != 0 {
-		raster.info.ICCProfile = make([]byte, len(info.ICCProfile))
-		for at := 0; at < len(info.ICCProfile); {
-			if err := ctx.Err(); err != nil {
-				return nil, err
-			}
-			end := at + min(32768, len(info.ICCProfile)-at)
-			copy(raster.info.ICCProfile[at:end], info.ICCProfile[at:end])
-			at = end
-		}
-	} else {
-		raster.info.ICCProfile = nil
-	}
-	for index, component := range info.Components {
-		if err := ctx.Err(); err != nil {
-			return nil, err
-		}
-		plane := imageComponents{bounds: component.Bounds, channels: 1}
-		count := component.Bounds.Dx() * component.Bounds.Dy()
-		if component.Precision > 16 {
-			plane.words = make([]uint32, count)
-		} else {
-			plane.values = make([]uint16, count)
-		}
-		raster.planes[index] = plane
-	}
-	if err := ctx.Err(); err != nil {
-		return nil, err
-	}
-	return raster, nil
 }
 
 // Clone 复制元数据及原生样本，原图内存不计入副本资源限制
@@ -2486,34 +2903,6 @@ func (r *Raster) clone(ctx context.Context, limits Limits) (*Raster, error) {
 	return result, nil
 }
 
-// newImageComponents 检查通道、样本宽度和存储预算后分配连续样本
-// 入参: bounds 图像范围, channels 颜色通道数, alpha 是否包含透明度, width 每个样本的存储字节数, maxPixels 剩余RGBA64等价容量
-// 返回: *imageComponents 原生分量图像, error 结构或资源错误
-func newImageComponents(bounds image.Rectangle, channels int, alpha bool, width uint64, maxPixels uint64) (*imageComponents, error) {
-	if bounds.Empty() || bounds.Min.X != 0 || bounds.Min.Y != 0 || channels < 1 || channels > rasterMaxComponents || width != 2 && width != 4 {
-		return nil, fmt.Errorf("%w: image component layout", ErrInvalid)
-	}
-	stride := channels
-	if alpha {
-		stride++
-	}
-	units := (uint64(stride)*width + 7) / 8
-	if err := checkJXRDimensions(uint64(bounds.Dx()), uint64(bounds.Dy()), maxPixels/units); err != nil {
-		return nil, err
-	}
-	count := uint64(bounds.Dx()) * uint64(bounds.Dy())
-	if count > uint64(^uint(0)>>1)/(width*uint64(stride)) {
-		return nil, fmt.Errorf("%w: image component storage", ErrLimit)
-	}
-	output := &imageComponents{bounds: bounds, channels: channels, alpha: alpha}
-	if width == 4 {
-		output.words = make([]uint32, int(count)*stride)
-	} else {
-		output.values = make([]uint16, int(count)*stride)
-	}
-	return output, nil
-}
-
 // sampleBits 读取已校验索引处的原生样本位模式
 // 入参: at 连续样本索引
 // 返回: uint32 未使用高位为零的位模式
@@ -2541,281 +2930,6 @@ func (c ComponentInfo) storageBytes() uint64 {
 		return 4
 	}
 	return 2
-}
-
-// normalizeRasterInfo 补充默认网格并校验图像的颜色、数值编码和采样布局
-// 入参: info 已独立复制的图像信息
-// 返回: error 元数据错误
-func normalizeRasterInfo(info *Info) error {
-	count := len(info.Components)
-	if info.Alpha {
-		count--
-	}
-	if info.Channels == 0 {
-		info.Channels = count
-	}
-	if count < 1 || count > rasterMaxComponents || info.Channels != count || info.Premultiplied && !info.Alpha || info.Format > FormatCodestream || info.ImageType&^3 != 0 || info.Orientation > OrientationRotate90FlipXY {
-		return fmt.Errorf("%w: raster channels or format", ErrInvalid)
-	}
-	for _, resolution := range []float64{info.Resolution.X, info.Resolution.Y} {
-		if !geometryFinite(resolution) || resolution < 0 || resolution > 0 && (float32(resolution) == 0 || math.IsInf(float64(float32(resolution)), 0)) {
-			return fmt.Errorf("%w: raster resolution", ErrInvalid)
-		}
-	}
-	for index := range info.Components {
-		component := &info.Components[index]
-		if component.XStep == 0 {
-			component.XStep = 1
-		}
-		if component.YStep == 0 {
-			component.YStep = 1
-		}
-		if component.XStep > 2 || component.YStep > 2 || info.Bounds.Dx()%int(component.XStep) != 0 || info.Bounds.Dy()%int(component.YStep) != 0 {
-			return fmt.Errorf("%w: raster sampling interval", ErrInvalid)
-		}
-		bounds := image.Rect(0, 0, info.Bounds.Dx()/int(component.XStep), info.Bounds.Dy()/int(component.YStep))
-		if component.Bounds == (image.Rectangle{}) {
-			component.Bounds = bounds
-		} else if component.Bounds != bounds {
-			return fmt.Errorf("%w: raster component bounds", ErrInvalid)
-		}
-		if !geometryFinite(component.XOffset) || !geometryFinite(component.YOffset) {
-			return fmt.Errorf("%w: raster sampling position", ErrInvalid)
-		}
-		if component.XStep == 1 && component.XOffset != 0 || component.YStep == 1 && component.YOffset != 0 {
-			return fmt.Errorf("%w: raster full-rate sampling position", ErrInvalid)
-		}
-		if component.XStep == 1 {
-			component.XPositionKnown = true
-		}
-		if component.YStep == 1 {
-			component.YPositionKnown = true
-		}
-		offsets := [2]float64{component.XOffset, component.YOffset}
-		steps := [2]uint8{component.XStep, component.YStep}
-		for axis, known := range [2]bool{component.XPositionKnown, component.YPositionKnown} {
-			offset := offsets[axis]
-			if known && (offset < 0 || offset > float64(steps[axis]-1) || offset*4 != math.Trunc(offset*4)) {
-				return fmt.Errorf("%w: raster chroma position", ErrInvalid)
-			}
-		}
-	}
-	format, err := rasterPixelFormat(*info)
-	if err != nil {
-		return err
-	}
-	if err := checkJXRColorMetadata(format, info.ColorHint, info.ColorEncoding); err != nil {
-		return err
-	}
-	linear := jxrInfoLinear(format)
-	if info.Linear && !linear {
-		return fmt.Errorf("%w: raster linear representation", ErrInvalid)
-	}
-	info.Linear = linear
-	name := codedPixelFormatName(format)
-	if info.PixelFormat == "" {
-		info.PixelFormat = name
-	} else if info.PixelFormat != name && !rasterFormatNameMatches(info.PixelFormat, format) {
-		return fmt.Errorf("%w: raster pixel format name", ErrInvalid)
-	}
-	return nil
-}
-
-// rasterPixelFormat 按原生分量描述确定标准输出格式，不根据通道数量猜测颜色空间
-// 入参: info 已补充默认网格的图像信息
-// 返回: jxrPixelFormat 标准输出格式, error 颜色、数值或采样错误
-func rasterPixelFormat(info Info) (jxrPixelFormat, error) {
-	format := jxrPixelFormat{channels: info.Channels, alpha: info.Alpha, premultiply: info.Premultiplied}
-	first := info.Components[0]
-	switch info.ColorSpace {
-	case ColorGray:
-		format.color = 0
-		if info.Channels != 1 {
-			return format, fmt.Errorf("%w: grayscale channel count", ErrInvalid)
-		}
-	case ColorRGB:
-		format.color = 7
-		if info.Channels != 3 {
-			return format, fmt.Errorf("%w: RGB channel count", ErrInvalid)
-		}
-		if first.Format == SampleRGBE {
-			format.color = 8
-		}
-	case ColorCMYK, ColorCMYKDirect:
-		format.color = 4
-		if info.ColorSpace == ColorCMYKDirect {
-			format.color = 5
-		}
-		if info.Channels != 4 {
-			return format, fmt.Errorf("%w: CMYK channel count", ErrInvalid)
-		}
-	case ColorYCC:
-		if info.Channels != 3 {
-			return format, fmt.Errorf("%w: YCC channel count", ErrInvalid)
-		}
-		chroma, other := info.Components[1], info.Components[2]
-		sameGrid := chroma.Bounds == other.Bounds && chroma.XStep == other.XStep && chroma.YStep == other.YStep
-		if !sameGrid || !jxrSharedChromaPhase(chroma, other) {
-			return format, fmt.Errorf("%w: raster chroma grid agreement", ErrInvalid)
-		}
-		format.color = 3
-		if chroma.XStep == 2 && chroma.YStep == 2 {
-			format.color = 1
-		} else if max(chroma.XStep, chroma.YStep) > 1 {
-			format.color = 2
-		}
-	case ColorMultiChannel:
-		format.color = 6
-	default:
-		return format, fmt.Errorf("%w: raster color space", ErrInvalid)
-	}
-	switch first.Format {
-	case SampleUnsigned:
-		switch first.Precision {
-		case 1:
-			if first.Inverted {
-				format.depth = 15
-			}
-		case 8:
-			format.depth = 1
-		case 16:
-			format.depth = 2
-		case 5:
-			format.depth = 8
-			if info.Channels == 3 && info.Components[1].Precision == 6 {
-				format.depth = 10
-			}
-		case 10:
-			format.depth = 9
-		default:
-			return format, fmt.Errorf("%w: raster unsigned precision", ErrInvalid)
-		}
-	case SampleFixed:
-		format.depth, format.number = 3, jxrFixed16
-		if first.Precision == 32 {
-			format.depth, format.number = 6, jxrFixed32
-		}
-	case SampleFloat:
-		format.depth, format.number = 4, jxrHalf
-		if first.Precision == 32 {
-			format.depth, format.number = 7, jxrFloat
-		}
-	case SampleRGBE:
-		format.depth, format.number = 1, jxrRGBE
-	default:
-		return format, fmt.Errorf("%w: raster sample encoding", ErrInvalid)
-	}
-	if format.number == jxrRGBE && format.color != 8 {
-		return format, fmt.Errorf("%w: raster RGBE color space", ErrInvalid)
-	}
-	if jxrOutputDepth[format.color]&(1<<format.depth) == 0 {
-		return format, fmt.Errorf("%w: raster color and precision combination", ErrInvalid)
-	}
-	for index, component := range info.Components {
-		expected := jxrSampleInfo(format, index)
-		if !jxrSameSampleEncoding(component, expected) {
-			return format, fmt.Errorf("%w: raster component encoding", ErrInvalid)
-		}
-		if info.ColorSpace != ColorYCC || index == 0 || index == info.Channels {
-			if component.XStep != 1 || component.YStep != 1 {
-				return format, fmt.Errorf("%w: raster full-rate component", ErrInvalid)
-			}
-		}
-	}
-	return format, nil
-}
-
-// jxrSharedChromaPhase 检查两个分量能否使用同一JPEG XR码流采样相位字段
-// 入参: a, b 待比较的两个色度分量描述
-// 返回: bool 相位是否一致
-func jxrSharedChromaPhase(a, b ComponentInfo) bool {
-	return a.XPositionKnown == b.XPositionKnown && a.YPositionKnown == b.YPositionKnown &&
-		(!a.XPositionKnown || a.XOffset == b.XOffset) && (!a.YPositionKnown || a.YOffset == b.YOffset)
-}
-
-// jxrSameSampleEncoding 比较不包含空间位置的数值表示
-// 入参: a, b 待比较的两个分量描述
-// 返回: bool 样本数值编码是否完全一致
-func jxrSameSampleEncoding(a, b ComponentInfo) bool {
-	return a.Format == b.Format && a.Precision == b.Precision && a.FractionBits == b.FractionBits && a.Inverted == b.Inverted
-}
-
-// rasterFormatNameMatches 校验像素格式名称与实际分量信息一致，支持文件及独立码流名称
-// 入参: name 像素格式名称, format 实际标准输出格式
-// 返回: bool 名称是否匹配
-func rasterFormatNameMatches(name string, format jxrPixelFormat) bool {
-	if name == codedPixelFormatName(format) {
-		return true
-	}
-	for id := byte(5); id <= 0x56; id++ {
-		candidate, ok := jxrLookupPixelFormatID(id, format.depth)
-		if !ok || candidate.name != name {
-			continue
-		}
-		return jxrPixelFormatMatches(candidate, format)
-	}
-	return false
-}
-
-// geometryFinite 检查有限数值
-// 入参: values 浮点数列表
-// 返回: bool 所有数值均非NaN或无穷时为真
-func geometryFinite(values ...float64) bool {
-	for _, v := range values {
-		if math.IsNaN(v) || math.IsInf(v, 0) {
-			return false
-		}
-	}
-	return true
-}
-
-// cloneColorEncoding 复制可选颜色声明，不共享调用方可修改的结构
-// 入参: encoding 颜色声明，nil表示未提供
-// 返回: *ColorEncoding 独立副本
-func cloneColorEncoding(encoding *ColorEncoding) *ColorEncoding {
-	if encoding == nil {
-		return nil
-	}
-	value := *encoding
-	return &value
-}
-
-// checkJXRColorMetadata 校验文件颜色声明的像素格式与矩阵约束
-// 入参: format 原生像素格式, hint 文件颜色提示, encoding 可选PTM声明
-// 返回: error 颜色元数据错误
-func checkJXRColorMetadata(format jxrPixelFormat, hint ColorHint, encoding *ColorEncoding) error {
-	if hint != ColorHintNone && hint != ColorHintSRGB && hint != ColorHintUnspecified || hint == ColorHintSRGB && format.number != jxrUnsigned {
-		return fmt.Errorf("%w: JPEG XR color space declaration", ErrInvalid)
-	}
-	if encoding == nil {
-		return nil
-	}
-	if format.color == 7 || format.color == 8 {
-		switch encoding.Matrix {
-		case 1, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17:
-			return fmt.Errorf("%w: JPEG XR RGB color matrix", ErrInvalid)
-		}
-	}
-	return nil
-}
-
-// jxrDisplayColorEncoding 选择标记文件PTM颜色声明，并保留无声明图像的基本显示策略
-// 入参: info 原始图像信息, peakNits 可选HDR峰值亮度，零值采用标准标称峰值
-// 返回: jxrDisplayMapping 到sRGB的转换, error 当前显示颜色解释不受支持
-func jxrDisplayColorEncoding(info Info, peakNits float64) (jxrDisplayMapping, error) {
-	if info.ColorEncoding != nil {
-		if mapping, supported := jxrCICPDisplay(info, *info.ColorEncoding, peakNits); supported {
-			return mapping, nil
-		}
-		return jxrDisplayMapping{}, fmt.Errorf("%w: display CICP color interpretation", ErrUnsupported)
-	}
-	if info.ColorHint == ColorHintUnspecified {
-		return jxrDisplayMapping{}, fmt.Errorf("%w: unspecified display color space", ErrUnsupported)
-	}
-	if info.ColorSpace != ColorGray && info.ColorSpace != ColorRGB && info.ColorSpace != ColorCMYK && info.ColorSpace != ColorCMYKDirect {
-		return jxrDisplayMapping{}, fmt.Errorf("%w: display color interpretation", ErrUnsupported)
-	}
-	return jxrDisplayMapping{linear: info.Linear}, nil
 }
 
 // SetSampleBits 写入原生位模式，拒绝越界坐标及超过位深的高位，不改变其他分量
@@ -2895,109 +3009,6 @@ func (c Component) sampleIndex(x, y int) (int, error) {
 		stride++
 	}
 	return ((y-c.source.bounds.Min.Y)*c.source.bounds.Dx()+(x-c.source.bounds.Min.X))*stride + c.index, nil
-}
-
-// sampleValueBits 按目标数值格式生成样本位模式，采用最近值及中点取偶舍入
-// 入参: value 分量数值, info 样本编码信息
-// 返回: uint32 原生位模式, error 数值范围或分量能力错误
-func sampleValueBits(value float64, info ComponentInfo) (uint32, error) {
-	switch info.Format {
-	case SampleFloat:
-		if info.Precision == 16 {
-			return uint32(float64HalfBits(value)), nil
-		}
-		return math.Float32bits(float32(value)), nil
-	case SampleFixed:
-		if !geometryFinite(value) {
-			return 0, fmt.Errorf("%w: nonfinite signed sample", ErrInvalid)
-		}
-		value = math.Ldexp(value, int(info.FractionBits))
-		low, high := -float64(uint64(1)<<(info.Precision-1)), float64((uint64(1)<<(info.Precision-1))-1)
-		if value < low || value > high {
-			return 0, fmt.Errorf("%w: signed sample range", ErrInvalid)
-		}
-		return uint32(int64(math.RoundToEven(value))) & uint32((uint64(1)<<info.Precision)-1), nil
-	case SampleUnsigned:
-		if !geometryFinite(value) || value < 0 || value > 1 {
-			return 0, fmt.Errorf("%w: unsigned sample range", ErrInvalid)
-		}
-		if info.Inverted {
-			value = 1 - value
-		}
-		return uint32(math.RoundToEven(value * float64((uint64(1)<<info.Precision)-1))), nil
-	case SampleRGBE:
-		return 0, fmt.Errorf("%w: use Raster.SetRGBE for shared exponent samples", ErrUnsupported)
-	default:
-		return 0, fmt.Errorf("%w: sample encoding", ErrInvalid)
-	}
-}
-
-// sampleValue 解释原生位模式，保留扩展数值范围，不进行显示颜色转换
-// 入参: bits 样本位模式, info 样本编码信息
-// 返回: float64 样本数值，无符号整数归一到单位区间
-func sampleValue(bits uint32, info ComponentInfo) float64 {
-	switch info.Format {
-	case SampleFixed:
-		value := int32(bits)
-		if info.Precision == 16 {
-			value = int32(int16(bits))
-		}
-		return math.Ldexp(float64(value), -int(info.FractionBits))
-	case SampleFloat:
-		if info.Precision == 16 {
-			return jxrHalfValue(uint16(bits))
-		}
-		return float64(math.Float32frombits(bits))
-	case SampleRGBE:
-		if bits>>8 == 0 {
-			return 0
-		}
-		return math.Ldexp(float64(bits&255), int(bits>>8)-136)
-	default:
-		value := float64(bits) / float64((uint64(1)<<info.Precision)-1)
-		if info.Inverted {
-			value = 1 - value
-		}
-		return value
-	}
-}
-
-// jxrSampleInfo 为标准输出分量确定编码、位深及定点标度
-// 入参: format 标准像素格式, index 颜色或透明度通道序号
-// 返回: ComponentInfo 数值编码信息，不含采样网格
-func jxrSampleInfo(format jxrPixelFormat, index int) ComponentInfo {
-	info := ComponentInfo{Format: SampleUnsigned, Precision: 8}
-	number := format.number
-	if index == format.channels && number == jxrRGBE {
-		number = jxrUnsigned
-	}
-	switch number {
-	case jxrFixed16:
-		info.Format, info.Precision, info.FractionBits = SampleFixed, 16, 13
-	case jxrFixed32:
-		info.Format, info.Precision, info.FractionBits = SampleFixed, 32, 24
-	case jxrHalf:
-		info.Format, info.Precision = SampleFloat, 16
-	case jxrFloat:
-		info.Format, info.Precision = SampleFloat, 32
-	case jxrRGBE:
-		info.Format, info.Precision = SampleRGBE, 16
-	default:
-		switch format.depth {
-		case 0, 15:
-			info.Precision, info.Inverted = 1, format.depth == 15
-		case 2:
-			info.Precision = 16
-		case 8, 10:
-			info.Precision = 5
-			if format.depth == 10 && index == 1 {
-				info.Precision = 6
-			}
-		case 9:
-			info.Precision = 10
-		}
-	}
-	return info
 }
 
 // sampleBytes 返回单个原生样本的实际存储字节数，RGBE分量采用尾数及指数对

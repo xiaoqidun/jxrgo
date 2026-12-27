@@ -137,26 +137,6 @@ type jxrLowTileRows struct {
 	activeRow int
 }
 
-// DecodeReduced 按二、四、八或十六缩减分母从必要重建阶段生成全采样独立原生粗图，保留原生数值、颜色、ICC及预乘状态
-// 未知色度相位按ITU-T T.832默认居中相位处理，四倍及以上仅重建低频带并忽略未选频率包，逐行有界工作内存不含输出粗图，NewDecoderAt按需读取
-// 入参: ctx Context，nil采用Background, divisor 缩减分母（二、四、八或十六）
-// 返回: *Raster 独立完整采样原生粗图, error 参数、能力、数据、资源、关闭、读取或取消错误
-func (d *Decoder) DecodeReduced(ctx context.Context, divisor int) (*Raster, error) {
-	if d == nil {
-		return nil, ErrClosed
-	}
-	if ctx == nil {
-		ctx = context.Background()
-	}
-	d.mu.Lock()
-	defer d.mu.Unlock()
-	raster, err := d.decodeReducedLocked(ctx, divisor)
-	if err != nil {
-		return nil, wrapJXRError("Decoder.DecodeReduced", err)
-	}
-	return raster, nil
-}
-
 // jxrReducedInfo 预检完整采样粗图及复制元数据所需容量，清除旧像素格式名，由原生粗图构造器生成完整采样格式名
 // 入参: original 原图信息, divisor 缩减分母, maximum 可用输出额度
 // 返回: Info 粗图描述, uint64 输出存储额度, error 几何或资源错误
@@ -192,6 +172,597 @@ func jxrReducedInfo(original Info, divisor int, maximum uint64) (Info, uint64, e
 		c.XPositionKnown, c.YPositionKnown = true, true
 	}
 	return info, work, nil
+}
+
+// jxrReducedRowWork 计算所需重建阶段、两条粗代表值行及固定描述的合计，不包含最终图像和调用方输入
+// 入参: source 完整流, divisor 二、四、八或十六
+// 返回: uint64 工作额度，无效布局或溢出返回最大值
+func jxrReducedRowWork(source *jxrStream, divisor int) uint64 {
+	if source == nil || len(source.header.columns) < 2 {
+		return ^uint64(0)
+	}
+	work := jxrLowGridRowWork(source, divisor)
+	if divisor == 2 {
+		work = jxrStreamingRowWork(source)
+	}
+	if work > ^uint64(0)-4096 {
+		return ^uint64(0)
+	}
+	perMacro := uint64(0)
+	totalChannels := uint64(0)
+	for _, plane := range [2]*jxrPlane{&source.primary, source.alpha} {
+		if plane == nil {
+			continue
+		}
+		if plane.channels < 1 || plane.channels > rasterMaxComponents {
+			return ^uint64(0)
+		}
+		totalChannels += uint64(plane.channels)
+		for component := range plane.channels {
+			cells := uint64(1)
+			if divisor != 16 {
+				cells = uint64((16 / divisor) * (16 / divisor))
+				if component > 0 && (plane.color == 1 || plane.color == 2) {
+					cells /= 2
+					if plane.color == 1 {
+						cells /= 2
+					}
+				}
+			}
+			perMacro += cells
+		}
+	}
+	overhead := uint64(4096)
+	if totalChannels > 17 {
+		overhead += totalChannels * 128
+	}
+	if work > ^uint64(0)-overhead {
+		return ^uint64(0)
+	}
+	width := uint64(source.header.columns[len(source.header.columns)-1])
+	if perMacro == 0 || width > (^uint64(0)-work-overhead)/16/perMacro {
+		return ^uint64(0)
+	}
+	return work + overhead + width*perMacro*16
+}
+
+// newJXRReducedRows 预检总额度后建立必要频带的重建游标及两行缓存
+// 入参: ctx Context, data 可选原始流切片, source 完整流, divisor 缩减分母, maximum 总阶段额度
+// 返回: *jxrReducedRows 固定邻行缓存, error 资源、结构、能力或取消错误
+func newJXRReducedRows(ctx context.Context, data []byte, source *jxrStream, divisor int, maximum uint64) (*jxrReducedRows, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	work := jxrReducedRowWork(source, divisor)
+	if work > min(maximum, uint64(^uint(0)>>1)) {
+		return nil, fmt.Errorf("%w: reduced representative row budget", ErrLimit)
+	}
+	lowWork := jxrLowGridRowWork(source, divisor)
+	if divisor == 2 {
+		return newJXRHalfReducedRows(ctx, data, source, maximum)
+	}
+	low, err := newJXRLowGridRows(ctx, data, source, divisor, lowWork)
+	if err != nil {
+		return nil, err
+	}
+	totalChannels := source.primary.channels
+	if source.alpha != nil {
+		totalChannels += source.alpha.channels
+	}
+	r := &jxrReducedRows{low: low, height: int(source.header.rows[len(source.header.rows)-1]), geometry: make([]jxrLowGrid, totalChannels), offsets: make([]int, totalChannels)}
+	coeff := &low.inverse.rows.image
+	samples := 0
+	for _, c := range [2]*jxrCoefficients{&coeff.primary, coeff.alpha} {
+		if c == nil {
+			continue
+		}
+		if c.plane.channels > len(r.geometry)-r.count {
+			return nil, fmt.Errorf("%w: reduced representative component capacity", ErrLimit)
+		}
+		views, err := c.lowGridViews(&coeff.header, divisor, r.geometry[r.count:r.count])
+		if err != nil {
+			return nil, err
+		}
+		for _, v := range views {
+			r.offsets[r.count] = samples
+			samples += v.width * v.height
+			r.count++
+		}
+	}
+	overhead := uint64(4096)
+	if totalChannels > 17 {
+		overhead += uint64(totalChannels) * 128
+	}
+	if uint64(samples)*16+overhead > work-lowWork {
+		return nil, fmt.Errorf("%w: reduced representative storage accounting", ErrInvalid)
+	}
+	for i := range r.cache {
+		r.cache[i] = make([]int64, samples)
+	}
+	return r, ctx.Err()
+}
+
+// newJXRLowFrequencyPlan 在既有频率索引上建立选择性读取计划，跳过未选频带
+// 入参: ctx Context, source 完整原始频率流, bands 一或二，分别选择DC及DC加LP, maximum 排序目录及源头额度
+// 返回: *jxrLowFrequencyPlan 独立操作计划, error 参数、索引、能力、资源或取消错误
+func newJXRLowFrequencyPlan(ctx context.Context, source *jxrStream, bands int, maximum uint64) (*jxrLowFrequencyPlan, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if source == nil || !source.header.frequency || source.primary.bands > 3 || bands < 1 || bands > 2 || len(source.header.columns) < 2 || len(source.header.rows) < 2 {
+		return nil, fmt.Errorf("%w: low frequency operation plan", ErrInvalid)
+	}
+	count := 4 - int(source.primary.bands)
+	tiles := uint64(len(source.header.columns)-1) * uint64(len(source.header.rows)-1)
+	if tiles*uint64(count) != uint64(len(source.packets)) || len(source.packets) == 0 {
+		return nil, fmt.Errorf("%w: low frequency original packet count", ErrInvalid)
+	}
+	if len(source.packets) > 1 && !source.header.index {
+		return nil, fmt.Errorf("%w: low frequency packet index", ErrInvalid)
+	}
+	work := source.headerWork()
+	if work > maximum || uint64(len(source.packets)) > (maximum-work)/8 || 256 > maximum-work-uint64(len(source.packets))*8 {
+		return nil, fmt.Errorf("%w: low frequency packet directory budget", ErrLimit)
+	}
+	physical := make([]uint64, 0, len(source.packets))
+	for index, offset := range source.packets {
+		if index&1023 == 0 {
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
+		}
+		if offset != jxrPacketEscape {
+			physical = append(physical, offset)
+		}
+	}
+	slices.Sort(physical)
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	return &jxrLowFrequencyPlan{source: source, physical: physical, count: count, selected: min(bands, count)}, nil
+}
+
+// newJXRLowFrequencyRows 在总额度内创建当前块的低频行状态，原始每块包数始终用于索引
+// 入参: ctx Context, data 可选切片, plan 低频操作计划, tile 原块序号, maximum 行状态及目标额度
+// 返回: *jxrLowFrequencyRows 连续读取器, error 包、资源或取消错误
+func newJXRLowFrequencyRows(ctx context.Context, data []byte, plan *jxrLowFrequencyPlan, tile int, maximum uint64) (*jxrLowFrequencyRows, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if plan.rowWork(tile) > min(maximum, uint64(^uint(0)>>1)) {
+		return nil, fmt.Errorf("%w: low frequency row working budget", ErrLimit)
+	}
+	s := plan.source
+	columns := len(s.header.columns) - 1
+	x, y := tile%columns, tile/columns
+	r := &jxrLowFrequencyRows{width: int(s.header.columns[x+1] - s.header.columns[x]), height: int(s.header.rows[y+1] - s.header.rows[y]), bands: plan.selected}
+	r.image.header = s.header
+	for index, plane := range [2]*jxrPlane{&s.primary, s.alpha} {
+		if plane == nil {
+			continue
+		}
+		current := jxrCoefficients{plane: *plane, longWord: s.header.longWord, low: make([]int32, r.width*plane.channels*16), info: make([]jxrMacroInfo, r.width)}
+		if index == 0 {
+			r.image.primary = current
+		} else {
+			r.image.alpha = &current
+		}
+		r.quant[index] = newJXRTileQuant(plane)
+		var err error
+		r.scratch[index], err = newJXRDecodedMacro(ctx, plane.channels, maximum)
+		if err != nil {
+			return nil, err
+		}
+		for band := range min(r.bands, 4-int(plane.bands)) {
+			r.rows[band][index], err = newJXRTileRow(ctx, r.width, plane.channels, maximum)
+			if err != nil {
+				return nil, err
+			}
+		}
+		r.dc[index], r.lp[index] = newJXRDC(), newJXRLP()
+	}
+	for band := range r.bands {
+		var err error
+		r.bits[band], err = plan.packet(ctx, data, tile*plan.count+band)
+		if err != nil {
+			return nil, err
+		}
+		if _, err := readJXRPacket(&r.bits[band], s, band, &r.quant); err != nil {
+			return nil, err
+		}
+	}
+	return r, ctx.Err()
+}
+
+// jxrLowGridRowWork 计入低频游标及固定粗网格描述，不计调用方持有的原始输入或最终图像
+// 入参: source 完整原始流, divisor 四、八或十六
+// 返回: uint64 活动工作额度，参数无效或溢出返回最大值
+func jxrLowGridRowWork(source *jxrStream, divisor int) uint64 {
+	if source == nil || divisor != 4 && divisor != 8 && divisor != 16 {
+		return ^uint64(0)
+	}
+	bands := 2
+	if divisor == 16 {
+		bands = 1
+	}
+	overhead := uint64(4096)
+	if source.primary.channels > 16 {
+		overhead += uint64(source.primary.channels) * 128
+	}
+	work := jxrLowInverseRowWork(source, bands)
+	if work > ^uint64(0)-overhead {
+		return ^uint64(0)
+	}
+	return work + overhead
+}
+
+// newJXRLowGridRows 在任何输入读取前预留全部阶段工作额度，粗网格中心仍采用原编码坐标
+// 入参: ctx Context, data 可选原始流切片, source 完整流, divisor 四、八或十六, maximum 总阶段额度
+// 返回: *jxrLowGridRows 可重试建立的独立游标, error 参数、资源、能力或取消错误
+func newJXRLowGridRows(ctx context.Context, data []byte, source *jxrStream, divisor int, maximum uint64) (*jxrLowGridRows, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if divisor != 4 && divisor != 8 && divisor != 16 {
+		return nil, fmt.Errorf("%w: reduced row divisor", ErrInvalid)
+	}
+	if source == nil {
+		return nil, fmt.Errorf("%w: reduced row source", ErrInvalid)
+	}
+	if source.primary.channels < 1 || source.primary.channels > rasterMaxComponents || source.alpha != nil && source.alpha.channels > 1 {
+		return nil, fmt.Errorf("%w: reduced row component capacity", ErrLimit)
+	}
+	if jxrLowGridRowWork(source, divisor) > min(maximum, uint64(^uint(0)>>1)) {
+		return nil, fmt.Errorf("%w: reduced grid row budget", ErrLimit)
+	}
+	bands := 2
+	if divisor == 16 {
+		bands = 1
+	}
+	overhead := uint64(4096)
+	if source.primary.channels > 16 {
+		overhead += uint64(source.primary.channels) * 128
+	}
+	inverse, err := newJXRLowInverseRows(ctx, data, source, bands, maximum-overhead)
+	if err != nil {
+		return nil, err
+	}
+	return &jxrLowGridRows{inverse: inverse, primary: make([]jxrLowGrid, source.primary.channels), divisor: divisor}, ctx.Err()
+}
+
+// newJXRHalfReducedRows 在完整频带的固定重建邻行之外只分配两条半速代表行，不分配整幅原尺寸样本
+// 入参: ctx Context, data 可选码流切片, source 完整码流, maximum 总行工作额度
+// 返回: *jxrReducedRows 半速游标, error 结构、能力、资源或取消错误
+func newJXRHalfReducedRows(ctx context.Context, data []byte, source *jxrStream, maximum uint64) (*jxrReducedRows, error) {
+	work := jxrReducedRowWork(source, 2)
+	if work > min(maximum, uint64(^uint(0)>>1)) {
+		return nil, fmt.Errorf("%w: half reduced row budget", ErrLimit)
+	}
+	base := jxrStreamingRowWork(source)
+	reader, err := newJXRStreamRows(ctx, data, source, base)
+	if err != nil {
+		return nil, err
+	}
+	rows, err := newJXRReconstructedRows(ctx, source, reader, base)
+	if err != nil {
+		releaseJXRRowReader(reader)
+		return nil, err
+	}
+	ok := false
+	defer func() {
+		if !ok {
+			releaseJXRRowReader(reader)
+			rows.release()
+		}
+	}()
+	totalChannels := source.primary.channels
+	if source.alpha != nil {
+		totalChannels += source.alpha.channels
+	}
+	r := &jxrReducedRows{half: rows, height: rows.height, geometry: make([]jxrLowGrid, totalChannels), offsets: make([]int, totalChannels)}
+	columns := int(source.header.columns[len(source.header.columns)-1])
+	samples := 0
+	for _, p := range [2]*jxrPlane{&source.primary, source.alpha} {
+		if p == nil {
+			continue
+		}
+		if p.channels < 1 || p.channels > len(r.geometry)-r.count {
+			return nil, fmt.Errorf("%w: half reduced component capacity", ErrLimit)
+		}
+		for c := range p.channels {
+			sx, sy := 1, 1
+			phaseX, phaseY := 0.0, 0.0
+			if c > 0 && (p.color == 1 || p.color == 2) {
+				chromaX, chromaY := p.chromaX, p.chromaY
+				sx, phaseX = 2, 0.5
+				if chromaX <= 4 {
+					phaseX = float64(chromaX) / 4
+				}
+				if p.color == 1 {
+					sy, phaseY = 2, 0.5
+					if chromaY <= 4 {
+						phaseY = float64(chromaY) / 4
+					}
+				}
+			}
+			v := jxrLowGrid{width: columns * 8 / sx, height: 8 / sy, xStep: 2 * sx, yStep: 2 * sy, xCenter: float64(sx)/2 + phaseX, yCenter: float64(sy)/2 + phaseY}
+			r.geometry[r.count], r.offsets[r.count] = v, samples
+			samples += v.width * v.height
+			r.count++
+		}
+	}
+	overhead := uint64(4096)
+	if totalChannels > 17 {
+		overhead += uint64(totalChannels) * 128
+	}
+	if uint64(samples)*16+overhead > work-base {
+		return nil, fmt.Errorf("%w: half reduced storage accounting", ErrInvalid)
+	}
+	for i := range r.cache {
+		r.cache[i] = make([]int64, samples)
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	ok = true
+	return r, nil
+}
+
+// jxrLowInverseRowWork 计算跨分块低带读取及六行首级邻域，DC模式不分配逆变换环
+// 入参: source 完整原始流, bands 一或二
+// 返回: uint64 活动工作额度，非法几何或溢出返回最大值
+func jxrLowInverseRowWork(source *jxrStream, bands int) uint64 {
+	tileBands := bands
+	if source.decodeBand == BandDC {
+		tileBands = 1
+	}
+	work := jxrLowTileRowsWork(source, tileBands)
+	if work == ^uint64(0) || bands == 1 {
+		return work
+	}
+	channels, planes := uint64(source.primary.channels), uint64(1)
+	if source.alpha != nil {
+		channels += uint64(source.alpha.channels)
+		planes++
+	}
+	width := uint64(source.header.columns[len(source.header.columns)-1])
+	stride := channels*128 + planes*6
+	if 2048 > ^uint64(0)-work || width > (^uint64(0)-work-2048)/6/stride {
+		return ^uint64(0)
+	}
+	return work + 2048 + width*stride*6
+}
+
+// newJXRLowInverseRows 在读取前建立固定低频窗口，DC输出仍为反量化系数，LP输出为首级逆变换后的粗网格
+// 入参: ctx Context, data 可选原流切片, source 完整原始流, bands 一或二, maximum 读取和重建总额度
+// 返回: *jxrLowInverseRows 低频阶段游标, error 索引、资源或取消错误
+func newJXRLowInverseRows(ctx context.Context, data []byte, source *jxrStream, bands int, maximum uint64) (*jxrLowInverseRows, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if jxrLowInverseRowWork(source, bands) > min(maximum, uint64(^uint(0)>>1)) {
+		return nil, fmt.Errorf("%w: reduced low inverse row budget", ErrLimit)
+	}
+	tileBands := bands
+	if source.decodeBand == BandDC {
+		tileBands = 1
+	}
+	rows, err := newJXRLowTileRows(ctx, data, source, tileBands, maximum)
+	if err != nil {
+		return nil, err
+	}
+	frame := jxrRowReconstructionStream(source)
+	r := &jxrLowInverseRows{rows: rows, width: int(frame.header.columns[1]), height: int(frame.header.rows[1]), dcOnly: bands == 1}
+	if r.dcOnly {
+		return r, nil
+	}
+	r.pipeline.header, r.pipeline.width, r.pipeline.height = source.header, r.width, r.height
+	h := frame.header
+	h.height, h.top, h.bottom, h.rows = 48, 0, 0, []uint32{0, 3}
+	for _, buffer := range []*jxrCoefficientImage{&r.pipeline.raw, &r.pipeline.work} {
+		buffer.header = h
+		for index, plane := range [2]*jxrPlane{&source.primary, source.alpha} {
+			if plane == nil {
+				continue
+			}
+			current := jxrCoefficients{plane: *plane, longWord: h.longWord, low: make([]int32, r.width*3*plane.channels*16), info: make([]jxrMacroInfo, r.width*3)}
+			if index == 0 {
+				buffer.primary = current
+			} else {
+				buffer.alpha = &current
+			}
+		}
+	}
+	return r, ctx.Err()
+}
+
+// jxrLowSpatialRowWork 以既有完整行预算减去整行高通存储并计入独立宏块工作，不将消费语法误报为跳过输入
+// 入参: s 原始空间流, tile 原分块编号
+// 返回: uint64 目标低通行与全部熵工作额度，非法布局或溢出返回最大值
+func jxrLowSpatialRowWork(s *jxrStream, tile int) uint64 {
+	work := jxrSpatialRowWork(s, tile)
+	if work == ^uint64(0) {
+		return work
+	}
+	channels, planes := s.primary.channels, uint64(1)
+	if s.alpha != nil {
+		channels += s.alpha.channels
+		planes++
+	}
+	if channels < 1 || channels > rasterMaxComponents+1 {
+		return ^uint64(0)
+	}
+	x := tile % (len(s.header.columns) - 1)
+	width := uint64(s.header.columns[x+1] - s.header.columns[x])
+	removed := width * uint64(channels) * 256 * 4
+	if removed > work {
+		return ^uint64(0)
+	}
+	work -= removed
+	extra := uint64(channels)*272*4 + planes*6 + 1024
+	if extra > ^uint64(0)-work {
+		return ^uint64(0)
+	}
+	return work + extra
+}
+
+// newJXRLowSpatialRows 建立空间交错低带读取器，保留真实主alpha频带声明与单独预测状态
+// 入参: ctx Context, data 原始切片, s 原始空间流, tile 原块序号, bands 一或二，选择DC或DC加LP, maximum 合计工作额度
+// 返回: *jxrLowSpatialRows 连续行读取器, error 参数、容量、包或取消错误
+func newJXRLowSpatialRows(ctx context.Context, data []byte, s *jxrStream, tile, bands int, maximum uint64) (*jxrLowSpatialRows, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if bands < 1 || bands > 2 {
+		return nil, fmt.Errorf("%w: spatial low frequency selection", ErrInvalid)
+	}
+	if jxrLowSpatialRowWork(s, tile) > min(maximum, uint64(^uint(0)>>1)) {
+		return nil, fmt.Errorf("%w: spatial low frequency row budget", ErrLimit)
+	}
+	if tile >= len(s.packets) {
+		return nil, fmt.Errorf("%w: spatial low frequency packet", ErrInvalid)
+	}
+	columns := len(s.header.columns) - 1
+	x, y := tile%columns, tile/columns
+	r := &jxrLowSpatialRows{bits: jxrPacketReader(data, s, tile), width: int(s.header.columns[x+1] - s.header.columns[x]), height: int(s.header.rows[y+1] - s.header.rows[y]), bands: bands}
+	r.image.header, r.macro.header = s.header, s.header
+	if s.input != nil {
+		r.bits.input = &jxrReaderAt{source: s.input.source, ctx: ctx, base: s.input.base, size: s.input.size}
+	}
+	for index, plane := range [2]*jxrPlane{&s.primary, s.alpha} {
+		if plane == nil {
+			continue
+		}
+		current := jxrCoefficients{plane: *plane, longWord: s.header.longWord, low: make([]int32, r.width*plane.channels*16), info: make([]jxrMacroInfo, r.width)}
+		macro := newJXRCoefficients(plane, 1, s.header.longWord)
+		macro.highDirty = make([]uint16, plane.channels)
+		if index == 0 {
+			r.image.primary, r.macro.primary = current, macro
+		} else {
+			r.image.alpha, r.macro.alpha = &current, &macro
+		}
+		r.quant[index] = newJXRTileQuant(plane)
+		var err error
+		r.rows[index], err = newJXRTileRow(ctx, r.width, plane.channels, maximum)
+		if err != nil {
+			return nil, err
+		}
+		r.scratch[index], err = newJXRDecodedMacro(ctx, plane.channels, maximum)
+		if err != nil {
+			return nil, err
+		}
+		r.dc[index], r.lp[index], r.hp[index] = newJXRDC(), newJXRLP(), newJXRHP()
+	}
+	packet, err := readJXRPacket(&r.bits, s, -1, &r.quant)
+	if err != nil {
+		return nil, err
+	}
+	r.trim = packet.trim
+	return r, ctx.Err()
+}
+
+// jxrLowTileRowsWork 计算当前块行各列状态、连续低通目标及频率物理目录，不随已完成块行累积
+// 入参: s 完整原始流, bands 选择一或两个低频带
+// 返回: uint64 合计活动额度，无效几何或溢出返回最大值
+func jxrLowTileRowsWork(s *jxrStream, bands int) uint64 {
+	columns, rows := len(s.header.columns)-1, len(s.header.rows)-1
+	if columns < 1 || columns > 4096 || rows < 1 || rows > 4096 || bands < 1 || bands > 2 || s.primary.bands > 3 {
+		return ^uint64(0)
+	}
+	channels, planes := uint64(s.primary.channels), uint64(1)
+	if s.alpha != nil {
+		channels += uint64(s.alpha.channels)
+		planes++
+	}
+	if channels == 0 || channels > rasterMaxComponents+1 {
+		return ^uint64(0)
+	}
+	width := uint64(s.header.columns[columns])
+	stride := channels*128 + planes*6
+	if width > (^uint64(0)-1024-uint64(columns)*16)/stride {
+		return ^uint64(0)
+	}
+	work := uint64(1024) + uint64(columns)*16 + width*stride
+	plan := jxrLowFrequencyPlan{source: s, selected: min(bands, 4-int(s.primary.bands))}
+	if s.header.frequency {
+		amount := s.headerWork()
+		if amount > ^uint64(0)-work || 256 > ^uint64(0)-work-amount || uint64(len(s.packets)) > (^uint64(0)-work-amount-256)/8 {
+			return ^uint64(0)
+		}
+		work += amount + uint64(len(s.packets))*8 + 256
+	}
+	for column := range columns {
+		amount := jxrLowSpatialRowWork(s, column)
+		if s.header.frequency {
+			amount = plan.rowWork(column)
+		} else if s.input != nil {
+			if amount > ^uint64(0)-jxrReaderAtWork {
+				return ^uint64(0)
+			}
+			amount += jxrReaderAtWork
+		}
+		if amount > ^uint64(0)-work {
+			return ^uint64(0)
+		}
+		work += amount
+	}
+	return work
+}
+
+// newJXRLowTileRows 读取前预检全宽额度，原始索引和当前低通目标分别保留而不创建整图系数
+// 入参: ctx Context, data 可选原流切片, source 完整原始流, bands 一或二, maximum 当前行总额度
+// 返回: *jxrLowTileRows 跨分块连续低通行, error 索引、资源或取消错误
+func newJXRLowTileRows(ctx context.Context, data []byte, source *jxrStream, bands int, maximum uint64) (*jxrLowTileRows, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if jxrLowTileRowsWork(source, bands) > min(maximum, uint64(^uint(0)>>1)) {
+		return nil, fmt.Errorf("%w: reduced tile row working budget", ErrLimit)
+	}
+	columns := len(source.header.columns) - 1
+	r := &jxrLowTileRows{source: *source, data: data, maximum: maximum, bands: bands, activeRow: -1, readers: make([]jxrLowTileReader, columns)}
+	if r.source.header.frequency {
+		var err error
+		r.plan, err = newJXRLowFrequencyPlan(ctx, &r.source, bands, maximum)
+		if err != nil {
+			return nil, err
+		}
+	}
+	width := int(source.header.columns[columns])
+	r.image.header = jxrRowReconstructionStream(source).header
+	r.image.header.height, r.image.header.top, r.image.header.bottom, r.image.header.rows = 16, 0, 0, []uint32{0, 1}
+	for index, plane := range [2]*jxrPlane{&source.primary, source.alpha} {
+		if plane == nil {
+			continue
+		}
+		current := jxrCoefficients{plane: *plane, longWord: source.header.longWord, low: make([]int32, width*plane.channels*16), info: make([]jxrMacroInfo, width)}
+		if index == 0 {
+			r.image.primary = current
+		} else {
+			r.image.alpha = &current
+		}
+	}
+	return r, ctx.Err()
+}
+
+// DecodeReduced 按二、四、八或十六缩减分母从必要重建阶段生成全采样独立原生粗图，保留原生数值、颜色、ICC及预乘状态
+// 未知色度相位按ITU-T T.832默认居中相位处理，四倍及以上仅重建低频带并忽略未选频率包，逐行有界工作内存不含输出粗图，NewDecoderAt按需读取
+// 入参: ctx Context，nil采用Background, divisor 缩减分母（二、四、八或十六）
+// 返回: *Raster 独立完整采样原生粗图, error 参数、能力、数据、资源、关闭、读取或取消错误
+func (d *Decoder) DecodeReduced(ctx context.Context, divisor int) (*Raster, error) {
+	if d == nil {
+		return nil, ErrClosed
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	raster, err := d.decodeReducedLocked(ctx, divisor)
+	if err != nil {
+		return nil, wrapJXRError("Decoder.DecodeReduced", err)
+	}
+	return raster, nil
 }
 
 // decodeReducedLocked 在独占锁内预检总活动额度，再以各自两条粗行配对主流及独立透明度
@@ -364,114 +935,6 @@ func (d *Decoder) decodeReducedLocked(ctx context.Context, divisor int) (*Raster
 	return output, ctx.Err()
 }
 
-// jxrReducedRowWork 计算所需重建阶段、两条粗代表值行及固定描述的合计，不包含最终图像和调用方输入
-// 入参: source 完整流, divisor 二、四、八或十六
-// 返回: uint64 工作额度，无效布局或溢出返回最大值
-func jxrReducedRowWork(source *jxrStream, divisor int) uint64 {
-	if source == nil || len(source.header.columns) < 2 {
-		return ^uint64(0)
-	}
-	work := jxrLowGridRowWork(source, divisor)
-	if divisor == 2 {
-		work = jxrStreamingRowWork(source)
-	}
-	if work > ^uint64(0)-4096 {
-		return ^uint64(0)
-	}
-	perMacro := uint64(0)
-	totalChannels := uint64(0)
-	for _, plane := range [2]*jxrPlane{&source.primary, source.alpha} {
-		if plane == nil {
-			continue
-		}
-		if plane.channels < 1 || plane.channels > rasterMaxComponents {
-			return ^uint64(0)
-		}
-		totalChannels += uint64(plane.channels)
-		for component := range plane.channels {
-			cells := uint64(1)
-			if divisor != 16 {
-				cells = uint64((16 / divisor) * (16 / divisor))
-				if component > 0 && (plane.color == 1 || plane.color == 2) {
-					cells /= 2
-					if plane.color == 1 {
-						cells /= 2
-					}
-				}
-			}
-			perMacro += cells
-		}
-	}
-	overhead := uint64(4096)
-	if totalChannels > 17 {
-		overhead += totalChannels * 128
-	}
-	if work > ^uint64(0)-overhead {
-		return ^uint64(0)
-	}
-	width := uint64(source.header.columns[len(source.header.columns)-1])
-	if perMacro == 0 || width > (^uint64(0)-work-overhead)/16/perMacro {
-		return ^uint64(0)
-	}
-	return work + overhead + width*perMacro*16
-}
-
-// newJXRReducedRows 预检总额度后建立必要频带的重建游标及两行缓存
-// 入参: ctx Context, data 可选原始流切片, source 完整流, divisor 缩减分母, maximum 总阶段额度
-// 返回: *jxrReducedRows 固定邻行缓存, error 资源、结构、能力或取消错误
-func newJXRReducedRows(ctx context.Context, data []byte, source *jxrStream, divisor int, maximum uint64) (*jxrReducedRows, error) {
-	if err := ctx.Err(); err != nil {
-		return nil, err
-	}
-	work := jxrReducedRowWork(source, divisor)
-	if work > min(maximum, uint64(^uint(0)>>1)) {
-		return nil, fmt.Errorf("%w: reduced representative row budget", ErrLimit)
-	}
-	lowWork := jxrLowGridRowWork(source, divisor)
-	if divisor == 2 {
-		return newJXRHalfReducedRows(ctx, data, source, maximum)
-	}
-	low, err := newJXRLowGridRows(ctx, data, source, divisor, lowWork)
-	if err != nil {
-		return nil, err
-	}
-	totalChannels := source.primary.channels
-	if source.alpha != nil {
-		totalChannels += source.alpha.channels
-	}
-	r := &jxrReducedRows{low: low, height: int(source.header.rows[len(source.header.rows)-1]), geometry: make([]jxrLowGrid, totalChannels), offsets: make([]int, totalChannels)}
-	coeff := &low.inverse.rows.image
-	samples := 0
-	for _, c := range [2]*jxrCoefficients{&coeff.primary, coeff.alpha} {
-		if c == nil {
-			continue
-		}
-		if c.plane.channels > len(r.geometry)-r.count {
-			return nil, fmt.Errorf("%w: reduced representative component capacity", ErrLimit)
-		}
-		views, err := c.lowGridViews(&coeff.header, divisor, r.geometry[r.count:r.count])
-		if err != nil {
-			return nil, err
-		}
-		for _, v := range views {
-			r.offsets[r.count] = samples
-			samples += v.width * v.height
-			r.count++
-		}
-	}
-	overhead := uint64(4096)
-	if totalChannels > 17 {
-		overhead += uint64(totalChannels) * 128
-	}
-	if uint64(samples)*16+overhead > work-lowWork {
-		return nil, fmt.Errorf("%w: reduced representative storage accounting", ErrInvalid)
-	}
-	for i := range r.cache {
-		r.cache[i] = make([]int64, samples)
-	}
-	return r, ctx.Err()
-}
-
 // ensure 单向推进到所需宏块行并复制已归一化值，不在移动低频窗口后继续引用旧系数
 // 入参: ctx Context, row 包含在图内的目标宏块行
 // 返回: error 行序、熵、数值或取消错误
@@ -548,46 +1011,6 @@ func (r *jxrReducedRows) at(component, x, y int) (int64, error) {
 		return 0, fmt.Errorf("%w: reduced representative cache coordinate", ErrInvalid)
 	}
 	return r.cache[row%2][r.offsets[component]+y%v.height*v.width+x], nil
-}
-
-// newJXRLowFrequencyPlan 在既有频率索引上建立选择性读取计划，跳过未选频带
-// 入参: ctx Context, source 完整原始频率流, bands 一或二，分别选择DC及DC加LP, maximum 排序目录及源头额度
-// 返回: *jxrLowFrequencyPlan 独立操作计划, error 参数、索引、能力、资源或取消错误
-func newJXRLowFrequencyPlan(ctx context.Context, source *jxrStream, bands int, maximum uint64) (*jxrLowFrequencyPlan, error) {
-	if err := ctx.Err(); err != nil {
-		return nil, err
-	}
-	if source == nil || !source.header.frequency || source.primary.bands > 3 || bands < 1 || bands > 2 || len(source.header.columns) < 2 || len(source.header.rows) < 2 {
-		return nil, fmt.Errorf("%w: low frequency operation plan", ErrInvalid)
-	}
-	count := 4 - int(source.primary.bands)
-	tiles := uint64(len(source.header.columns)-1) * uint64(len(source.header.rows)-1)
-	if tiles*uint64(count) != uint64(len(source.packets)) || len(source.packets) == 0 {
-		return nil, fmt.Errorf("%w: low frequency original packet count", ErrInvalid)
-	}
-	if len(source.packets) > 1 && !source.header.index {
-		return nil, fmt.Errorf("%w: low frequency packet index", ErrInvalid)
-	}
-	work := source.headerWork()
-	if work > maximum || uint64(len(source.packets)) > (maximum-work)/8 || 256 > maximum-work-uint64(len(source.packets))*8 {
-		return nil, fmt.Errorf("%w: low frequency packet directory budget", ErrLimit)
-	}
-	physical := make([]uint64, 0, len(source.packets))
-	for index, offset := range source.packets {
-		if index&1023 == 0 {
-			if err := ctx.Err(); err != nil {
-				return nil, err
-			}
-		}
-		if offset != jxrPacketEscape {
-			physical = append(physical, offset)
-		}
-	}
-	slices.Sort(physical)
-	if err := ctx.Err(); err != nil {
-		return nil, err
-	}
-	return &jxrLowFrequencyPlan{source: source, physical: physical, count: count, selected: min(bands, count)}, nil
 }
 
 // packet 为选中包建立严格物理上界的独立窗口，索引可非单调，预取也不能越过下一物理包
@@ -669,58 +1092,6 @@ func (p *jxrLowFrequencyPlan) rowWork(tile int) uint64 {
 		work += windows
 	}
 	return work
-}
-
-// newJXRLowFrequencyRows 在总额度内创建当前块的低频行状态，原始每块包数始终用于索引
-// 入参: ctx Context, data 可选切片, plan 低频操作计划, tile 原块序号, maximum 行状态及目标额度
-// 返回: *jxrLowFrequencyRows 连续读取器, error 包、资源或取消错误
-func newJXRLowFrequencyRows(ctx context.Context, data []byte, plan *jxrLowFrequencyPlan, tile int, maximum uint64) (*jxrLowFrequencyRows, error) {
-	if err := ctx.Err(); err != nil {
-		return nil, err
-	}
-	if plan.rowWork(tile) > min(maximum, uint64(^uint(0)>>1)) {
-		return nil, fmt.Errorf("%w: low frequency row working budget", ErrLimit)
-	}
-	s := plan.source
-	columns := len(s.header.columns) - 1
-	x, y := tile%columns, tile/columns
-	r := &jxrLowFrequencyRows{width: int(s.header.columns[x+1] - s.header.columns[x]), height: int(s.header.rows[y+1] - s.header.rows[y]), bands: plan.selected}
-	r.image.header = s.header
-	for index, plane := range [2]*jxrPlane{&s.primary, s.alpha} {
-		if plane == nil {
-			continue
-		}
-		current := jxrCoefficients{plane: *plane, longWord: s.header.longWord, low: make([]int32, r.width*plane.channels*16), info: make([]jxrMacroInfo, r.width)}
-		if index == 0 {
-			r.image.primary = current
-		} else {
-			r.image.alpha = &current
-		}
-		r.quant[index] = newJXRTileQuant(plane)
-		var err error
-		r.scratch[index], err = newJXRDecodedMacro(ctx, plane.channels, maximum)
-		if err != nil {
-			return nil, err
-		}
-		for band := range min(r.bands, 4-int(plane.bands)) {
-			r.rows[band][index], err = newJXRTileRow(ctx, r.width, plane.channels, maximum)
-			if err != nil {
-				return nil, err
-			}
-		}
-		r.dc[index], r.lp[index] = newJXRDC(), newJXRLP()
-	}
-	for band := range r.bands {
-		var err error
-		r.bits[band], err = plan.packet(ctx, data, tile*plan.count+band)
-		if err != nil {
-			return nil, err
-		}
-		if _, err := readJXRPacket(&r.bits[band], s, band, &r.quant); err != nil {
-			return nil, err
-		}
-	}
-	return r, ctx.Err()
 }
 
 // readRow 读取一行选中频带并恢复真实预测及反量化，目标只含低通，未选频带不被解释或验证
@@ -904,62 +1275,6 @@ func (v *jxrLowGrid) value(x, y int) (int64, error) {
 	return (sum + 1<<(v.shift-1)) >> v.shift, nil
 }
 
-// jxrLowGridRowWork 计入低频游标及固定粗网格描述，不计调用方持有的原始输入或最终图像
-// 入参: source 完整原始流, divisor 四、八或十六
-// 返回: uint64 活动工作额度，参数无效或溢出返回最大值
-func jxrLowGridRowWork(source *jxrStream, divisor int) uint64 {
-	if source == nil || divisor != 4 && divisor != 8 && divisor != 16 {
-		return ^uint64(0)
-	}
-	bands := 2
-	if divisor == 16 {
-		bands = 1
-	}
-	overhead := uint64(4096)
-	if source.primary.channels > 16 {
-		overhead += uint64(source.primary.channels) * 128
-	}
-	work := jxrLowInverseRowWork(source, bands)
-	if work > ^uint64(0)-overhead {
-		return ^uint64(0)
-	}
-	return work + overhead
-}
-
-// newJXRLowGridRows 在任何输入读取前预留全部阶段工作额度，粗网格中心仍采用原编码坐标
-// 入参: ctx Context, data 可选原始流切片, source 完整流, divisor 四、八或十六, maximum 总阶段额度
-// 返回: *jxrLowGridRows 可重试建立的独立游标, error 参数、资源、能力或取消错误
-func newJXRLowGridRows(ctx context.Context, data []byte, source *jxrStream, divisor int, maximum uint64) (*jxrLowGridRows, error) {
-	if err := ctx.Err(); err != nil {
-		return nil, err
-	}
-	if divisor != 4 && divisor != 8 && divisor != 16 {
-		return nil, fmt.Errorf("%w: reduced row divisor", ErrInvalid)
-	}
-	if source == nil {
-		return nil, fmt.Errorf("%w: reduced row source", ErrInvalid)
-	}
-	if source.primary.channels < 1 || source.primary.channels > rasterMaxComponents || source.alpha != nil && source.alpha.channels > 1 {
-		return nil, fmt.Errorf("%w: reduced row component capacity", ErrLimit)
-	}
-	if jxrLowGridRowWork(source, divisor) > min(maximum, uint64(^uint(0)>>1)) {
-		return nil, fmt.Errorf("%w: reduced grid row budget", ErrLimit)
-	}
-	bands := 2
-	if divisor == 16 {
-		bands = 1
-	}
-	overhead := uint64(4096)
-	if source.primary.channels > 16 {
-		overhead += uint64(source.primary.channels) * 128
-	}
-	inverse, err := newJXRLowInverseRows(ctx, data, source, bands, maximum-overhead)
-	if err != nil {
-		return nil, err
-	}
-	return &jxrLowGridRows{inverse: inverse, primary: make([]jxrLowGrid, source.primary.channels), divisor: divisor}, ctx.Err()
-}
-
 // next 交出一个宏块行内的粗网格借用视图，下一次调用会覆盖系数及描述，透明度与主平面同步
 // 入参: ctx Context
 // 返回: []jxrLowGrid 主分量, []jxrLowGrid 交织透明度或nil, int 全图宏块行号, error 结束或读取错误
@@ -994,84 +1309,6 @@ func (r *jxrLowGridRows) next(ctx context.Context) ([]jxrLowGrid, []jxrLowGrid, 
 		output[plane] = views
 	}
 	return output[0], output[1], index, ctx.Err()
-}
-
-// newJXRHalfReducedRows 在完整频带的固定重建邻行之外只分配两条半速代表行，不分配整幅原尺寸样本
-// 入参: ctx Context, data 可选码流切片, source 完整码流, maximum 总行工作额度
-// 返回: *jxrReducedRows 半速游标, error 结构、能力、资源或取消错误
-func newJXRHalfReducedRows(ctx context.Context, data []byte, source *jxrStream, maximum uint64) (*jxrReducedRows, error) {
-	work := jxrReducedRowWork(source, 2)
-	if work > min(maximum, uint64(^uint(0)>>1)) {
-		return nil, fmt.Errorf("%w: half reduced row budget", ErrLimit)
-	}
-	base := jxrStreamingRowWork(source)
-	reader, err := newJXRStreamRows(ctx, data, source, base)
-	if err != nil {
-		return nil, err
-	}
-	rows, err := newJXRReconstructedRows(ctx, source, reader, base)
-	if err != nil {
-		releaseJXRRowReader(reader)
-		return nil, err
-	}
-	ok := false
-	defer func() {
-		if !ok {
-			releaseJXRRowReader(reader)
-			rows.release()
-		}
-	}()
-	totalChannels := source.primary.channels
-	if source.alpha != nil {
-		totalChannels += source.alpha.channels
-	}
-	r := &jxrReducedRows{half: rows, height: rows.height, geometry: make([]jxrLowGrid, totalChannels), offsets: make([]int, totalChannels)}
-	columns := int(source.header.columns[len(source.header.columns)-1])
-	samples := 0
-	for _, p := range [2]*jxrPlane{&source.primary, source.alpha} {
-		if p == nil {
-			continue
-		}
-		if p.channels < 1 || p.channels > len(r.geometry)-r.count {
-			return nil, fmt.Errorf("%w: half reduced component capacity", ErrLimit)
-		}
-		for c := range p.channels {
-			sx, sy := 1, 1
-			phaseX, phaseY := 0.0, 0.0
-			if c > 0 && (p.color == 1 || p.color == 2) {
-				chromaX, chromaY := p.chromaX, p.chromaY
-				sx, phaseX = 2, 0.5
-				if chromaX <= 4 {
-					phaseX = float64(chromaX) / 4
-				}
-				if p.color == 1 {
-					sy, phaseY = 2, 0.5
-					if chromaY <= 4 {
-						phaseY = float64(chromaY) / 4
-					}
-				}
-			}
-			v := jxrLowGrid{width: columns * 8 / sx, height: 8 / sy, xStep: 2 * sx, yStep: 2 * sy, xCenter: float64(sx)/2 + phaseX, yCenter: float64(sy)/2 + phaseY}
-			r.geometry[r.count], r.offsets[r.count] = v, samples
-			samples += v.width * v.height
-			r.count++
-		}
-	}
-	overhead := uint64(4096)
-	if totalChannels > 17 {
-		overhead += uint64(totalChannels) * 128
-	}
-	if uint64(samples)*16+overhead > work-base {
-		return nil, fmt.Errorf("%w: half reduced storage accounting", ErrInvalid)
-	}
-	for i := range r.cache {
-		r.cache[i] = make([]int64, samples)
-	}
-	if err := ctx.Err(); err != nil {
-		return nil, err
-	}
-	ok = true
-	return r, nil
 }
 
 // release 归还半尺寸缩减行游标持有的池化系数与熵读取器缓冲
@@ -1124,74 +1361,6 @@ func (r *jxrReducedRows) readHalf(ctx context.Context) error {
 	}
 	r.next++
 	return ctx.Err()
-}
-
-// jxrLowInverseRowWork 计算跨分块低带读取及六行首级邻域，DC模式不分配逆变换环
-// 入参: source 完整原始流, bands 一或二
-// 返回: uint64 活动工作额度，非法几何或溢出返回最大值
-func jxrLowInverseRowWork(source *jxrStream, bands int) uint64 {
-	tileBands := bands
-	if source.decodeBand == BandDC {
-		tileBands = 1
-	}
-	work := jxrLowTileRowsWork(source, tileBands)
-	if work == ^uint64(0) || bands == 1 {
-		return work
-	}
-	channels, planes := uint64(source.primary.channels), uint64(1)
-	if source.alpha != nil {
-		channels += uint64(source.alpha.channels)
-		planes++
-	}
-	width := uint64(source.header.columns[len(source.header.columns)-1])
-	stride := channels*128 + planes*6
-	if 2048 > ^uint64(0)-work || width > (^uint64(0)-work-2048)/6/stride {
-		return ^uint64(0)
-	}
-	return work + 2048 + width*stride*6
-}
-
-// newJXRLowInverseRows 在读取前建立固定低频窗口，DC输出仍为反量化系数，LP输出为首级逆变换后的粗网格
-// 入参: ctx Context, data 可选原流切片, source 完整原始流, bands 一或二, maximum 读取和重建总额度
-// 返回: *jxrLowInverseRows 低频阶段游标, error 索引、资源或取消错误
-func newJXRLowInverseRows(ctx context.Context, data []byte, source *jxrStream, bands int, maximum uint64) (*jxrLowInverseRows, error) {
-	if err := ctx.Err(); err != nil {
-		return nil, err
-	}
-	if jxrLowInverseRowWork(source, bands) > min(maximum, uint64(^uint(0)>>1)) {
-		return nil, fmt.Errorf("%w: reduced low inverse row budget", ErrLimit)
-	}
-	tileBands := bands
-	if source.decodeBand == BandDC {
-		tileBands = 1
-	}
-	rows, err := newJXRLowTileRows(ctx, data, source, tileBands, maximum)
-	if err != nil {
-		return nil, err
-	}
-	frame := jxrRowReconstructionStream(source)
-	r := &jxrLowInverseRows{rows: rows, width: int(frame.header.columns[1]), height: int(frame.header.rows[1]), dcOnly: bands == 1}
-	if r.dcOnly {
-		return r, nil
-	}
-	r.pipeline.header, r.pipeline.width, r.pipeline.height = source.header, r.width, r.height
-	h := frame.header
-	h.height, h.top, h.bottom, h.rows = 48, 0, 0, []uint32{0, 3}
-	for _, buffer := range []*jxrCoefficientImage{&r.pipeline.raw, &r.pipeline.work} {
-		buffer.header = h
-		for index, plane := range [2]*jxrPlane{&source.primary, source.alpha} {
-			if plane == nil {
-				continue
-			}
-			current := jxrCoefficients{plane: *plane, longWord: h.longWord, low: make([]int32, r.width*3*plane.channels*16), info: make([]jxrMacroInfo, r.width*3)}
-			if index == 0 {
-				buffer.primary = current
-			} else {
-				buffer.alpha = &current
-			}
-		}
-	}
-	return r, ctx.Err()
 }
 
 // next 逐行交出未格式化粗系数，保留真实软硬边界，仅在首级重叠模式需要时读取下一邻行
@@ -1254,91 +1423,6 @@ func (r *jxrLowInverseRows) next(ctx context.Context) (*jxrCoefficientImage, int
 	p.work.header.top = uint32(core.Min.Y * 16)
 	r.nextRow++
 	return &p.work, row, ctx.Err()
-}
-
-// jxrLowSpatialRowWork 以既有完整行预算减去整行高通存储并计入独立宏块工作，不将消费语法误报为跳过输入
-// 入参: s 原始空间流, tile 原分块编号
-// 返回: uint64 目标低通行与全部熵工作额度，非法布局或溢出返回最大值
-func jxrLowSpatialRowWork(s *jxrStream, tile int) uint64 {
-	work := jxrSpatialRowWork(s, tile)
-	if work == ^uint64(0) {
-		return work
-	}
-	channels, planes := s.primary.channels, uint64(1)
-	if s.alpha != nil {
-		channels += s.alpha.channels
-		planes++
-	}
-	if channels < 1 || channels > rasterMaxComponents+1 {
-		return ^uint64(0)
-	}
-	x := tile % (len(s.header.columns) - 1)
-	width := uint64(s.header.columns[x+1] - s.header.columns[x])
-	removed := width * uint64(channels) * 256 * 4
-	if removed > work {
-		return ^uint64(0)
-	}
-	work -= removed
-	extra := uint64(channels)*272*4 + planes*6 + 1024
-	if extra > ^uint64(0)-work {
-		return ^uint64(0)
-	}
-	return work + extra
-}
-
-// newJXRLowSpatialRows 建立空间交错低带读取器，保留真实主alpha频带声明与单独预测状态
-// 入参: ctx Context, data 原始切片, s 原始空间流, tile 原块序号, bands 一或二，选择DC或DC加LP, maximum 合计工作额度
-// 返回: *jxrLowSpatialRows 连续行读取器, error 参数、容量、包或取消错误
-func newJXRLowSpatialRows(ctx context.Context, data []byte, s *jxrStream, tile, bands int, maximum uint64) (*jxrLowSpatialRows, error) {
-	if err := ctx.Err(); err != nil {
-		return nil, err
-	}
-	if bands < 1 || bands > 2 {
-		return nil, fmt.Errorf("%w: spatial low frequency selection", ErrInvalid)
-	}
-	if jxrLowSpatialRowWork(s, tile) > min(maximum, uint64(^uint(0)>>1)) {
-		return nil, fmt.Errorf("%w: spatial low frequency row budget", ErrLimit)
-	}
-	if tile >= len(s.packets) {
-		return nil, fmt.Errorf("%w: spatial low frequency packet", ErrInvalid)
-	}
-	columns := len(s.header.columns) - 1
-	x, y := tile%columns, tile/columns
-	r := &jxrLowSpatialRows{bits: jxrPacketReader(data, s, tile), width: int(s.header.columns[x+1] - s.header.columns[x]), height: int(s.header.rows[y+1] - s.header.rows[y]), bands: bands}
-	r.image.header, r.macro.header = s.header, s.header
-	if s.input != nil {
-		r.bits.input = &jxrReaderAt{source: s.input.source, ctx: ctx, base: s.input.base, size: s.input.size}
-	}
-	for index, plane := range [2]*jxrPlane{&s.primary, s.alpha} {
-		if plane == nil {
-			continue
-		}
-		current := jxrCoefficients{plane: *plane, longWord: s.header.longWord, low: make([]int32, r.width*plane.channels*16), info: make([]jxrMacroInfo, r.width)}
-		macro := newJXRCoefficients(plane, 1, s.header.longWord)
-		macro.highDirty = make([]uint16, plane.channels)
-		if index == 0 {
-			r.image.primary, r.macro.primary = current, macro
-		} else {
-			r.image.alpha, r.macro.alpha = &current, &macro
-		}
-		r.quant[index] = newJXRTileQuant(plane)
-		var err error
-		r.rows[index], err = newJXRTileRow(ctx, r.width, plane.channels, maximum)
-		if err != nil {
-			return nil, err
-		}
-		r.scratch[index], err = newJXRDecodedMacro(ctx, plane.channels, maximum)
-		if err != nil {
-			return nil, err
-		}
-		r.dc[index], r.lp[index], r.hp[index] = newJXRDC(), newJXRLP(), newJXRHP()
-	}
-	packet, err := readJXRPacket(&r.bits, s, -1, &r.quant)
-	if err != nil {
-		return nil, err
-	}
-	r.trim = packet.trim
-	return r, ctx.Err()
 }
 
 // readRow 推进完整空间行语法并丢弃高通结果，不执行高通反量化或空间逆变换，结果仍非最终缩减像素
@@ -1419,90 +1503,6 @@ func (r *jxrLowSpatialRows) readRow(ctx context.Context) error {
 		r.bits.align(true)
 	}
 	return r.bits.err
-}
-
-// jxrLowTileRowsWork 计算当前块行各列状态、连续低通目标及频率物理目录，不随已完成块行累积
-// 入参: s 完整原始流, bands 选择一或两个低频带
-// 返回: uint64 合计活动额度，无效几何或溢出返回最大值
-func jxrLowTileRowsWork(s *jxrStream, bands int) uint64 {
-	columns, rows := len(s.header.columns)-1, len(s.header.rows)-1
-	if columns < 1 || columns > 4096 || rows < 1 || rows > 4096 || bands < 1 || bands > 2 || s.primary.bands > 3 {
-		return ^uint64(0)
-	}
-	channels, planes := uint64(s.primary.channels), uint64(1)
-	if s.alpha != nil {
-		channels += uint64(s.alpha.channels)
-		planes++
-	}
-	if channels == 0 || channels > rasterMaxComponents+1 {
-		return ^uint64(0)
-	}
-	width := uint64(s.header.columns[columns])
-	stride := channels*128 + planes*6
-	if width > (^uint64(0)-1024-uint64(columns)*16)/stride {
-		return ^uint64(0)
-	}
-	work := uint64(1024) + uint64(columns)*16 + width*stride
-	plan := jxrLowFrequencyPlan{source: s, selected: min(bands, 4-int(s.primary.bands))}
-	if s.header.frequency {
-		amount := s.headerWork()
-		if amount > ^uint64(0)-work || 256 > ^uint64(0)-work-amount || uint64(len(s.packets)) > (^uint64(0)-work-amount-256)/8 {
-			return ^uint64(0)
-		}
-		work += amount + uint64(len(s.packets))*8 + 256
-	}
-	for column := range columns {
-		amount := jxrLowSpatialRowWork(s, column)
-		if s.header.frequency {
-			amount = plan.rowWork(column)
-		} else if s.input != nil {
-			if amount > ^uint64(0)-jxrReaderAtWork {
-				return ^uint64(0)
-			}
-			amount += jxrReaderAtWork
-		}
-		if amount > ^uint64(0)-work {
-			return ^uint64(0)
-		}
-		work += amount
-	}
-	return work
-}
-
-// newJXRLowTileRows 读取前预检全宽额度，原始索引和当前低通目标分别保留而不创建整图系数
-// 入参: ctx Context, data 可选原流切片, source 完整原始流, bands 一或二, maximum 当前行总额度
-// 返回: *jxrLowTileRows 跨分块连续低通行, error 索引、资源或取消错误
-func newJXRLowTileRows(ctx context.Context, data []byte, source *jxrStream, bands int, maximum uint64) (*jxrLowTileRows, error) {
-	if err := ctx.Err(); err != nil {
-		return nil, err
-	}
-	if jxrLowTileRowsWork(source, bands) > min(maximum, uint64(^uint(0)>>1)) {
-		return nil, fmt.Errorf("%w: reduced tile row working budget", ErrLimit)
-	}
-	columns := len(source.header.columns) - 1
-	r := &jxrLowTileRows{source: *source, data: data, maximum: maximum, bands: bands, activeRow: -1, readers: make([]jxrLowTileReader, columns)}
-	if r.source.header.frequency {
-		var err error
-		r.plan, err = newJXRLowFrequencyPlan(ctx, &r.source, bands, maximum)
-		if err != nil {
-			return nil, err
-		}
-	}
-	width := int(source.header.columns[columns])
-	r.image.header = jxrRowReconstructionStream(source).header
-	r.image.header.height, r.image.header.top, r.image.header.bottom, r.image.header.rows = 16, 0, 0, []uint32{0, 1}
-	for index, plane := range [2]*jxrPlane{&source.primary, source.alpha} {
-		if plane == nil {
-			continue
-		}
-		current := jxrCoefficients{plane: *plane, longWord: source.header.longWord, low: make([]int32, width*plane.channels*16), info: make([]jxrMacroInfo, width)}
-		if index == 0 {
-			r.image.primary = current
-		} else {
-			r.image.alpha = &current
-		}
-	}
-	return r, ctx.Err()
 }
 
 // readRow 惰性切换原块行并拼接当前所有列，包行状态仍按各原块独立推进，结果不含高通行

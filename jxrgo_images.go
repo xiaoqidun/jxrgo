@@ -63,172 +63,6 @@ type jxrTileImagePlan struct {
 	identifier [16]byte
 }
 
-// ImageCount 计数JPEG XR容器目录链中的图像数量，独立码流固定返回一，不重建像素或校验各图像全部码流
-// 顺序遍历并检测目录环路，确保目录链接完整有效
-// 入参: ctx Context，nil采用Background
-// 返回: int 图像数量, error 目录、取消或关闭错误
-func (d *Decoder) ImageCount(ctx context.Context) (int, error) {
-	if d == nil {
-		return 0, ErrClosed
-	}
-	if ctx == nil {
-		ctx = context.Background()
-	}
-	d.mu.Lock()
-	defer d.mu.Unlock()
-	_, count, err := d.imageDirectory(ctx, -1)
-	if err != nil {
-		return 0, wrapJXRError("Decoder.ImageCount", err)
-	}
-	return count, nil
-}
-
-// ImageInfo 按ImageCount的索引顺序读取指定图像的独立信息，不改变默认首图及其缓存
-// ImageType保留预览及页序列标志，预览图的对应关系按目录顺序解释
-// 入参: ctx Context，nil采用Background, index 从零开始的目录序号
-// 返回: Info 独立元数据副本, error 序号、数据、资源、取消或关闭错误
-func (d *Decoder) ImageInfo(ctx context.Context, index int) (Info, error) {
-	if d == nil {
-		return Info{}, ErrClosed
-	}
-	if ctx == nil {
-		ctx = context.Background()
-	}
-	d.mu.Lock()
-	defer d.mu.Unlock()
-	selected, err := d.imageDecoder(ctx, index)
-	if err != nil {
-		return Info{}, wrapJXRError("Decoder.ImageInfo", err)
-	}
-	if err := selected.checkInfoCopy(); err != nil {
-		return Info{}, wrapJXRError("Decoder.ImageInfo", err)
-	}
-	info := cloneInfo(selected.info)
-	if err := ctx.Err(); err != nil {
-		return Info{}, err
-	}
-	if selected != d {
-		selected.emitWarnings()
-	}
-	return info, nil
-}
-
-// ImageDecoder 按ImageCount的索引顺序创建指定图像的独立子解码器，共享底层随机读取源与只读输入
-// 子解码器继承KeepOrientation、Band、Workers、LegacyHighpassPrediction、Warning及受控内存预算，支持Info、Decode、DecodeStrips、DecodeRegion、DecodeReduced与独立Close，与父解码器严格并发安全
-// 入参: ctx Context，nil采用Background, index 从零开始的目录序号
-// 返回: *Decoder 独立子图像解码器, error 序号、数据、资源、取消或关闭错误
-func (d *Decoder) ImageDecoder(ctx context.Context, index int) (*Decoder, error) {
-	if d == nil {
-		return nil, ErrClosed
-	}
-	if ctx == nil {
-		ctx = context.Background()
-	}
-	d.mu.Lock()
-	defer d.mu.Unlock()
-	selected, err := d.imageDecoderIndependent(ctx, index, nil)
-	if err != nil {
-		return nil, wrapJXRError("Decoder.ImageDecoder", err)
-	}
-	return selected, nil
-}
-
-// ImageDecoderWithOptions 按ImageCount的索引顺序创建指定图像的独立子解码器并允许显式覆写解码选项与独立预算
-// opts为nil时等价于ImageDecoder继承父解码器选项与剩余预算；opts非nil时为子解码器启用独立Limits、Workers、Band、KeepOrientation、LegacyHighpassPrediction与Warning，不受父第0页预算永久缩水影响
-// 入参: ctx Context，nil采用Background, index 从零开始的目录序号, opts 可选独立解码选项
-// 返回: *Decoder 独立子图像解码器, error 序号、选项、数据、资源、取消或关闭错误
-func (d *Decoder) ImageDecoderWithOptions(ctx context.Context, index int, opts *DecodeOptions) (*Decoder, error) {
-	if d == nil {
-		return nil, ErrClosed
-	}
-	if ctx == nil {
-		ctx = context.Background()
-	}
-	if _, _, err := parseJXRDecodeOptions(opts); err != nil {
-		return nil, wrapJXRError("Decoder.ImageDecoderWithOptions", err)
-	}
-	d.mu.Lock()
-	defer d.mu.Unlock()
-	selected, err := d.imageDecoderIndependent(ctx, index, opts)
-	if err != nil {
-		return nil, wrapJXRError("Decoder.ImageDecoderWithOptions", err)
-	}
-	return selected, nil
-}
-
-// DecodeImage 校验目录链接并重建指定图像，主图及独立透明度使用该目录自己的字段及码流
-// 不把整幅输入复制为单图文件，内存预算包含仍保留的首图索引和元数据
-// 入参: ctx Context，nil采用Background, index 从零开始的目录序号
-// 返回: *Raster 独立原生图像, error 序号、数据、能力、资源、取消或关闭错误
-func (d *Decoder) DecodeImage(ctx context.Context, index int) (*Raster, error) {
-	if d == nil {
-		return nil, ErrClosed
-	}
-	if ctx == nil {
-		ctx = context.Background()
-	}
-	d.mu.Lock()
-	defer d.mu.Unlock()
-	raster, err := d.decodeImageLocked(ctx, index)
-	if err != nil {
-		return nil, wrapJXRError("Decoder.DecodeImage", err)
-	}
-	return raster, nil
-}
-
-// decodeImageLocked 在持有父解码器锁时解码明确图像，保持首图和临时视图的预算规则
-// 入参: ctx Context, index 图像序号
-// 返回: *Raster 独占图像, error 解码或资源错误
-func (d *Decoder) decodeImageLocked(ctx context.Context, index int) (*Raster, error) {
-	selected, err := d.imageDecoder(ctx, index)
-	if err != nil {
-		return nil, err
-	}
-	if selected == d {
-		return d.decodeLocked(ctx, 0)
-	}
-	selected.emitWarnings()
-	return selected.decodeLocked(ctx, 0)
-}
-
-// imageDirectory 逐个检查目录并以常量空间检测链接环路，显式图像查询不忽略后续坏链接
-// 入参: ctx 已规范化Context, index 目标序号，负一表示只计数
-// 返回: jxrDirectory 目标目录视图, int 总数, error 目录、序号、取消或关闭错误
-func (d *Decoder) imageDirectory(ctx context.Context, index int) (jxrDirectory, int, error) {
-	if d.closed {
-		return jxrDirectory{}, 0, ErrClosed
-	}
-	if err := ctx.Err(); err != nil {
-		return jxrDirectory{}, 0, err
-	}
-	if len(d.data) < 8 || index < -1 {
-		return jxrDirectory{}, 0, fmt.Errorf("%w: JPEG XR image directory request", ErrInvalid)
-	}
-	if d.source.format == FormatCodestream || d.singleImage {
-		if index > 0 {
-			return jxrDirectory{}, 0, fmt.Errorf("%w: JPEG XR image index", ErrInvalid)
-		}
-		return jxrDirectory{}, 1, nil
-	}
-	available := d.limits.MaxMemoryBytes
-	if d.fileInput != nil {
-		defer func() { d.fileInput.ctx = nil }()
-		retained := d.inputWork() + d.retainedHeaderWork()
-		if retained > available {
-			return jxrDirectory{}, 0, &LimitError{Resource: "JPEG XR retained directory source", Limit: available, Required: retained}
-		}
-		available -= retained
-	}
-	anchor := uint64(binary.LittleEndian.Uint32(d.data[4:]))
-	current, err := d.imageDirectoryAt(ctx, anchor, available)
-	if err != nil {
-		return jxrDirectory{}, 0, err
-	}
-	return jxrScanImageDirectories(ctx, current, anchor, available, index, func(offset, maximum uint64) (jxrDirectory, error) {
-		return d.imageDirectoryAt(ctx, offset, maximum)
-	})
-}
-
 // jxrScanImageDirectories 顺序校验容器目录链，并保留指定目录的视图
 // 入参: ctx Context, current 首目录视图, anchor 环路检测锚点偏移, available 可用临时容量, index 目标序号, read 目录读取回调
 // 返回: jxrDirectory 选中目录视图, int 目录总数, error 目录、序号、资源或取消错误
@@ -272,272 +106,6 @@ func jxrScanImageDirectories(ctx context.Context, current jxrDirectory, anchor, 
 	return selected, count, nil
 }
 
-// retainedHeaderWork 计算首图索引及元数据的活动容量，不重复计入共享文件字节
-// 返回: uint64 首图仍保留的头部及信息容量
-func (d *Decoder) retainedHeaderWork() uint64 {
-	work := uint64(512) + d.source.primary.headerWork() + uint64(cap(d.source.container.profiles))*4 + uint64(len(d.info.Components))*128 + jxrDescriptionWork(d.source.container.description) + jxrDescriptionWork(d.info.Description)
-	if d.source.alpha != nil {
-		work += d.source.alpha.headerWork()
-	}
-	if d.source.container.encoding != nil {
-		work += 4
-	}
-	if d.info.ColorEncoding != nil {
-		work += 4
-	}
-	return work
-}
-
-// imageDecoder 在首图锁保护下建立临时独占目标视图，共享输入但不缓存其他图像或忽略其预算
-// 入参: ctx 已规范化Context, index 从零开始的目录序号
-// 返回: *Decoder 首图自身或独占临时解码器, error 目录、数据、资源、取消或关闭错误
-func (d *Decoder) imageDecoder(ctx context.Context, index int) (*Decoder, error) {
-	if d.closed {
-		return nil, ErrClosed
-	}
-	if index < 0 {
-		return nil, fmt.Errorf("%w: JPEG XR image index", ErrInvalid)
-	}
-	directory, _, err := d.imageDirectory(ctx, index)
-	if err != nil {
-		return nil, err
-	}
-	if index == 0 {
-		return d, nil
-	}
-	return d.parseDirectoryDecoderWithOptions(ctx, &directory, false, nil)
-}
-
-// imageDecoderIndependent 在持有父解码器锁时建立与父解码器完全无可变状态共享的独立单图子解码器
-// 入参: ctx 已规范化Context, index 从零开始的目录序号, opts 可选独立解码选项覆写
-// 返回: *Decoder 独立子图像解码器, error 目录、数据、资源、取消或关闭错误
-func (d *Decoder) imageDecoderIndependent(ctx context.Context, index int, opts *DecodeOptions) (*Decoder, error) {
-	if d.closed {
-		return nil, ErrClosed
-	}
-	if err := ctx.Err(); err != nil {
-		return nil, err
-	}
-	if index < 0 {
-		return nil, fmt.Errorf("%w: JPEG XR image index", ErrInvalid)
-	}
-	directory, _, err := d.imageDirectory(ctx, index)
-	if err != nil {
-		return nil, err
-	}
-	if d.source.format == FormatCodestream || d.singleImage {
-		source := d.source
-		primaryInput := source.primary.input
-		if primaryInput == nil {
-			primaryInput = source.container.imageInput
-		}
-		var clonedPrimary *jxrReaderAt
-		if primaryInput != nil {
-			clonedPrimary = cloneJXRReaderAt(primaryInput)
-			if source.primary.input != nil {
-				source.primary.input = clonedPrimary
-			}
-			if source.container.imageInput != nil {
-				source.container.imageInput = clonedPrimary
-			}
-		}
-		if source.primary.alpha != nil {
-			primaryAlpha := *source.primary.alpha
-			source.primary.alpha = &primaryAlpha
-		}
-		if source.alpha != nil {
-			alphaCopy := *source.alpha
-			if alphaCopy.alpha != nil {
-				alphaPlane := *alphaCopy.alpha
-				alphaCopy.alpha = &alphaPlane
-			}
-			source.alpha = &alphaCopy
-		}
-		var alphaInput *jxrReaderAt
-		if source.alpha != nil {
-			alphaInput = source.alpha.input
-		}
-		if alphaInput == nil {
-			alphaInput = source.container.alphaInput
-		}
-		if alphaInput != nil {
-			clonedAlpha := clonedPrimary
-			if alphaInput != primaryInput {
-				clonedAlpha = cloneJXRReaderAt(alphaInput)
-			}
-			if source.alpha != nil && source.alpha.input != nil {
-				source.alpha.input = clonedAlpha
-			}
-			if source.container.alphaInput != nil {
-				source.container.alphaInput = clonedAlpha
-			}
-		}
-		limits := d.limits
-		workers := d.workers
-		band := d.decodeBand
-		legacyHighpass := d.legacyHighpassPrediction
-		keepOrientation := d.keepOrientation
-		warning := d.warning
-		diagnostics := d.diagnostics
-		info := cloneInfo(d.info)
-		if opts == nil {
-			retained, input := d.retainedHeaderWork(), d.inputWork()
-			shared := d.dataWork() + d.inputExtra
-			parentExtra := retained
-			if input > shared {
-				parentExtra += input - shared
-			}
-			if parentExtra >= limits.MaxMemoryBytes {
-				return nil, &LimitError{Resource: "JPEG XR retained first image memory", Limit: limits.MaxMemoryBytes, Required: jxrSaturatedAdd(parentExtra, 1)}
-			}
-			limits.MaxMemoryBytes -= parentExtra
-		} else {
-			resolved, optWarning, err := parseJXRDecodeOptions(opts)
-			if err != nil {
-				return nil, err
-			}
-			limits = resolved.Limits
-			workers = resolved.Workers
-			band = resolved.Band
-			legacyHighpass = resolved.LegacyHighpassPrediction
-			keepOrientation = resolved.KeepOrientation
-			warning = optWarning
-			if len(diagnostics) != 0 && warning == nil {
-				return nil, fmt.Errorf("%w: non-standard JPEG XR input", ErrInvalid)
-			}
-			if primaryInput != nil && primaryInput.size > limits.MaxInputBytes {
-				return nil, &LimitError{Resource: "JPEG XR random input bytes", Limit: limits.MaxInputBytes, Required: primaryInput.size}
-			}
-			if alphaInput != nil && alphaInput != primaryInput && alphaInput.size > limits.MaxInputBytes {
-				return nil, &LimitError{Resource: "JPEG XR random input bytes", Limit: limits.MaxInputBytes, Required: alphaInput.size}
-			}
-			if primaryInput == nil && uint64(len(d.data)) > limits.MaxInputBytes {
-				return nil, &LimitError{Resource: "max input bytes", Limit: limits.MaxInputBytes, Required: uint64(len(d.data)), Detail: "input byte budget"}
-			}
-			if keepOrientation {
-				source.container.transform = 0
-			} else {
-				source.container.transform = uint32(source.container.orientation)
-			}
-			source.primary.primary.legacyHighpassPrediction = legacyHighpass
-			if source.primary.alpha != nil {
-				source.primary.alpha.legacyHighpassPrediction = legacyHighpass
-			}
-			if source.alpha != nil {
-				source.alpha.primary.legacyHighpassPrediction = legacyHighpass
-				if source.alpha.alpha != nil {
-					source.alpha.alpha.legacyHighpassPrediction = legacyHighpass
-				}
-			}
-			if source.container.transform != d.source.container.transform {
-				info = cloneInfo(source.info())
-			}
-			if err := checkJXRDimensions(uint64(info.Bounds.Dx()), uint64(info.Bounds.Dy()), limits.MaxPixels); err != nil {
-				return nil, err
-			}
-		}
-		selected := &Decoder{data: d.data, borrowed: d.borrowed, source: source, info: info, limits: limits, singleImage: true, inputExtra: d.inputExtra, legacyHighpassPrediction: legacyHighpass, keepOrientation: keepOrientation, warning: warning, diagnostics: diagnostics}
-		selected.setWorkers(workers)
-		selected.setDecodeBand(band)
-		selected.bindInputContext(nil)
-		if err := selected.checkInfoCopy(); err != nil {
-			return nil, err
-		}
-		if opts != nil {
-			selected.emitWarnings()
-		}
-		return selected, nil
-	}
-	return d.parseDirectoryDecoderWithOptions(ctx, &directory, true, opts)
-}
-
-// parseDirectoryDecoderWithOptions 解析指定容器目录并按继承或显式独立选项装配子图像解码器
-// 入参: ctx 已规范化Context, directory 目标容器目录, independent 是否构建独立单图子解码器, opts 可选独立解码选项
-// 返回: *Decoder 目标图像解码器, error 数据、能力、资源或取消错误
-func (d *Decoder) parseDirectoryDecoderWithOptions(ctx context.Context, directory *jxrDirectory, independent bool, opts *DecodeOptions) (*Decoder, error) {
-	limits := d.limits
-	workers := d.workers
-	band := d.decodeBand
-	legacyHighpass := d.legacyHighpassPrediction
-	keepOrientation := d.keepOrientation
-	warning := d.warning
-	var parserLimit uint64
-	var parentExtra uint64
-	if opts == nil {
-		retained, input := d.retainedHeaderWork(), d.inputWork()
-		if input > limits.MaxMemoryBytes || retained > limits.MaxMemoryBytes-input {
-			return nil, &LimitError{Resource: "JPEG XR retained first image memory", Limit: limits.MaxMemoryBytes, Required: jxrSaturatedAdd(input, retained)}
-		}
-		parserLimit = limits.MaxMemoryBytes - input - retained
-		parentExtra = retained + (input - d.dataWork())
-	} else {
-		resolved, optWarning, err := parseJXRDecodeOptions(opts)
-		if err != nil {
-			return nil, err
-		}
-		limits = resolved.Limits
-		workers = resolved.Workers
-		band = resolved.Band
-		legacyHighpass = resolved.LegacyHighpassPrediction
-		keepOrientation = resolved.KeepOrientation
-		warning = optWarning
-		if d.fileInput != nil && d.fileInput.size > limits.MaxInputBytes {
-			return nil, &LimitError{Resource: "JPEG XR random input bytes", Limit: limits.MaxInputBytes, Required: d.fileInput.size}
-		}
-		if d.fileInput == nil && uint64(len(d.data)) > limits.MaxInputBytes {
-			return nil, &LimitError{Resource: "max input bytes", Limit: limits.MaxInputBytes, Required: uint64(len(d.data)), Detail: "input byte budget"}
-		}
-		if d.dataWork() >= limits.MaxMemoryBytes {
-			return nil, &LimitError{Resource: "max memory bytes", Limit: limits.MaxMemoryBytes, Required: jxrSaturatedAdd(d.dataWork(), 1), Detail: "decoder retained input memory"}
-		}
-		parserLimit = limits.MaxMemoryBytes - d.dataWork()
-	}
-	parser := jxrParser{ctx: ctx, limit: parserLimit, legacyHighpassPrediction: legacyHighpass, warning: warning}
-	if d.fileInput != nil {
-		d.fileInput.ctx = ctx
-		defer func() { d.fileInput.ctx = nil }()
-	}
-	if err := parser.reserve(directory.storageWork()); err != nil {
-		return nil, err
-	}
-	container, err := parser.directoryContainer(directory, limits.MaxPixels)
-	if err != nil {
-		return nil, err
-	}
-	source, err := parser.containerSource(&container, limits.MaxPixels)
-	if err != nil {
-		return nil, err
-	}
-	if keepOrientation {
-		source.container.transform = 0
-	}
-	info, err := parser.info(&source)
-	if err != nil {
-		return nil, err
-	}
-	var fileInput *jxrReaderAt
-	if !independent && d.fileInput != nil {
-		parentExtra -= jxrReaderAtWork
-		fileInput = d.fileInput
-	}
-	limits.MaxMemoryBytes -= parentExtra
-	extra := uint64(cap(container.exif)) + uint64(cap(container.gps))
-	if d.fileInput != nil {
-		extra += uint64(cap(container.profile)) + uint64(cap(container.xmp)) + uint64(cap(container.iptc))
-	}
-	selected := &Decoder{data: d.data, borrowed: d.borrowed, source: source, info: info, limits: limits, singleImage: independent, fileInput: fileInput, inputExtra: extra, legacyHighpassPrediction: legacyHighpass, keepOrientation: keepOrientation, warning: warning, diagnostics: parser.diagnostics}
-	selected.setWorkers(workers)
-	selected.setDecodeBand(band)
-	selected.bindInputContext(nil)
-	if independent {
-		if err := selected.checkInfoCopy(); err != nil {
-			return nil, err
-		}
-		selected.emitWarnings()
-	}
-	return selected, nil
-}
-
 // cloneJXRReaderAt 复制随机读取视图的只读边界与底层读取源并分配独立缓冲，避免多解码器并发竞争
 // 入参: src 原随机读取视图，nil返回nil
 // 返回: *jxrReaderAt 独立缓冲的随机读取视图
@@ -562,16 +130,15 @@ func EncodeImages(ctx context.Context, w io.Writer, images []ImageInput, opts *F
 	if w == nil || len(images) == 0 {
 		return &FormatError{Op: "EncodeImages", Detail: "JPEG XR image file input"}
 	}
-	limits, maximum := DefaultLimits(), uint64(64<<20)
+	limits := DefaultLimits()
+	var reqOutput uint64
 	var scratch io.ReadWriteSeeker
 	if opts != nil {
 		limits = opts.Limits.normalized()
-		if opts.MaxOutputBytes != 0 {
-			maximum = opts.MaxOutputBytes
-		}
+		reqOutput = opts.MaxOutputBytes
 		scratch = opts.Scratch
 	}
-	maximum = min(maximum, uint64(math.MaxUint32))
+	maximum := min(resolveJXRMaxOutputBytes(reqOutput, limits), uint64(math.MaxUint32))
 	if ws, ok := w.(io.WriteSeeker); ok {
 		return wrapJXRError("EncodeImages", encodeJXRImagesSeeker(ctx, ws, images, limits, maximum))
 	}
@@ -1428,4 +995,436 @@ func writeJXRRowFileImageTo(ctx context.Context, w io.WriteSeeker, plan *jxrTile
 		return 0, 0, err
 	}
 	return finishJXRImageOutput(ctx, w, start, end, previous, link, maximum, last, "row image file")
+}
+
+// ImageCount 计数JPEG XR容器目录链中的图像数量，独立码流固定返回一，不重建像素或校验各图像全部码流
+// 顺序遍历并检测目录环路，确保目录链接完整有效
+// 入参: ctx Context，nil采用Background
+// 返回: int 图像数量, error 目录、取消或关闭错误
+func (d *Decoder) ImageCount(ctx context.Context) (int, error) {
+	if d == nil {
+		return 0, ErrClosed
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	_, count, err := d.imageDirectory(ctx, -1)
+	if err != nil {
+		return 0, wrapJXRError("Decoder.ImageCount", err)
+	}
+	return count, nil
+}
+
+// ImageInfo 按ImageCount的索引顺序读取指定图像的独立信息，不改变默认首图及其缓存
+// ImageType保留预览及页序列标志，预览图的对应关系按目录顺序解释
+// 入参: ctx Context，nil采用Background, index 从零开始的目录序号
+// 返回: Info 独立元数据副本, error 序号、数据、资源、取消或关闭错误
+func (d *Decoder) ImageInfo(ctx context.Context, index int) (Info, error) {
+	if d == nil {
+		return Info{}, ErrClosed
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	selected, err := d.imageDecoder(ctx, index)
+	if err != nil {
+		return Info{}, wrapJXRError("Decoder.ImageInfo", err)
+	}
+	if err := selected.checkInfoCopy(); err != nil {
+		return Info{}, wrapJXRError("Decoder.ImageInfo", err)
+	}
+	info := cloneInfo(selected.info)
+	if err := ctx.Err(); err != nil {
+		return Info{}, err
+	}
+	if selected != d {
+		selected.emitWarnings()
+	}
+	return info, nil
+}
+
+// ImageDecoder 按ImageCount的索引顺序创建指定图像的独立子解码器，共享底层随机读取源与只读输入
+// 子解码器继承KeepOrientation、Band、Workers、LegacyHighpassPrediction、Warning及受控内存预算，支持Info、Decode、DecodeStrips、DecodeRegion、DecodeReduced与独立Close，与父解码器严格并发安全
+// 入参: ctx Context，nil采用Background, index 从零开始的目录序号
+// 返回: *Decoder 独立子图像解码器, error 序号、数据、资源、取消或关闭错误
+func (d *Decoder) ImageDecoder(ctx context.Context, index int) (*Decoder, error) {
+	if d == nil {
+		return nil, ErrClosed
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	selected, err := d.imageDecoderIndependent(ctx, index, nil)
+	if err != nil {
+		return nil, wrapJXRError("Decoder.ImageDecoder", err)
+	}
+	return selected, nil
+}
+
+// ImageDecoderWithOptions 按ImageCount的索引顺序创建指定图像的独立子解码器并允许显式覆写解码选项与独立预算
+// opts为nil时等价于ImageDecoder继承父解码器选项与剩余预算；opts非nil时为子解码器启用独立Limits、Workers、Band、KeepOrientation、LegacyHighpassPrediction与Warning，不受父第0页预算永久缩水影响
+// 入参: ctx Context，nil采用Background, index 从零开始的目录序号, opts 可选独立解码选项
+// 返回: *Decoder 独立子图像解码器, error 序号、选项、数据、资源、取消或关闭错误
+func (d *Decoder) ImageDecoderWithOptions(ctx context.Context, index int, opts *DecodeOptions) (*Decoder, error) {
+	if d == nil {
+		return nil, ErrClosed
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if _, _, err := parseJXRDecodeOptions(opts); err != nil {
+		return nil, wrapJXRError("Decoder.ImageDecoderWithOptions", err)
+	}
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	selected, err := d.imageDecoderIndependent(ctx, index, opts)
+	if err != nil {
+		return nil, wrapJXRError("Decoder.ImageDecoderWithOptions", err)
+	}
+	return selected, nil
+}
+
+// DecodeImage 校验目录链接并重建指定图像，主图及独立透明度使用该目录自己的字段及码流
+// 不把整幅输入复制为单图文件，内存预算包含仍保留的首图索引和元数据
+// 入参: ctx Context，nil采用Background, index 从零开始的目录序号
+// 返回: *Raster 独立原生图像, error 序号、数据、能力、资源、取消或关闭错误
+func (d *Decoder) DecodeImage(ctx context.Context, index int) (*Raster, error) {
+	if d == nil {
+		return nil, ErrClosed
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	raster, err := d.decodeImageLocked(ctx, index)
+	if err != nil {
+		return nil, wrapJXRError("Decoder.DecodeImage", err)
+	}
+	return raster, nil
+}
+
+// decodeImageLocked 在持有父解码器锁时解码明确图像，保持首图和临时视图的预算规则
+// 入参: ctx Context, index 图像序号
+// 返回: *Raster 独占图像, error 解码或资源错误
+func (d *Decoder) decodeImageLocked(ctx context.Context, index int) (*Raster, error) {
+	selected, err := d.imageDecoder(ctx, index)
+	if err != nil {
+		return nil, err
+	}
+	if selected == d {
+		return d.decodeLocked(ctx, 0)
+	}
+	selected.emitWarnings()
+	return selected.decodeLocked(ctx, 0)
+}
+
+// imageDirectory 逐个检查目录并以常量空间检测链接环路，显式图像查询不忽略后续坏链接
+// 入参: ctx 已规范化Context, index 目标序号，负一表示只计数
+// 返回: jxrDirectory 目标目录视图, int 总数, error 目录、序号、取消或关闭错误
+func (d *Decoder) imageDirectory(ctx context.Context, index int) (jxrDirectory, int, error) {
+	if d.closed {
+		return jxrDirectory{}, 0, ErrClosed
+	}
+	if err := ctx.Err(); err != nil {
+		return jxrDirectory{}, 0, err
+	}
+	if len(d.data) < 8 || index < -1 {
+		return jxrDirectory{}, 0, fmt.Errorf("%w: JPEG XR image directory request", ErrInvalid)
+	}
+	if d.source.format == FormatCodestream || d.singleImage {
+		if index > 0 {
+			return jxrDirectory{}, 0, fmt.Errorf("%w: JPEG XR image index", ErrInvalid)
+		}
+		return jxrDirectory{}, 1, nil
+	}
+	available := d.limits.MaxMemoryBytes
+	if d.fileInput != nil {
+		defer func() { d.fileInput.ctx = nil }()
+		retained := d.inputWork() + d.retainedHeaderWork()
+		if retained > available {
+			return jxrDirectory{}, 0, &LimitError{Resource: "JPEG XR retained directory source", Limit: available, Required: retained}
+		}
+		available -= retained
+	}
+	anchor := uint64(binary.LittleEndian.Uint32(d.data[4:]))
+	current, err := d.imageDirectoryAt(ctx, anchor, available)
+	if err != nil {
+		return jxrDirectory{}, 0, err
+	}
+	return jxrScanImageDirectories(ctx, current, anchor, available, index, func(offset, maximum uint64) (jxrDirectory, error) {
+		return d.imageDirectoryAt(ctx, offset, maximum)
+	})
+}
+
+// retainedHeaderWork 计算首图索引及元数据的活动容量，不重复计入共享文件字节
+// 返回: uint64 首图仍保留的头部及信息容量
+func (d *Decoder) retainedHeaderWork() uint64 {
+	work := uint64(512) + d.source.primary.headerWork() + uint64(cap(d.source.container.profiles))*4 + uint64(len(d.info.Components))*128 + jxrDescriptionWork(d.source.container.description) + jxrDescriptionWork(d.info.Description)
+	if d.source.alpha != nil {
+		work += d.source.alpha.headerWork()
+	}
+	if d.source.container.encoding != nil {
+		work += 4
+	}
+	if d.info.ColorEncoding != nil {
+		work += 4
+	}
+	return work
+}
+
+// imageDecoder 在首图锁保护下建立临时独占目标视图，共享输入但不缓存其他图像或忽略其预算
+// 入参: ctx 已规范化Context, index 从零开始的目录序号
+// 返回: *Decoder 首图自身或独占临时解码器, error 目录、数据、资源、取消或关闭错误
+func (d *Decoder) imageDecoder(ctx context.Context, index int) (*Decoder, error) {
+	if d.closed {
+		return nil, ErrClosed
+	}
+	if index < 0 {
+		return nil, fmt.Errorf("%w: JPEG XR image index", ErrInvalid)
+	}
+	directory, _, err := d.imageDirectory(ctx, index)
+	if err != nil {
+		return nil, err
+	}
+	if index == 0 {
+		return d, nil
+	}
+	return d.parseDirectoryDecoderWithOptions(ctx, &directory, false, nil)
+}
+
+// imageDecoderIndependent 在持有父解码器锁时建立与父解码器完全无可变状态共享的独立单图子解码器
+// 入参: ctx 已规范化Context, index 从零开始的目录序号, opts 可选独立解码选项覆写
+// 返回: *Decoder 独立子图像解码器, error 目录、数据、资源、取消或关闭错误
+func (d *Decoder) imageDecoderIndependent(ctx context.Context, index int, opts *DecodeOptions) (*Decoder, error) {
+	if d.closed {
+		return nil, ErrClosed
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if index < 0 {
+		return nil, fmt.Errorf("%w: JPEG XR image index", ErrInvalid)
+	}
+	directory, _, err := d.imageDirectory(ctx, index)
+	if err != nil {
+		return nil, err
+	}
+	if d.source.format == FormatCodestream || d.singleImage {
+		source := d.source
+		primaryInput := source.primary.input
+		if primaryInput == nil {
+			primaryInput = source.container.imageInput
+		}
+		var clonedPrimary *jxrReaderAt
+		if primaryInput != nil {
+			clonedPrimary = cloneJXRReaderAt(primaryInput)
+			if source.primary.input != nil {
+				source.primary.input = clonedPrimary
+			}
+			if source.container.imageInput != nil {
+				source.container.imageInput = clonedPrimary
+			}
+		}
+		if source.primary.alpha != nil {
+			primaryAlpha := *source.primary.alpha
+			source.primary.alpha = &primaryAlpha
+		}
+		if source.alpha != nil {
+			alphaCopy := *source.alpha
+			if alphaCopy.alpha != nil {
+				alphaPlane := *alphaCopy.alpha
+				alphaCopy.alpha = &alphaPlane
+			}
+			source.alpha = &alphaCopy
+		}
+		var alphaInput *jxrReaderAt
+		if source.alpha != nil {
+			alphaInput = source.alpha.input
+		}
+		if alphaInput == nil {
+			alphaInput = source.container.alphaInput
+		}
+		if alphaInput != nil {
+			clonedAlpha := clonedPrimary
+			if alphaInput != primaryInput {
+				clonedAlpha = cloneJXRReaderAt(alphaInput)
+			}
+			if source.alpha != nil && source.alpha.input != nil {
+				source.alpha.input = clonedAlpha
+			}
+			if source.container.alphaInput != nil {
+				source.container.alphaInput = clonedAlpha
+			}
+		}
+		limits := d.limits
+		workers := d.workers
+		band := d.decodeBand
+		legacyHighpass := d.legacyHighpassPrediction
+		keepOrientation := d.keepOrientation
+		warning := d.warning
+		diagnostics := d.diagnostics
+		info := cloneInfo(d.info)
+		if opts == nil {
+			retained, input := d.retainedHeaderWork(), d.inputWork()
+			shared := d.dataWork() + d.inputExtra
+			parentExtra := retained
+			if input > shared {
+				parentExtra += input - shared
+			}
+			if parentExtra >= limits.MaxMemoryBytes {
+				return nil, &LimitError{Resource: "JPEG XR retained first image memory", Limit: limits.MaxMemoryBytes, Required: jxrSaturatedAdd(parentExtra, 1)}
+			}
+			limits.MaxMemoryBytes -= parentExtra
+		} else {
+			resolved, optWarning, err := parseJXRDecodeOptions(opts)
+			if err != nil {
+				return nil, err
+			}
+			limits = resolved.Limits
+			workers = resolved.Workers
+			band = resolved.Band
+			legacyHighpass = resolved.LegacyHighpassPrediction
+			keepOrientation = resolved.KeepOrientation
+			warning = optWarning
+			if len(diagnostics) != 0 && warning == nil {
+				return nil, fmt.Errorf("%w: non-standard JPEG XR input", ErrInvalid)
+			}
+			if primaryInput != nil && primaryInput.size > limits.MaxInputBytes {
+				return nil, &LimitError{Resource: "JPEG XR random input bytes", Limit: limits.MaxInputBytes, Required: primaryInput.size}
+			}
+			if alphaInput != nil && alphaInput != primaryInput && alphaInput.size > limits.MaxInputBytes {
+				return nil, &LimitError{Resource: "JPEG XR random input bytes", Limit: limits.MaxInputBytes, Required: alphaInput.size}
+			}
+			if primaryInput == nil && uint64(len(d.data)) > limits.MaxInputBytes {
+				return nil, &LimitError{Resource: "max input bytes", Limit: limits.MaxInputBytes, Required: uint64(len(d.data)), Detail: "input byte budget"}
+			}
+			if keepOrientation {
+				source.container.transform = 0
+			} else {
+				source.container.transform = uint32(source.container.orientation)
+			}
+			source.primary.primary.legacyHighpassPrediction = legacyHighpass
+			if source.primary.alpha != nil {
+				source.primary.alpha.legacyHighpassPrediction = legacyHighpass
+			}
+			if source.alpha != nil {
+				source.alpha.primary.legacyHighpassPrediction = legacyHighpass
+				if source.alpha.alpha != nil {
+					source.alpha.alpha.legacyHighpassPrediction = legacyHighpass
+				}
+			}
+			if source.container.transform != d.source.container.transform {
+				info = cloneInfo(source.info())
+			}
+			if err := checkJXRDimensions(uint64(info.Bounds.Dx()), uint64(info.Bounds.Dy()), limits.MaxPixels); err != nil {
+				return nil, err
+			}
+		}
+		selected := &Decoder{data: d.data, borrowed: d.borrowed, source: source, info: info, limits: limits, singleImage: true, inputExtra: d.inputExtra, legacyHighpassPrediction: legacyHighpass, keepOrientation: keepOrientation, warning: warning, diagnostics: diagnostics}
+		selected.setWorkers(workers)
+		selected.setDecodeBand(band)
+		selected.bindInputContext(nil)
+		if err := selected.checkInfoCopy(); err != nil {
+			return nil, err
+		}
+		if opts != nil {
+			selected.emitWarnings()
+		}
+		return selected, nil
+	}
+	return d.parseDirectoryDecoderWithOptions(ctx, &directory, true, opts)
+}
+
+// parseDirectoryDecoderWithOptions 解析指定容器目录并按继承或显式独立选项装配子图像解码器
+// 入参: ctx 已规范化Context, directory 目标容器目录, independent 是否构建独立单图子解码器, opts 可选独立解码选项
+// 返回: *Decoder 目标图像解码器, error 数据、能力、资源或取消错误
+func (d *Decoder) parseDirectoryDecoderWithOptions(ctx context.Context, directory *jxrDirectory, independent bool, opts *DecodeOptions) (*Decoder, error) {
+	limits := d.limits
+	workers := d.workers
+	band := d.decodeBand
+	legacyHighpass := d.legacyHighpassPrediction
+	keepOrientation := d.keepOrientation
+	warning := d.warning
+	var parserLimit uint64
+	var parentExtra uint64
+	if opts == nil {
+		retained, input := d.retainedHeaderWork(), d.inputWork()
+		if input > limits.MaxMemoryBytes || retained > limits.MaxMemoryBytes-input {
+			return nil, &LimitError{Resource: "JPEG XR retained first image memory", Limit: limits.MaxMemoryBytes, Required: jxrSaturatedAdd(input, retained)}
+		}
+		parserLimit = limits.MaxMemoryBytes - input - retained
+		parentExtra = retained + (input - d.dataWork())
+	} else {
+		resolved, optWarning, err := parseJXRDecodeOptions(opts)
+		if err != nil {
+			return nil, err
+		}
+		limits = resolved.Limits
+		workers = resolved.Workers
+		band = resolved.Band
+		legacyHighpass = resolved.LegacyHighpassPrediction
+		keepOrientation = resolved.KeepOrientation
+		warning = optWarning
+		if d.fileInput != nil && d.fileInput.size > limits.MaxInputBytes {
+			return nil, &LimitError{Resource: "JPEG XR random input bytes", Limit: limits.MaxInputBytes, Required: d.fileInput.size}
+		}
+		if d.fileInput == nil && uint64(len(d.data)) > limits.MaxInputBytes {
+			return nil, &LimitError{Resource: "max input bytes", Limit: limits.MaxInputBytes, Required: uint64(len(d.data)), Detail: "input byte budget"}
+		}
+		if d.dataWork() >= limits.MaxMemoryBytes {
+			return nil, &LimitError{Resource: "max memory bytes", Limit: limits.MaxMemoryBytes, Required: jxrSaturatedAdd(d.dataWork(), 1), Detail: "decoder retained input memory"}
+		}
+		parserLimit = limits.MaxMemoryBytes - d.dataWork()
+	}
+	parser := jxrParser{ctx: ctx, limit: parserLimit, legacyHighpassPrediction: legacyHighpass, warning: warning}
+	if d.fileInput != nil {
+		d.fileInput.ctx = ctx
+		defer func() { d.fileInput.ctx = nil }()
+	}
+	if err := parser.reserve(directory.storageWork()); err != nil {
+		return nil, err
+	}
+	container, err := parser.directoryContainer(directory, limits.MaxPixels)
+	if err != nil {
+		return nil, err
+	}
+	source, err := parser.containerSource(&container, limits.MaxPixels)
+	if err != nil {
+		return nil, err
+	}
+	if keepOrientation {
+		source.container.transform = 0
+	}
+	info, err := parser.info(&source)
+	if err != nil {
+		return nil, err
+	}
+	var fileInput *jxrReaderAt
+	if !independent && d.fileInput != nil {
+		parentExtra -= jxrReaderAtWork
+		fileInput = d.fileInput
+	}
+	limits.MaxMemoryBytes -= parentExtra
+	extra := uint64(cap(container.exif)) + uint64(cap(container.gps))
+	if d.fileInput != nil {
+		extra += uint64(cap(container.profile)) + uint64(cap(container.xmp)) + uint64(cap(container.iptc))
+	}
+	selected := &Decoder{data: d.data, borrowed: d.borrowed, source: source, info: info, limits: limits, singleImage: independent, fileInput: fileInput, inputExtra: extra, legacyHighpassPrediction: legacyHighpass, keepOrientation: keepOrientation, warning: warning, diagnostics: parser.diagnostics}
+	selected.setWorkers(workers)
+	selected.setDecodeBand(band)
+	selected.bindInputContext(nil)
+	if independent {
+		if err := selected.checkInfoCopy(); err != nil {
+			return nil, err
+		}
+		selected.emitWarnings()
+	}
+	return selected, nil
 }

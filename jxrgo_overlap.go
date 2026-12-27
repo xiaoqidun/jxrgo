@@ -360,6 +360,314 @@ func jxrCoefficientRangeError(resource string, value int64) error {
 	return &LimitError{Resource: resource, Limit: uint64(jxrCoefficientLimit), Required: required}
 }
 
+// jxrPrefilter4x4 执行规范性重叠后滤波的可逆预滤波，输入及输出均为行优先排列
+// 入参: v 有界的十六个输入值，原地替换为预滤波结果, check 局部变量校验状态
+func jxrPrefilter4x4(v *[16]int64, check *jxrArithmetic) {
+	if check == nil || jxrSafeBlock16(v, check.longWord) {
+		jxrPrefilter4x4Fast(v)
+		return
+	}
+	v[0], v[3], v[12], v[15] = jxrT2x2Pre(v[0], v[3], v[12], v[15], check)
+	v[1], v[2], v[13], v[14] = jxrT2x2Pre(v[1], v[2], v[13], v[14], check)
+	v[4], v[7], v[8], v[11] = jxrT2x2Pre(v[4], v[7], v[8], v[11], check)
+	v[5], v[6], v[9], v[10] = jxrT2x2Pre(v[5], v[6], v[9], v[10], check)
+	v[0], v[15] = jxrForwardScale(v[0], v[15], check)
+	v[1], v[14] = jxrForwardScale(v[1], v[14], check)
+	v[4], v[11] = jxrForwardScale(v[4], v[11], check)
+	v[5], v[10] = jxrForwardScale(v[5], v[10], check)
+	v[13], v[12] = jxrForwardRotate(v[13], v[12], check)
+	v[9], v[8] = jxrForwardRotate(v[9], v[8], check)
+	v[7], v[3] = jxrForwardRotate(v[7], v[3], check)
+	v[6], v[2] = jxrForwardRotate(v[6], v[2], check)
+	v[10], v[11], v[14], v[15] = jxrForwardOddOdd(v[10], v[11], v[14], v[15], true, check)
+	v[0], v[12], v[3], v[15] = jxrT2x2(v[0], v[12], v[3], v[15], 0, check)
+	v[1], v[2], v[13], v[14] = jxrT2x2(v[1], v[2], v[13], v[14], 0, check)
+	v[4], v[7], v[8], v[11] = jxrT2x2(v[4], v[7], v[8], v[11], 0, check)
+	v[5], v[6], v[9], v[10] = jxrT2x2(v[5], v[6], v[9], v[10], 0, check)
+}
+
+// jxrPrefilter4 执行边缘或角部使用的四点重叠预滤波
+// 入参: a, b, c, d 有界输入值, check 局部变量校验状态
+// 返回: int64 四个预滤波值
+func jxrPrefilter4(a, b, c, d int64, check *jxrArithmetic) (int64, int64, int64, int64) {
+	if check == nil || jxrSafeValues4(a, b, c, d, check.longWord) {
+		return jxrPrefilter4Fast(a, b, c, d)
+	}
+	a = check.value(a + d)
+	b = check.value(b + c)
+	d = check.value(d - ((a + 1) >> 1))
+	c = check.value(c - ((b + 1) >> 1))
+	c, d = jxrForwardRotate(c, d, check)
+	d, c = check.value(-d), check.value(-c)
+	a = check.value(a - d)
+	b = check.value(b - c)
+	d = check.value(d + (a >> 1))
+	c = check.value(c + (b >> 1))
+	a = check.value(a - ((d*3 + 4) >> 3))
+	b = check.value(b - ((c*3 + 4) >> 3))
+	a, d = jxrForwardScale(a, d, check)
+	b, c = jxrForwardScale(b, c, check)
+	d = check.value(d + ((a + 1) >> 1))
+	c = check.value(c + ((b + 1) >> 1))
+	a = check.value(a - d)
+	b = check.value(b - c)
+	return a, b, c, d
+}
+
+// jxrPrefilter2x2 执行子采样色度分量的二乘二重叠预滤波
+// 入参: a, b, c, d 有界输入值, check 局部变量校验状态
+// 返回: int64 四个预滤波值
+func jxrPrefilter2x2(a, b, c, d int64, check *jxrArithmetic) (int64, int64, int64, int64) {
+	if check == nil || jxrSafeValues4(a, b, c, d, check.longWord) {
+		return jxrPrefilter2x2Fast(a, b, c, d)
+	}
+	a = check.value(a + d)
+	b = check.value(b + c)
+	d = check.value(d - ((a + 1) >> 1))
+	c = check.value(c - ((b + 1) >> 1))
+	a, b = jxrPrefilter2(a, b, check)
+	d = check.value(d + ((a + 1) >> 1))
+	c = check.value(c + ((b + 1) >> 1))
+	a = check.value(a - d)
+	b = check.value(b - c)
+	return a, b, c, d
+}
+
+// jxrPrefilter2 执行子采样色度边缘的两点重叠预滤波
+// 入参: a, b 有界输入值, check 局部变量校验状态
+// 返回: int64 两个预滤波值
+func jxrPrefilter2(a, b int64, check *jxrArithmetic) (int64, int64) {
+	if check == nil || jxrSafeValues2(a, b, check.longWord) {
+		return jxrPrefilter2Fast(a, b)
+	}
+	b = check.value(b - ((a + 2) >> 2))
+	a = check.value(a - (b >> 13))
+	a = check.value(a - (b >> 9))
+	a = check.value(a - (b >> 5))
+	a = check.value(a - ((b + 1) >> 1))
+	b = check.value(b - ((a + 2) >> 2))
+	return a, b
+}
+
+// jxrForwardRotate 执行两点整数正旋转
+// 入参: a, b 有界输入值, check 局部变量校验状态
+// 返回: int64 两个变换值
+func jxrForwardRotate(a, b int64, check *jxrArithmetic) (int64, int64) {
+	b = check.value(b - ((a + 1) >> 1))
+	a = check.value(a + ((b + 1) >> 1))
+	return a, b
+}
+
+// jxrForwardScale 执行两点整数正缩放
+// 入参: a, b 有界输入值, check 局部变量校验状态
+// 返回: int64 两个变换值
+func jxrForwardScale(a, b int64, check *jxrArithmetic) (int64, int64) {
+	b = check.value(b - ((a * 3) >> 4))
+	b = check.value(b - (a >> 7))
+	b = check.value(b + (a >> 10))
+	a = check.value(a - ((b * 3) >> 3))
+	b = check.value((a >> 1) - b)
+	a = check.value(a - b)
+	return a, b
+}
+
+// jxrT2x2Pre 执行四点预滤波变换，为四点后滤波变换的逆运算
+// 入参: a, b, c, d 有界输入值, check 局部变量校验状态
+// 返回: int64 四个变换值
+func jxrT2x2Pre(a, b, c, d int64, check *jxrArithmetic) (int64, int64, int64, int64) {
+	a = check.value(a + d)
+	b = check.value(b - c)
+	t1, t2 := d, c
+	c = check.value(((a - b) >> 1) - t1)
+	d = check.value(t2 + (b >> 1))
+	b = check.value(b + c)
+	a = check.value(a - ((d*3 + 4) >> 3))
+	return a, b, c, d
+}
+
+// jxrPrefilter4x4Fast 执行无校验的四乘四重叠预滤波快路径
+// 入参: v 处于安全范围的十六个输入值，原地替换为预滤波结果
+func jxrPrefilter4x4Fast(v *[16]int64) {
+	v0, v1, v2, v3 := v[0], v[1], v[2], v[3]
+	v4, v5, v6, v7 := v[4], v[5], v[6], v[7]
+	v8, v9, v10, v11 := v[8], v[9], v[10], v[11]
+	v12, v13, v14, v15 := v[12], v[13], v[14], v[15]
+	v0 += v15
+	v3 -= v12
+	t1, t2 := v15, v12
+	v12 = ((v0 - v3) >> 1) - t1
+	v15 = t2 + (v3 >> 1)
+	v3 += v12
+	v0 -= (v15*3 + 4) >> 3
+	v1 += v14
+	v2 -= v13
+	t1, t2 = v14, v13
+	v13 = ((v1 - v2) >> 1) - t1
+	v14 = t2 + (v2 >> 1)
+	v2 += v13
+	v1 -= (v14*3 + 4) >> 3
+	v4 += v11
+	v7 -= v8
+	t1, t2 = v11, v8
+	v8 = ((v4 - v7) >> 1) - t1
+	v11 = t2 + (v7 >> 1)
+	v7 += v8
+	v4 -= (v11*3 + 4) >> 3
+	v5 += v10
+	v6 -= v9
+	t1, t2 = v10, v9
+	v9 = ((v5 - v6) >> 1) - t1
+	v10 = t2 + (v6 >> 1)
+	v6 += v9
+	v5 -= (v10*3 + 4) >> 3
+	v15 -= (v0 * 3) >> 4
+	v15 -= v0 >> 7
+	v15 += v0 >> 10
+	v0 -= (v15 * 3) >> 3
+	v15 = (v0 >> 1) - v15
+	v0 -= v15
+	v14 -= (v1 * 3) >> 4
+	v14 -= v1 >> 7
+	v14 += v1 >> 10
+	v1 -= (v14 * 3) >> 3
+	v14 = (v1 >> 1) - v14
+	v1 -= v14
+	v11 -= (v4 * 3) >> 4
+	v11 -= v4 >> 7
+	v11 += v4 >> 10
+	v4 -= (v11 * 3) >> 3
+	v11 = (v4 >> 1) - v11
+	v4 -= v11
+	v10 -= (v5 * 3) >> 4
+	v10 -= v5 >> 7
+	v10 += v5 >> 10
+	v5 -= (v10 * 3) >> 3
+	v10 = (v5 >> 1) - v10
+	v5 -= v10
+	v12 -= (v13 + 1) >> 1
+	v13 += (v12 + 1) >> 1
+	v8 -= (v9 + 1) >> 1
+	v9 += (v8 + 1) >> 1
+	v3 -= (v7 + 1) >> 1
+	v7 += (v3 + 1) >> 1
+	v2 -= (v6 + 1) >> 1
+	v6 += (v2 + 1) >> 1
+	v15 += v10
+	v14 -= v11
+	t1, t2 = v15>>1, v14>>1
+	v10 -= t1
+	v11 += t2
+	v10 += (v11*3 + 4) >> 3
+	v11 -= (v10*3 + 2) >> 2
+	v10 += (v11*3 + 6) >> 3
+	v11 -= t2
+	v10 += t1
+	v14 += v11
+	v15 -= v10
+	v0 += v15
+	v12 -= v3
+	t := (v0 - v12) >> 1
+	oldC := v3
+	v3, v15 = t-v15, t-oldC
+	v0 -= v15
+	v12 += v3
+	v1 += v14
+	v2 -= v13
+	t = (v1 - v2) >> 1
+	oldC = v13
+	v13, v14 = t-v14, t-oldC
+	v1 -= v14
+	v2 += v13
+	v4 += v11
+	v7 -= v8
+	t = (v4 - v7) >> 1
+	oldC = v8
+	v8, v11 = t-v11, t-oldC
+	v4 -= v11
+	v7 += v8
+	v5 += v10
+	v6 -= v9
+	t = (v5 - v6) >> 1
+	oldC = v9
+	v9, v10 = t-v10, t-oldC
+	v5 -= v10
+	v6 += v9
+	v[0], v[1], v[2], v[3] = v0, v1, v2, v3
+	v[4], v[5], v[6], v[7] = v4, v5, v6, v7
+	v[8], v[9], v[10], v[11] = v8, v9, v10, v11
+	v[12], v[13], v[14], v[15] = v12, v13, v14, v15
+}
+
+// jxrPrefilter4Fast 执行无校验的四点重叠预滤波快路径
+// 入参: a, b, c, d 处于安全范围的输入值
+// 返回: int64 四个预滤波值
+func jxrPrefilter4Fast(a, b, c, d int64) (int64, int64, int64, int64) {
+	a += d
+	b += c
+	d -= (a + 1) >> 1
+	c -= (b + 1) >> 1
+	d -= (c + 1) >> 1
+	c += (d + 1) >> 1
+	d, c = -d, -c
+	a -= d
+	b -= c
+	d += a >> 1
+	c += b >> 1
+	a -= (d*3 + 4) >> 3
+	b -= (c*3 + 4) >> 3
+	d -= (a * 3) >> 4
+	d -= a >> 7
+	d += a >> 10
+	a -= (d * 3) >> 3
+	d = (a >> 1) - d
+	a -= d
+	c -= (b * 3) >> 4
+	c -= b >> 7
+	c += b >> 10
+	b -= (c * 3) >> 3
+	c = (b >> 1) - c
+	b -= c
+	d += (a + 1) >> 1
+	c += (b + 1) >> 1
+	a -= d
+	b -= c
+	return a, b, c, d
+}
+
+// jxrPrefilter2x2Fast 执行无校验的二乘二重叠预滤波快路径
+// 入参: a, b, c, d 处于安全范围的输入值
+// 返回: int64 四个预滤波值
+func jxrPrefilter2x2Fast(a, b, c, d int64) (int64, int64, int64, int64) {
+	a += d
+	b += c
+	d -= (a + 1) >> 1
+	c -= (b + 1) >> 1
+	b -= (a + 2) >> 2
+	a -= b >> 13
+	a -= b >> 9
+	a -= b >> 5
+	a -= (b + 1) >> 1
+	b -= (a + 2) >> 2
+	d += (a + 1) >> 1
+	c += (b + 1) >> 1
+	a -= d
+	b -= c
+	return a, b, c, d
+}
+
+// jxrPrefilter2Fast 执行无校验的两点重叠预滤波快路径
+// 入参: a, b 处于安全范围的输入值
+// 返回: int64 两个预滤波值
+func jxrPrefilter2Fast(a, b int64) (int64, int64) {
+	b -= (a + 2) >> 2
+	a -= b >> 13
+	a -= b >> 9
+	a -= b >> 5
+	a -= (b + 1) >> 1
+	b -= (a + 2) >> 2
+	return a, b
+}
+
 // filterChromaRegion 在两乘二网格上预滤波或后滤波，422的纵向半宏块边界同样参与滤波
 // 入参: ctx Context, left, top, right, bottom 区域边界, pre 是否执行预滤波
 // 返回: error 错误信息
@@ -1027,312 +1335,4 @@ func (v *jxrComponentView) filterPatch4(x, y, width, height int, pre bool) error
 	}
 	data[i0], data[i1], data[i2], data[i3] = int32(a), int32(b), int32(c), int32(d)
 	return nil
-}
-
-// jxrPrefilter4x4 执行规范性重叠后滤波的可逆预滤波，输入及输出均为行优先排列
-// 入参: v 有界的十六个输入值，原地替换为预滤波结果, check 局部变量校验状态
-func jxrPrefilter4x4(v *[16]int64, check *jxrArithmetic) {
-	if check == nil || jxrSafeBlock16(v, check.longWord) {
-		jxrPrefilter4x4Fast(v)
-		return
-	}
-	v[0], v[3], v[12], v[15] = jxrT2x2Pre(v[0], v[3], v[12], v[15], check)
-	v[1], v[2], v[13], v[14] = jxrT2x2Pre(v[1], v[2], v[13], v[14], check)
-	v[4], v[7], v[8], v[11] = jxrT2x2Pre(v[4], v[7], v[8], v[11], check)
-	v[5], v[6], v[9], v[10] = jxrT2x2Pre(v[5], v[6], v[9], v[10], check)
-	v[0], v[15] = jxrForwardScale(v[0], v[15], check)
-	v[1], v[14] = jxrForwardScale(v[1], v[14], check)
-	v[4], v[11] = jxrForwardScale(v[4], v[11], check)
-	v[5], v[10] = jxrForwardScale(v[5], v[10], check)
-	v[13], v[12] = jxrForwardRotate(v[13], v[12], check)
-	v[9], v[8] = jxrForwardRotate(v[9], v[8], check)
-	v[7], v[3] = jxrForwardRotate(v[7], v[3], check)
-	v[6], v[2] = jxrForwardRotate(v[6], v[2], check)
-	v[10], v[11], v[14], v[15] = jxrForwardOddOdd(v[10], v[11], v[14], v[15], true, check)
-	v[0], v[12], v[3], v[15] = jxrT2x2(v[0], v[12], v[3], v[15], 0, check)
-	v[1], v[2], v[13], v[14] = jxrT2x2(v[1], v[2], v[13], v[14], 0, check)
-	v[4], v[7], v[8], v[11] = jxrT2x2(v[4], v[7], v[8], v[11], 0, check)
-	v[5], v[6], v[9], v[10] = jxrT2x2(v[5], v[6], v[9], v[10], 0, check)
-}
-
-// jxrPrefilter4 执行边缘或角部使用的四点重叠预滤波
-// 入参: a, b, c, d 有界输入值, check 局部变量校验状态
-// 返回: int64 四个预滤波值
-func jxrPrefilter4(a, b, c, d int64, check *jxrArithmetic) (int64, int64, int64, int64) {
-	if check == nil || jxrSafeValues4(a, b, c, d, check.longWord) {
-		return jxrPrefilter4Fast(a, b, c, d)
-	}
-	a = check.value(a + d)
-	b = check.value(b + c)
-	d = check.value(d - ((a + 1) >> 1))
-	c = check.value(c - ((b + 1) >> 1))
-	c, d = jxrForwardRotate(c, d, check)
-	d, c = check.value(-d), check.value(-c)
-	a = check.value(a - d)
-	b = check.value(b - c)
-	d = check.value(d + (a >> 1))
-	c = check.value(c + (b >> 1))
-	a = check.value(a - ((d*3 + 4) >> 3))
-	b = check.value(b - ((c*3 + 4) >> 3))
-	a, d = jxrForwardScale(a, d, check)
-	b, c = jxrForwardScale(b, c, check)
-	d = check.value(d + ((a + 1) >> 1))
-	c = check.value(c + ((b + 1) >> 1))
-	a = check.value(a - d)
-	b = check.value(b - c)
-	return a, b, c, d
-}
-
-// jxrPrefilter2x2 执行子采样色度分量的二乘二重叠预滤波
-// 入参: a, b, c, d 有界输入值, check 局部变量校验状态
-// 返回: int64 四个预滤波值
-func jxrPrefilter2x2(a, b, c, d int64, check *jxrArithmetic) (int64, int64, int64, int64) {
-	if check == nil || jxrSafeValues4(a, b, c, d, check.longWord) {
-		return jxrPrefilter2x2Fast(a, b, c, d)
-	}
-	a = check.value(a + d)
-	b = check.value(b + c)
-	d = check.value(d - ((a + 1) >> 1))
-	c = check.value(c - ((b + 1) >> 1))
-	a, b = jxrPrefilter2(a, b, check)
-	d = check.value(d + ((a + 1) >> 1))
-	c = check.value(c + ((b + 1) >> 1))
-	a = check.value(a - d)
-	b = check.value(b - c)
-	return a, b, c, d
-}
-
-// jxrPrefilter2 执行子采样色度边缘的两点重叠预滤波
-// 入参: a, b 有界输入值, check 局部变量校验状态
-// 返回: int64 两个预滤波值
-func jxrPrefilter2(a, b int64, check *jxrArithmetic) (int64, int64) {
-	if check == nil || jxrSafeValues2(a, b, check.longWord) {
-		return jxrPrefilter2Fast(a, b)
-	}
-	b = check.value(b - ((a + 2) >> 2))
-	a = check.value(a - (b >> 13))
-	a = check.value(a - (b >> 9))
-	a = check.value(a - (b >> 5))
-	a = check.value(a - ((b + 1) >> 1))
-	b = check.value(b - ((a + 2) >> 2))
-	return a, b
-}
-
-// jxrForwardRotate 执行两点整数正旋转
-// 入参: a, b 有界输入值, check 局部变量校验状态
-// 返回: int64 两个变换值
-func jxrForwardRotate(a, b int64, check *jxrArithmetic) (int64, int64) {
-	b = check.value(b - ((a + 1) >> 1))
-	a = check.value(a + ((b + 1) >> 1))
-	return a, b
-}
-
-// jxrForwardScale 执行两点整数正缩放
-// 入参: a, b 有界输入值, check 局部变量校验状态
-// 返回: int64 两个变换值
-func jxrForwardScale(a, b int64, check *jxrArithmetic) (int64, int64) {
-	b = check.value(b - ((a * 3) >> 4))
-	b = check.value(b - (a >> 7))
-	b = check.value(b + (a >> 10))
-	a = check.value(a - ((b * 3) >> 3))
-	b = check.value((a >> 1) - b)
-	a = check.value(a - b)
-	return a, b
-}
-
-// jxrT2x2Pre 执行四点预滤波变换，为四点后滤波变换的逆运算
-// 入参: a, b, c, d 有界输入值, check 局部变量校验状态
-// 返回: int64 四个变换值
-func jxrT2x2Pre(a, b, c, d int64, check *jxrArithmetic) (int64, int64, int64, int64) {
-	a = check.value(a + d)
-	b = check.value(b - c)
-	t1, t2 := d, c
-	c = check.value(((a - b) >> 1) - t1)
-	d = check.value(t2 + (b >> 1))
-	b = check.value(b + c)
-	a = check.value(a - ((d*3 + 4) >> 3))
-	return a, b, c, d
-}
-
-// jxrPrefilter4x4Fast 执行无校验的四乘四重叠预滤波快路径
-// 入参: v 处于安全范围的十六个输入值，原地替换为预滤波结果
-func jxrPrefilter4x4Fast(v *[16]int64) {
-	v0, v1, v2, v3 := v[0], v[1], v[2], v[3]
-	v4, v5, v6, v7 := v[4], v[5], v[6], v[7]
-	v8, v9, v10, v11 := v[8], v[9], v[10], v[11]
-	v12, v13, v14, v15 := v[12], v[13], v[14], v[15]
-	v0 += v15
-	v3 -= v12
-	t1, t2 := v15, v12
-	v12 = ((v0 - v3) >> 1) - t1
-	v15 = t2 + (v3 >> 1)
-	v3 += v12
-	v0 -= (v15*3 + 4) >> 3
-	v1 += v14
-	v2 -= v13
-	t1, t2 = v14, v13
-	v13 = ((v1 - v2) >> 1) - t1
-	v14 = t2 + (v2 >> 1)
-	v2 += v13
-	v1 -= (v14*3 + 4) >> 3
-	v4 += v11
-	v7 -= v8
-	t1, t2 = v11, v8
-	v8 = ((v4 - v7) >> 1) - t1
-	v11 = t2 + (v7 >> 1)
-	v7 += v8
-	v4 -= (v11*3 + 4) >> 3
-	v5 += v10
-	v6 -= v9
-	t1, t2 = v10, v9
-	v9 = ((v5 - v6) >> 1) - t1
-	v10 = t2 + (v6 >> 1)
-	v6 += v9
-	v5 -= (v10*3 + 4) >> 3
-	v15 -= (v0 * 3) >> 4
-	v15 -= v0 >> 7
-	v15 += v0 >> 10
-	v0 -= (v15 * 3) >> 3
-	v15 = (v0 >> 1) - v15
-	v0 -= v15
-	v14 -= (v1 * 3) >> 4
-	v14 -= v1 >> 7
-	v14 += v1 >> 10
-	v1 -= (v14 * 3) >> 3
-	v14 = (v1 >> 1) - v14
-	v1 -= v14
-	v11 -= (v4 * 3) >> 4
-	v11 -= v4 >> 7
-	v11 += v4 >> 10
-	v4 -= (v11 * 3) >> 3
-	v11 = (v4 >> 1) - v11
-	v4 -= v11
-	v10 -= (v5 * 3) >> 4
-	v10 -= v5 >> 7
-	v10 += v5 >> 10
-	v5 -= (v10 * 3) >> 3
-	v10 = (v5 >> 1) - v10
-	v5 -= v10
-	v12 -= (v13 + 1) >> 1
-	v13 += (v12 + 1) >> 1
-	v8 -= (v9 + 1) >> 1
-	v9 += (v8 + 1) >> 1
-	v3 -= (v7 + 1) >> 1
-	v7 += (v3 + 1) >> 1
-	v2 -= (v6 + 1) >> 1
-	v6 += (v2 + 1) >> 1
-	v15 += v10
-	v14 -= v11
-	t1, t2 = v15>>1, v14>>1
-	v10 -= t1
-	v11 += t2
-	v10 += (v11*3 + 4) >> 3
-	v11 -= (v10*3 + 2) >> 2
-	v10 += (v11*3 + 6) >> 3
-	v11 -= t2
-	v10 += t1
-	v14 += v11
-	v15 -= v10
-	v0 += v15
-	v12 -= v3
-	t := (v0 - v12) >> 1
-	oldC := v3
-	v3, v15 = t-v15, t-oldC
-	v0 -= v15
-	v12 += v3
-	v1 += v14
-	v2 -= v13
-	t = (v1 - v2) >> 1
-	oldC = v13
-	v13, v14 = t-v14, t-oldC
-	v1 -= v14
-	v2 += v13
-	v4 += v11
-	v7 -= v8
-	t = (v4 - v7) >> 1
-	oldC = v8
-	v8, v11 = t-v11, t-oldC
-	v4 -= v11
-	v7 += v8
-	v5 += v10
-	v6 -= v9
-	t = (v5 - v6) >> 1
-	oldC = v9
-	v9, v10 = t-v10, t-oldC
-	v5 -= v10
-	v6 += v9
-	v[0], v[1], v[2], v[3] = v0, v1, v2, v3
-	v[4], v[5], v[6], v[7] = v4, v5, v6, v7
-	v[8], v[9], v[10], v[11] = v8, v9, v10, v11
-	v[12], v[13], v[14], v[15] = v12, v13, v14, v15
-}
-
-// jxrPrefilter4Fast 执行无校验的四点重叠预滤波快路径
-// 入参: a, b, c, d 处于安全范围的输入值
-// 返回: int64 四个预滤波值
-func jxrPrefilter4Fast(a, b, c, d int64) (int64, int64, int64, int64) {
-	a += d
-	b += c
-	d -= (a + 1) >> 1
-	c -= (b + 1) >> 1
-	d -= (c + 1) >> 1
-	c += (d + 1) >> 1
-	d, c = -d, -c
-	a -= d
-	b -= c
-	d += a >> 1
-	c += b >> 1
-	a -= (d*3 + 4) >> 3
-	b -= (c*3 + 4) >> 3
-	d -= (a * 3) >> 4
-	d -= a >> 7
-	d += a >> 10
-	a -= (d * 3) >> 3
-	d = (a >> 1) - d
-	a -= d
-	c -= (b * 3) >> 4
-	c -= b >> 7
-	c += b >> 10
-	b -= (c * 3) >> 3
-	c = (b >> 1) - c
-	b -= c
-	d += (a + 1) >> 1
-	c += (b + 1) >> 1
-	a -= d
-	b -= c
-	return a, b, c, d
-}
-
-// jxrPrefilter2x2Fast 执行无校验的二乘二重叠预滤波快路径
-// 入参: a, b, c, d 处于安全范围的输入值
-// 返回: int64 四个预滤波值
-func jxrPrefilter2x2Fast(a, b, c, d int64) (int64, int64, int64, int64) {
-	a += d
-	b += c
-	d -= (a + 1) >> 1
-	c -= (b + 1) >> 1
-	b -= (a + 2) >> 2
-	a -= b >> 13
-	a -= b >> 9
-	a -= b >> 5
-	a -= (b + 1) >> 1
-	b -= (a + 2) >> 2
-	d += (a + 1) >> 1
-	c += (b + 1) >> 1
-	a -= d
-	b -= c
-	return a, b, c, d
-}
-
-// jxrPrefilter2Fast 执行无校验的两点重叠预滤波快路径
-// 入参: a, b 处于安全范围的输入值
-// 返回: int64 两个预滤波值
-func jxrPrefilter2Fast(a, b int64) (int64, int64) {
-	b -= (a + 2) >> 2
-	a -= b >> 13
-	a -= b >> 9
-	a -= b >> 5
-	a -= (b + 1) >> 1
-	b -= (a + 2) >> 2
-	return a, b
 }

@@ -45,6 +45,48 @@ type jxrRegionRowOutput struct {
 	alphaRows *jxrStripAlphaRows
 }
 
+// jxrRegionInfo 保留原生数值及颜色元数据，建立网格对齐区域的零起点分量描述和存储预算
+// 入参: original 原图信息, region 显示区域
+// 返回: Info 区域信息, uint64 样本及元数据工作预算, error 区域或网格错误
+func jxrRegionInfo(original Info, region image.Rectangle) (Info, uint64, error) {
+	if region.Empty() || !region.In(original.Bounds) || len(original.Components) == 0 {
+		return Info{}, 0, fmt.Errorf("%w: JPEG XR region bounds", ErrInvalid)
+	}
+	work := uint64(512) + uint64(len(original.Components))*256 + uint64(len(original.ICCProfile)) + uint64(len(original.EXIF)) + uint64(len(original.GPS)) + uint64(len(original.XMP)) + uint64(len(original.IPTC)) + jxrDescriptionWork(original.Description)
+	if original.ColorEncoding != nil {
+		work += 4
+	}
+	for _, component := range original.Components {
+		sx, sy := int(component.XStep), int(component.YStep)
+		if sx < 1 || sy < 1 || region.Min.X%sx != 0 || region.Max.X%sx != 0 || region.Min.Y%sy != 0 || region.Max.Y%sy != 0 {
+			return Info{}, 0, fmt.Errorf("%w: JPEG XR region sampling alignment", ErrInvalid)
+		}
+		bytes := component.storageBytes()
+		count := uint64(region.Dx()/sx) * uint64(region.Dy()/sy)
+		if count > uint64(^uint(0)>>1)/bytes || count > (^uint64(0)-work)/bytes {
+			return Info{}, 0, fmt.Errorf("%w: JPEG XR region sample storage", ErrLimit)
+		}
+		work += count * bytes
+	}
+	info := original
+	info.Bounds = image.Rect(0, 0, region.Dx(), region.Dy())
+	info.Components = cloneComponentInfo(original.Components)
+	for index := range info.Components {
+		component := &info.Components[index]
+		component.Bounds = image.Rect(0, 0, region.Dx()/int(component.XStep), region.Dy()/int(component.YStep))
+	}
+	return info, work, nil
+}
+
+// jxrRegionPosition 将编码可见网格中的矩形映射到显示方向，保留半开边界
+// 入参: bounds 原矩形, width, height 完整编码图像尺寸, transform 容器方向
+// 返回: image.Rectangle 显示网格矩形
+func jxrRegionPosition(bounds image.Rectangle, width, height int, transform uint8) image.Rectangle {
+	x0, y0 := jxrRasterPosition(bounds.Min.X, bounds.Min.Y, width, height, transform)
+	x1, y1 := jxrRasterPosition(bounds.Max.X-1, bounds.Max.Y-1, width, height, transform)
+	return image.Rect(min(x0, x1), min(y0, y1), max(x0, x1)+1, max(y0, y1)+1)
+}
+
 // DecodeRegion 按显示方向逐块重建指定区域为原点归零的独立原生图像，不分配整幅系数图像
 // region须非空、位于Info范围内且边界对齐各分量采样网格，仅解码相交分块及必要重叠邻域，NewDecoderAt按需读取
 // 入参: ctx Context，nil采用Background, region 显示方向的像素区域
@@ -157,39 +199,6 @@ func (d *Decoder) decodeRegionLocked(ctx context.Context, region image.Rectangle
 	return output, nil
 }
 
-// jxrRegionInfo 保留原生数值及颜色元数据，建立网格对齐区域的零起点分量描述和存储预算
-// 入参: original 原图信息, region 显示区域
-// 返回: Info 区域信息, uint64 样本及元数据工作预算, error 区域或网格错误
-func jxrRegionInfo(original Info, region image.Rectangle) (Info, uint64, error) {
-	if region.Empty() || !region.In(original.Bounds) || len(original.Components) == 0 {
-		return Info{}, 0, fmt.Errorf("%w: JPEG XR region bounds", ErrInvalid)
-	}
-	work := uint64(512) + uint64(len(original.Components))*256 + uint64(len(original.ICCProfile)) + uint64(len(original.EXIF)) + uint64(len(original.GPS)) + uint64(len(original.XMP)) + uint64(len(original.IPTC)) + jxrDescriptionWork(original.Description)
-	if original.ColorEncoding != nil {
-		work += 4
-	}
-	for _, component := range original.Components {
-		sx, sy := int(component.XStep), int(component.YStep)
-		if sx < 1 || sy < 1 || region.Min.X%sx != 0 || region.Max.X%sx != 0 || region.Min.Y%sy != 0 || region.Max.Y%sy != 0 {
-			return Info{}, 0, fmt.Errorf("%w: JPEG XR region sampling alignment", ErrInvalid)
-		}
-		bytes := component.storageBytes()
-		count := uint64(region.Dx()/sx) * uint64(region.Dy()/sy)
-		if count > uint64(^uint(0)>>1)/bytes || count > (^uint64(0)-work)/bytes {
-			return Info{}, 0, fmt.Errorf("%w: JPEG XR region sample storage", ErrLimit)
-		}
-		work += count * bytes
-	}
-	info := original
-	info.Bounds = image.Rect(0, 0, region.Dx(), region.Dy())
-	info.Components = cloneComponentInfo(original.Components)
-	for index := range info.Components {
-		component := &info.Components[index]
-		component.Bounds = image.Rect(0, 0, region.Dx()/int(component.XStep), region.Dy()/int(component.YStep))
-	}
-	return info, work, nil
-}
-
 // regionTileRange 反映射显示区域并二分查找相交分块，不为未涉及的分块创建局部头部
 // 入参: region 已校验的显示区域, transform 容器方向
 // 返回: image.Rectangle 分块列行的半开范围
@@ -247,15 +256,6 @@ func (source *jxrRasterSource) regionTile(tile int) (jxrRasterSource, image.Rect
 		return source.regionNeighborhood(tile, selected, coded)
 	}
 	return selected, coded, nil
-}
-
-// jxrRegionPosition 将编码可见网格中的矩形映射到显示方向，保留半开边界
-// 入参: bounds 原矩形, width, height 完整编码图像尺寸, transform 容器方向
-// 返回: image.Rectangle 显示网格矩形
-func jxrRegionPosition(bounds image.Rectangle, width, height int, transform uint8) image.Rectangle {
-	x0, y0 := jxrRasterPosition(bounds.Min.X, bounds.Min.Y, width, height, transform)
-	x1, y1 := jxrRasterPosition(bounds.Max.X-1, bounds.Max.Y-1, width, height, transform)
-	return image.Rect(min(x0, x1), min(y0, y1), max(x0, x1)+1, max(y0, y1)+1)
 }
 
 // copyRegionTile 重建单块并复制所需样本，局部图像引用不跨越下一块的分配
@@ -680,7 +680,7 @@ func (output *jxrRegionRowOutput) copyUpsampledFast(ctx context.Context, h *jxrH
 	var aScale uint8
 	hasAlpha := alpha != nil
 	if hasAlpha {
-		if s.alpha == nil || s.alpha.color != 0 || s.alpha.channels != 1 || format.number != jxrUnsigned {
+		if s.alpha == nil || s.alpha.color != 0 || s.alpha.channels != 1 || format.number != jxrUnsigned || (s.header.depth == 2 && s.alpha.shift != 0) {
 			return false, nil
 		}
 		var aOK bool
@@ -738,17 +738,11 @@ func (output *jxrRegionRowOutput) copyUpsampledFast(ctx context.Context, h *jxrH
 			dstA := pAlpha[dstBase : dstBase+rowW]
 			for x := range rowW {
 				sx := hLeft + x
-				v := int64(aData[aRowBase+(sx>>4)*aStride+(sx&12)<<2+(sx&3)])
-				if aScale != 0 {
-					v = (v + aRound) >> aScale
+				av, aOK := jxrFastUnsignedGray1(int64(aData[aRowBase+(sx>>4)*aStride+(sx&12)<<2+(sx&3)]), aOff, aRound, aHigh, aScale)
+				if !aOK {
+					return true, fmt.Errorf("%w: JPEG XR 32-bit coefficient range", ErrInvalid)
 				}
-				v += aOff
-				if v < 0 {
-					v = 0
-				} else if v > aHigh {
-					v = aHigh
-				}
-				dstA[x] = uint16(v)
+				dstA[x] = av
 			}
 		}
 	}

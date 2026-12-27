@@ -176,7 +176,7 @@ type jxrUpsampleRows struct {
 	pooled bool
 }
 
-// jxrSampleRowOutput 以具体目标描述分派最终样本，避免Interface调用使每行临时分量视图逃逸到堆
+// jxrSampleRowOutput 以具体目标描述分派最终样本，避免接口调用使每行临时分量视图逃逸到堆
 type jxrSampleRowOutput struct {
 	region  *jxrRegionRowOutput
 	strip   *jxrStripRowOutput
@@ -381,6 +381,866 @@ func jxrBindReaderContext(reader jxrCoefficientRows, ctx context.Context) {
 		for band := range r.count {
 			if r.bits[band].input != nil {
 				r.bits[band].input.ctx = ctx
+			}
+		}
+	}
+}
+
+// copyJXRDecodedStrip 按显示方向及各分量网格复制借用行带，不保留临时样本引用
+// 入参: ctx Context, target 独占完整图像, region 行带显示区域, strip 临时平面样本
+// 返回: error 取消错误
+func copyJXRDecodedStrip(ctx context.Context, target *Raster, region image.Rectangle, strip *Raster) error {
+	for index, info := range target.info.Components {
+		source, destination := &strip.planes[index], &target.planes[index]
+		x, y := region.Min.X/int(info.XStep), region.Min.Y/int(info.YStep)
+		width, height := source.bounds.Dx(), source.bounds.Dy()
+		stride := destination.bounds.Dx()
+		for row := range height {
+			for column := 0; column < width; {
+				if err := ctx.Err(); err != nil {
+					return err
+				}
+				count := min(16384, width-column)
+				from, to := row*width+column, (row+y)*stride+x+column
+				if source.words != nil {
+					copy(destination.words[to:to+count], source.words[from:from+count])
+				} else {
+					copy(destination.values[to:to+count], source.values[from:from+count])
+				}
+				column += count
+			}
+		}
+	}
+	return ctx.Err()
+}
+
+// releaseJXRRowReader 归还已知具体行读取器持有的全部池化工作区与预测行缓冲
+// 入参: reader 连续宏块行读取器
+func releaseJXRRowReader(reader jxrCoefficientRows) {
+	switch r := reader.(type) {
+	case *jxrSpatialRows:
+		r.release()
+	case *jxrFrequencyRows:
+		r.release()
+	case *jxrTileRows:
+		r.release()
+	}
+}
+
+// newJXRStreamRows 根据完整流几何选择单块或跨块熵状态，单块构造会读取有效初始包头
+// 入参: ctx Context, data 可选完整流切片, s 已校验码流, maximum 可用工作容量
+// 返回: jxrCoefficientRows 连续状态, error 资源、结构或取消错误
+func newJXRStreamRows(ctx context.Context, data []byte, s *jxrStream, maximum uint64) (jxrCoefficientRows, error) {
+	if len(s.header.columns) != 2 || len(s.header.rows) != 2 {
+		return newJXRTileRows(ctx, data, s, maximum)
+	}
+	if s.header.frequency {
+		return newJXRFrequencyRows(ctx, data, s, 0, maximum)
+	}
+	return newJXRSpatialRows(ctx, data, s, 0, maximum)
+}
+
+// jxrSpatialRowWork 计算单块一行系数、连续熵状态及独立预测行的容量，不随块高增长
+// 入参: s 已校验空间流, tile 分块序号
+// 返回: uint64 工作预算，无效几何返回最大值
+func jxrSpatialRowWork(s *jxrStream, tile int) uint64 {
+	columns, rows := len(s.header.columns)-1, len(s.header.rows)-1
+	if s.header.frequency || columns < 1 || rows < 1 || tile < 0 || tile >= columns*rows {
+		return ^uint64(0)
+	}
+	x := tile % columns
+	width := s.header.columns[x+1] - s.header.columns[x]
+	local := *s
+	local.header.columns, local.header.rows = []uint32{0, width}, []uint32{0, 1}
+	return local.coefficientWork()
+}
+
+// newJXRSpatialRows 在总额度内建立空间包的连续读取状态，不分配整块系数
+// 入参: ctx Context, data 码流字节视图, s 已校验空间流, tile 分块序号, maximum 行处理预算
+// 返回: *jxrSpatialRows 有状态行读取器, error 参数、数据、资源或取消错误
+func newJXRSpatialRows(ctx context.Context, data []byte, s *jxrStream, tile int, maximum uint64) (*jxrSpatialRows, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if jxrSpatialRowWork(s, tile) > min(maximum, uint64(^uint(0)>>1)) {
+		return nil, fmt.Errorf("%w: JPEG XR spatial row working budget", ErrLimit)
+	}
+	if tile >= len(s.packets) {
+		return nil, fmt.Errorf("%w: JPEG XR spatial row packet", ErrInvalid)
+	}
+	columns := len(s.header.columns) - 1
+	x, y := tile%columns, tile/columns
+	var r *jxrSpatialRows
+	if cached := jxrSpatialRowsPool.Get(); cached != nil {
+		r = cached.(*jxrSpatialRows)
+	} else {
+		r = &jxrSpatialRows{}
+	}
+	r.bits = jxrPacketReader(data, s, tile)
+	r.rows = [2]*jxrTileRow{}
+	r.scratch = [2]*jxrDecodedMacro{}
+	r.channels = [2]int{}
+	r.width = int(s.header.columns[x+1] - s.header.columns[x])
+	r.height = int(s.header.rows[y+1] - s.header.rows[y])
+	r.next = 0
+	r.trim = 0
+	r.decodeBand = s.decodeBand
+	r.pooled = true
+	r.quant[0].initWithStorage(&s.primary, r.quantBuf[0][:], r.quantList[0][:])
+	if s.alpha != nil {
+		r.quant[1].initWithStorage(s.alpha, r.quantBuf[1][:], r.quantList[1][:])
+	} else {
+		r.quant[1] = jxrTileQuant{}
+	}
+	packet, err := readJXRPacket(&r.bits, s, -1, &r.quant)
+	if err != nil {
+		r.release()
+		return nil, err
+	}
+	r.trim = packet.trim
+	for i, p := range [2]*jxrPlane{&s.primary, s.alpha} {
+		if p == nil {
+			continue
+		}
+		r.channels[i] = p.channels
+		r.rows[i], err = getJXRTileRow(ctx, r.width, p.channels, maximum)
+		if err != nil {
+			r.release()
+			return nil, err
+		}
+		r.scratch[i], err = getJXRDecodedMacro(ctx, p.channels, maximum)
+		if err != nil {
+			r.release()
+			return nil, err
+		}
+		r.dc[i], r.lp[i], r.hp[i] = newJXRDC(), newJXRLP(), newJXRHP()
+	}
+	return r, nil
+}
+
+// jxrFrequencyRowWork 计算单行系数、有效解码预测频带及独立随机读取窗的总工作，不随分块高度增长
+// 入参: s 已校验频率流, tile 分块序号
+// 返回: uint64 总工作字节数，无效布局或溢出返回最大值
+func jxrFrequencyRowWork(s *jxrStream, tile int) uint64 {
+	if !s.header.frequency || s.primary.bands > 3 || s.decodeBand > BandDC {
+		return ^uint64(0)
+	}
+	local := *s
+	local.header.frequency = false
+	work := jxrSpatialRowWork(&local, tile)
+	if work == ^uint64(0) {
+		return work
+	}
+	count := min(4-int(s.primary.bands), 4-int(s.decodeBand))
+	column := tile % (len(s.header.columns) - 1)
+	width := uint64(s.header.columns[column+1] - s.header.columns[column])
+	for _, p := range [2]*jxrPlane{&s.primary, s.alpha} {
+		if p == nil {
+			continue
+		}
+		if p.bands > 3 {
+			return ^uint64(0)
+		}
+		row := jxrPredictionRowWork(width, p.channels)
+		for extra := 1; extra < min(3, min(count, 4-int(p.bands))); extra++ {
+			if row > ^uint64(0)-work {
+				return ^uint64(0)
+			}
+			work += row
+		}
+	}
+	if s.input != nil {
+		windows := uint64(count) * jxrReaderAtWork
+		if windows > ^uint64(0)-work {
+			return ^uint64(0)
+		}
+		work += windows
+	}
+	return work
+}
+
+// newJXRFrequencyRows 在总额度内建立独立频带状态，按DC到精细位的顺序解析量化复用关系
+// 入参: ctx Context, data 码流字节视图, s 已校验频率流, tile 分块序号, maximum 总工作额度
+// 返回: *jxrFrequencyRows 连续行状态, error 数据、资源或取消错误
+func newJXRFrequencyRows(ctx context.Context, data []byte, s *jxrStream, tile int, maximum uint64) (*jxrFrequencyRows, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if jxrFrequencyRowWork(s, tile) > min(maximum, uint64(^uint(0)>>1)) {
+		return nil, fmt.Errorf("%w: JPEG XR frequency row working budget", ErrLimit)
+	}
+	streamCount := 4 - int(s.primary.bands)
+	if tile >= len(s.packets)/streamCount {
+		return nil, fmt.Errorf("%w: JPEG XR frequency row packet", ErrInvalid)
+	}
+	count := min(streamCount, 4-int(s.decodeBand))
+	columns := len(s.header.columns) - 1
+	x, y := tile%columns, tile/columns
+	var r *jxrFrequencyRows
+	if cached := jxrFrequencyRowsPool.Get(); cached != nil {
+		r = cached.(*jxrFrequencyRows)
+	} else {
+		r = &jxrFrequencyRows{}
+	}
+	r.bits = [4]jxrBits{}
+	r.rows = [3][2]*jxrTileRow{}
+	r.scratch = [2]*jxrDecodedMacro{}
+	r.channels = [2]int{}
+	r.bands = [2]uint8{}
+	r.width = int(s.header.columns[x+1] - s.header.columns[x])
+	r.height = int(s.header.rows[y+1] - s.header.rows[y])
+	r.next = 0
+	r.count = count
+	r.trim = 0
+	r.flexValid = false
+	r.pooled = true
+	r.quant[0].initWithStorage(&s.primary, r.quantBuf[0][:], r.quantList[0][:])
+	if s.alpha != nil {
+		r.quant[1].initWithStorage(s.alpha, r.quantBuf[1][:], r.quantList[1][:])
+	} else {
+		r.quant[1] = jxrTileQuant{}
+	}
+	for band := range count {
+		if err := ctx.Err(); err != nil {
+			r.release()
+			return nil, err
+		}
+		packetIndex := tile*streamCount + band
+		if band == 3 && jxrEmptyFlexPacket(s, data, packetIndex) {
+			r.trim = 15
+			continue
+		}
+		r.bits[band] = jxrPacketReader(data, s, packetIndex)
+		if s.input != nil {
+			r.bits[band].input = &jxrReaderAt{source: s.input.source, ctx: ctx, base: s.input.base, size: s.input.size}
+		}
+		packet, err := readJXRPacket(&r.bits[band], s, band, &r.quant)
+		if err != nil {
+			r.release()
+			return nil, err
+		}
+		if band == 3 {
+			r.trim, r.flexValid = packet.trim, packet.valid
+			if !packet.valid {
+				r.trim = 15
+			}
+		}
+	}
+	for i, p := range [2]*jxrPlane{&s.primary, s.alpha} {
+		if p == nil {
+			continue
+		}
+		r.channels[i] = p.channels
+		r.bands[i] = p.bands
+		for band := range min(3, min(count, 4-int(p.bands))) {
+			var err error
+			r.rows[band][i], err = getJXRTileRow(ctx, r.width, p.channels, maximum)
+			if err != nil {
+				r.release()
+				return nil, err
+			}
+		}
+		var err error
+		r.scratch[i], err = getJXRDecodedMacro(ctx, p.channels, maximum)
+		if err != nil {
+			r.release()
+			return nil, err
+		}
+		r.dc[i], r.lp[i], r.hp[i] = newJXRDC(), newJXRLP(), newJXRHP()
+	}
+	if err := ctx.Err(); err != nil {
+		r.release()
+		return nil, err
+	}
+	return r, nil
+}
+
+// walkJXRReconstructedRows 从已预检的连续熵状态单遍恢复最终原生行，不构造整幅样本图或进行色度上采样
+// 入参: ctx Context, s 原始分块几何, reader 连续熵读取器, maximum 重建额度, emit 同步行消费者
+// 返回: error 数据、数值、资源、取消或消费者错误，已消费行不回滚
+func walkJXRReconstructedRows(ctx context.Context, s *jxrStream, reader jxrCoefficientRows, maximum uint64, emit jxrReconstructedRow) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if reader == nil || emit == nil {
+		return fmt.Errorf("%w: JPEG XR reconstructed row consumer", ErrInvalid)
+	}
+	if jxrStreamingRowWork(s) > min(maximum, uint64(^uint(0)>>1)) {
+		return fmt.Errorf("%w: JPEG XR reconstructed row memory", ErrLimit)
+	}
+	rows, err := newJXRReconstructedRows(ctx, s, reader, maximum)
+	if err != nil {
+		return err
+	}
+	defer rows.release()
+	for rows.nextRow < rows.height {
+		row, macroY, err := rows.next(ctx)
+		if err != nil {
+			return err
+		}
+		views := row.primary.componentViewsStorage(&row.header, true, rows.views[:16:16])
+		var alpha *jxrComponentView
+		if row.alpha != nil {
+			alphaViews := row.alpha.componentViewsStorage(&row.header, true, rows.views[16:17:17])
+			alpha = &alphaViews[0]
+		}
+		if err := emit(ctx, &row.header, views, alpha, macroY); err != nil {
+			return err
+		}
+	}
+	return ctx.Err()
+}
+
+// newJXRReconstructedRows 在熵读取前检查额度并创建固定重建窗口，不提前读取任何包
+// 入参: ctx Context, s 原始几何及平面, reader 连续熵状态, maximum 重建额度
+// 返回: *jxrReconstructedRows 按需行状态, error 资源、参数或取消错误
+func newJXRReconstructedRows(ctx context.Context, s *jxrStream, reader jxrCoefficientRows, maximum uint64) (*jxrReconstructedRows, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if reader == nil {
+		return nil, fmt.Errorf("%w: JPEG XR reconstructed row reader", ErrInvalid)
+	}
+	if jxrStreamingRowWork(s) > min(maximum, uint64(^uint(0)>>1)) {
+		return nil, fmt.Errorf("%w: JPEG XR reconstructed row cursor memory", ErrLimit)
+	}
+	frame := jxrRowReconstructionStream(s)
+	var r *jxrReconstructedRows
+	if cached := jxrReconstructedRowsPool.Get(); cached != nil {
+		r = cached.(*jxrReconstructedRows)
+	} else {
+		r = &jxrReconstructedRows{}
+	}
+	*r = jxrReconstructedRows{reader: reader, height: int(frame.header.rows[1]), pooled: true}
+	if s.header.overlap != 0 {
+		pipeline, err := newJXRInverseRows(ctx, &frame, maximum)
+		if err != nil {
+			r.release()
+			return nil, err
+		}
+		pipeline.header = s.header
+		r.pipeline = pipeline
+	} else {
+		h := frame.header
+		h.height, h.top, h.bottom, h.rows = 16, 0, 0, jxrSingleRow[:]
+		r.raw = jxrCoefficientImage{header: h, primary: newPooledJXRCoefficients(&s.primary, int(h.columns[1]), h.longWord)}
+		if s.alpha != nil {
+			alpha := newPooledJXRCoefficients(s.alpha, int(h.columns[1]), h.longWord)
+			r.raw.alpha = &alpha
+		}
+	}
+	if err := ctx.Err(); err != nil {
+		r.release()
+		return nil, err
+	}
+	return r, nil
+}
+
+// jxrInverseRowWork 计入连续熵状态和九行系数容量，工作量不随分块高度增长
+// 入参: s 单分块码流
+// 返回: uint64 工作字节数，无效布局或溢出返回最大值
+func jxrInverseRowWork(s *jxrStream) uint64 {
+	base := jxrSpatialRowWork(s, 0)
+	if s.header.frequency {
+		base = jxrFrequencyRowWork(s, 0)
+	}
+	if len(s.header.columns) != 2 || len(s.header.rows) != 2 || s.primary.channels < 1 || s.primary.channels > rasterMaxComponents {
+		return ^uint64(0)
+	}
+	channels, planes := uint64(s.primary.channels), uint64(1)
+	if s.alpha != nil {
+		if s.alpha.channels < 1 || s.alpha.channels > rasterMaxComponents {
+			return ^uint64(0)
+		}
+		channels += uint64(s.alpha.channels)
+		planes++
+	}
+	stride := channels*272*4 + planes*6
+	extra := uint64(s.header.columns[1]) * stride * 8
+	if extra > ^uint64(0)-base {
+		return ^uint64(0)
+	}
+	return base + extra
+}
+
+// newJXRInverseRows 在额度内建立独立系数及样本环，色度低通及样本按各自网格处理
+// 入参: ctx Context, s 单分块码流, maximum 行重建工作额度
+// 返回: *jxrInverseRows 行重建状态, error 布局、资源或取消错误
+func newJXRInverseRows(ctx context.Context, s *jxrStream, maximum uint64) (*jxrInverseRows, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if jxrInverseRowWork(s) > min(maximum, uint64(^uint(0)>>1)) {
+		return nil, fmt.Errorf("%w: JPEG XR inverse row working budget", ErrLimit)
+	}
+	if s.header.overlap < 1 || s.header.overlap > 2 {
+		return nil, fmt.Errorf("%w: JPEG XR inverse row overlap format", ErrUnsupported)
+	}
+	var r *jxrInverseRows
+	if cached := jxrInverseRowsPool.Get(); cached != nil {
+		r = cached.(*jxrInverseRows)
+	} else {
+		r = &jxrInverseRows{}
+	}
+	*r = jxrInverseRows{header: s.header, width: int(s.header.columns[1]), height: int(s.header.rows[1]), pooled: true}
+	h := s.header
+	h.height, h.top, h.bottom, h.rows = 48, 0, 0, jxrTripleRow[:]
+	for _, buffer := range []*jxrCoefficientImage{&r.raw, &r.samples, &r.work} {
+		if err := ctx.Err(); err != nil {
+			r.release()
+			return nil, err
+		}
+		buffer.header = h
+		buffer.primary = newPooledJXRCoefficients(&s.primary, r.width*3, h.longWord)
+		if buffer == &r.raw {
+			buffer.primary.enableHighDirty()
+		}
+		if s.alpha != nil {
+			alpha := newPooledJXRCoefficients(s.alpha, r.width*3, h.longWord)
+			if buffer == &r.raw {
+				alpha.enableHighDirty()
+			}
+			buffer.alpha = &alpha
+		}
+	}
+	if err := ctx.Err(); err != nil {
+		r.release()
+		return nil, err
+	}
+	return r, nil
+}
+
+// jxrCoefficientRow 建立已预算系数的连续行视图，变换只触及该行而不改相邻预测缓存
+// 入参: source 系数缓冲, first 首宏块, count 连续宏块数
+// 返回: jxrCoefficients 共享存储的行视图
+func jxrCoefficientRow(source *jxrCoefficients, first, count int) jxrCoefficients {
+	row := *source
+	row.lowPool, row.highPool, row.infoPool, row.highDirtyPool = nil, nil, nil, nil
+	low, high := source.plane.channels*16, source.plane.channels*256
+	if len(source.low) != 0 {
+		row.low = source.low[first*low : (first+count)*low]
+	}
+	if len(source.high) != 0 {
+		row.high = source.high[first*high : (first+count)*high]
+	}
+	if len(source.info) != 0 {
+		row.info = source.info[first : first+count]
+	}
+	if len(source.highDirty) != 0 {
+		row.highDirty = source.highDirty[first*source.plane.channels : (first+count)*source.plane.channels]
+	}
+	return row
+}
+
+// jxrInverseBothParallel 在无重叠大行宽路径上并发执行两级逆变换，独立成函数避免单核路径逃逸
+// 入参: ctx Context, plane 系数平面, h 局部头, total 宏块总数, maxWorkers 并发上限
+// 返回: error 数值范围或取消错误
+func jxrInverseBothParallel(ctx context.Context, plane *jxrCoefficients, h *jxrHeader, total, maxWorkers int) error {
+	workers, chunk, tasks := jxrMacroChunkPlan(total, 16, maxWorkers)
+	if workers <= 1 {
+		if err := plane.inverseFirstRange(ctx, h, 0, total); err != nil {
+			return err
+		}
+		return plane.inverseSecondRange(ctx, h, 0, total)
+	}
+	return runJXRWorkers(ctx, workers, tasks, func(runCtx context.Context, task int) error {
+		start := task * chunk
+		end := min(start+chunk, total)
+		if err := plane.inverseFirstRange(runCtx, h, start, end); err != nil {
+			return err
+		}
+		return plane.inverseSecondRange(runCtx, h, start, end)
+	})
+}
+
+// jxrInverseFirstParallel 在大行宽路径上并发执行首级逆变换，独立成函数避免单核路径结构逃逸
+// 入参: ctx Context, view 系数行视图, h 局部头, total 宏块总数, maxWorkers 并发上限
+// 返回: error 数值范围或取消错误
+func jxrInverseFirstParallel(ctx context.Context, view jxrCoefficients, h jxrHeader, total, maxWorkers int) error {
+	workers, chunk, tasks := jxrMacroChunkPlan(total, 16, maxWorkers)
+	if workers <= 1 {
+		return view.inverseFirstRange(ctx, &h, 0, total)
+	}
+	return runJXRWorkers(ctx, workers, tasks, func(runCtx context.Context, task int) error {
+		start := task * chunk
+		return view.inverseFirstRange(runCtx, &h, start, min(start+chunk, total))
+	})
+}
+
+// jxrInverseSecondIntoParallel 在大行宽路径上并发执行二级逆变换并写入目标样本行，独立成函数避免单核路径结构逃逸
+// 入参: ctx Context, view 系数行视图, h 局部头, total 宏块总数, dstHigh 目标样本行切片, maxWorkers 并发上限
+// 返回: error 数值范围或取消错误
+func jxrInverseSecondIntoParallel(ctx context.Context, view jxrCoefficients, h jxrHeader, total int, dstHigh []int32, maxWorkers int) error {
+	workers, chunk, tasks := jxrMacroChunkPlan(total, 16, maxWorkers)
+	if workers <= 1 {
+		return view.inverseSecondRangeInto(ctx, &h, 0, total, dstHigh)
+	}
+	return runJXRWorkers(ctx, workers, tasks, func(runCtx context.Context, task int) error {
+		start := task * chunk
+		return view.inverseSecondRangeInto(runCtx, &h, start, min(start+chunk, total), dstHigh)
+	})
+}
+
+// jxrCopySampleNeighborRow 仅拷贝相邻宏块行跨越边界所需的两行重建样本（上邻行末两行或下邻行首两行）
+// 入参: dst, src 单宏块行样本缓冲, width 宏块列数, channels 分量数, color 内部颜色格式, above 是否为上方邻行
+func jxrCopySampleNeighborRow(dst, src []int32, width, channels int, color uint8, above bool) {
+	mbStride := channels * 256
+	for mb := range width {
+		base := mb * mbStride
+		for ch := range channels {
+			chBase := base + ch*256
+			if ch != 0 && color == 1 {
+				if above {
+					copy(dst[chBase+40:chBase+48], src[chBase+40:chBase+48])
+					copy(dst[chBase+56:chBase+64], src[chBase+56:chBase+64])
+				} else {
+					copy(dst[chBase:chBase+8], src[chBase:chBase+8])
+					copy(dst[chBase+16:chBase+24], src[chBase+16:chBase+24])
+				}
+			} else if ch != 0 && color == 2 {
+				if above {
+					copy(dst[chBase+104:chBase+112], src[chBase+104:chBase+112])
+					copy(dst[chBase+120:chBase+128], src[chBase+120:chBase+128])
+				} else {
+					copy(dst[chBase:chBase+8], src[chBase:chBase+8])
+					copy(dst[chBase+16:chBase+24], src[chBase+16:chBase+24])
+				}
+			} else if above {
+				copy(dst[chBase+200:chBase+208], src[chBase+200:chBase+208])
+				copy(dst[chBase+216:chBase+224], src[chBase+216:chBase+224])
+				copy(dst[chBase+232:chBase+240], src[chBase+232:chBase+240])
+				copy(dst[chBase+248:chBase+256], src[chBase+248:chBase+256])
+			} else {
+				copy(dst[chBase:chBase+8], src[chBase:chBase+8])
+				copy(dst[chBase+16:chBase+24], src[chBase+16:chBase+24])
+				copy(dst[chBase+32:chBase+40], src[chBase+32:chBase+40])
+				copy(dst[chBase+48:chBase+56], src[chBase+48:chBase+56])
+			}
+		}
+	}
+}
+
+// jxrCopyLowNeighborRow 仅拷贝相邻宏块行跨越低通重叠边界所需的两行（子采样色度一行）低通系数
+// 入参: dst, src 单宏块行低通缓冲, width 宏块列数, channels 分量数, color 内部颜色格式, above 是否为上方邻行
+func jxrCopyLowNeighborRow(dst, src []int32, width, channels int, color uint8, above bool) {
+	mbStride := channels * 16
+	for mb := range width {
+		base := mb * mbStride
+		for ch := range channels {
+			chBase := base + ch*16
+			if ch != 0 && color == 1 {
+				if above {
+					dst[chBase+2], dst[chBase+3] = src[chBase+2], src[chBase+3]
+				} else {
+					dst[chBase], dst[chBase+1] = src[chBase], src[chBase+1]
+				}
+			} else if ch != 0 && color == 2 {
+				if above {
+					dst[chBase+6], dst[chBase+7] = src[chBase+6], src[chBase+7]
+				} else {
+					dst[chBase], dst[chBase+1] = src[chBase], src[chBase+1]
+				}
+			} else if above {
+				copy(dst[chBase+8:chBase+16], src[chBase+8:chBase+16])
+			} else {
+				copy(dst[chBase:chBase+8], src[chBase:chBase+8])
+			}
+		}
+	}
+}
+
+// jxrNeighborhoodRowWork 计算当前分块行各列熵状态、合计一行系数和目录描述，不按分块行累积熵缓存
+// 入参: s 至多五乘五分块的局部码流
+// 返回: uint64 行工作字节数，无效几何或溢出返回最大值
+func jxrNeighborhoodRowWork(s *jxrStream) uint64 {
+	columns, rows := len(s.header.columns)-1, len(s.header.rows)-1
+	if columns < 1 || columns > 5 || rows < 1 || rows > 5 {
+		return ^uint64(0)
+	}
+	return jxrTileRowsWork(s)
+}
+
+// jxrTileRowsWork 计算当前分块整行的独立熵容量，不按分块行累计已结束状态
+// 入参: s 已校验的完整或局部码流
+// 返回: uint64 描述及熵状态容量，无效几何或溢出返回最大值
+func jxrTileRowsWork(s *jxrStream) uint64 {
+	columns, rows := len(s.header.columns)-1, len(s.header.rows)-1
+	if columns < 1 || columns > 4096 || rows < 1 || rows > 4096 {
+		return ^uint64(0)
+	}
+	if columns == 1 {
+		amount := jxrSpatialRowWork(s, 0)
+		if s.header.frequency {
+			amount = jxrFrequencyRowWork(s, 0)
+		} else if s.input != nil {
+			if amount > ^uint64(0)-jxrReaderAtWork {
+				return ^uint64(0)
+			}
+			amount += jxrReaderAtWork
+		}
+		if amount > ^uint64(0)-1024 {
+			return ^uint64(0)
+		}
+		return amount + 1024
+	}
+	if s.primary.channels < 1 || s.primary.channels > rasterMaxComponents || s.primary.bands > 3 || s.decodeBand > BandDC {
+		return ^uint64(0)
+	}
+	channels, planes := uint64(s.primary.channels), uint64(1)
+	quant := s.primary.quantWork()
+	if s.alpha != nil {
+		if s.alpha.channels < 1 || s.alpha.channels > rasterMaxComponents || s.alpha.bands > 3 {
+			return ^uint64(0)
+		}
+		channels += uint64(s.alpha.channels)
+		planes++
+		quant += s.alpha.quantWork()
+	}
+	quant += channels*(33+137) + planes*128
+	totalWidth := uint64(s.header.columns[columns])
+	stride := channels*272*4 + planes*6
+	if totalWidth == 0 || stride == 0 || totalWidth > ^uint64(0)/stride {
+		return ^uint64(0)
+	}
+	work := totalWidth * stride
+	headerExtra := uint64(1024)
+	if columns > 5 {
+		headerExtra += uint64(columns) * 16
+	}
+	for _, amount := range []uint64{headerExtra, uint64(len(s.packets)) * 8, uint64(len(s.header.columns)+len(s.header.rows)+len(s.profiles)) * 4, 32768} {
+		if amount > ^uint64(0)-work {
+			return ^uint64(0)
+		}
+		work += amount
+	}
+	freqBands := 1
+	if s.header.frequency {
+		freqBands = min(4-int(s.primary.bands), 4-int(s.decodeBand))
+	}
+	maxCol := uint64(0)
+	for column := range columns {
+		colSingle := jxrSpatialRowWork(s, column)
+		if s.header.frequency {
+			colSingle = jxrFrequencyRowWork(s, column)
+		}
+		if colSingle == ^uint64(0) {
+			return ^uint64(0)
+		}
+		if colSingle > maxCol {
+			maxCol = colSingle
+		}
+		width := uint64(s.header.columns[column+1] - s.header.columns[column])
+		colWork := quant + 4096
+		for _, p := range [2]*jxrPlane{&s.primary, s.alpha} {
+			if p == nil {
+				continue
+			}
+			pred := jxrPredictionRowWork(width, p.channels)
+			copies := 1
+			if s.header.frequency {
+				copies = min(3, min(freqBands, 4-int(p.bands)))
+			}
+			for range copies {
+				if pred > ^uint64(0)-colWork {
+					return ^uint64(0)
+				}
+				colWork += pred
+			}
+		}
+		if s.input != nil {
+			windows := uint64(freqBands) * jxrReaderAtWork
+			if windows > ^uint64(0)-colWork {
+				return ^uint64(0)
+			}
+			colWork += windows
+		}
+		if colWork > ^uint64(0)-work {
+			return ^uint64(0)
+		}
+		work += colWork
+	}
+	return max(work, maxCol)
+}
+
+// jxrRowReconstructionStream 建立用于行容量与连续存储布局的全宽行几何视图，不改写包字节或原始分块边界
+// 入参: s 已校验的局部码流，至少各有两个列行端点
+// 返回: jxrStream 共享原码流描述及全宽连续行几何
+func jxrRowReconstructionStream(s *jxrStream) jxrStream {
+	local := *s
+	if len(s.header.columns) != 2 || len(s.header.rows) != 2 {
+		local.header.columns = []uint32{0, s.header.columns[len(s.header.columns)-1]}
+		local.header.rows = []uint32{0, s.header.rows[len(s.header.rows)-1]}
+	}
+	return local
+}
+
+// newJXRNeighborhoodRows 在读取任何包前检查合计工作，实际各列状态延迟至对应原分块行才创建
+// 入参: ctx Context, data 可选完整字节, s 已校验局部码流, maximum 合计行额度
+// 返回: *jxrTileRows 连续局部行读取器, error 资源或取消错误
+func newJXRNeighborhoodRows(ctx context.Context, data []byte, s *jxrStream, maximum uint64) (*jxrTileRows, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if jxrNeighborhoodRowWork(s) > min(maximum, uint64(^uint(0)>>1)) {
+		return nil, fmt.Errorf("%w: JPEG XR neighborhood row memory", ErrLimit)
+	}
+	return newJXRTileRows(ctx, data, s, maximum)
+}
+
+// newJXRTileRows 在完整网格行额度内创建惰性熵调度器，构造期间不读取包或分配所有分块行状态
+// 入参: ctx Context, data 可选完整字节, s 已校验完整或局部流, maximum 当前行总额度
+// 返回: *jxrTileRows 连续行读取器, error 资源或取消错误
+func newJXRTileRows(ctx context.Context, data []byte, s *jxrStream, maximum uint64) (*jxrTileRows, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if jxrTileRowsWork(s) > min(maximum, uint64(^uint(0)>>1)) {
+		return nil, fmt.Errorf("%w: JPEG XR tile row memory", ErrLimit)
+	}
+	var r *jxrTileRows
+	if cached := jxrTileRowsPool.Get(); cached != nil {
+		r = cached.(*jxrTileRows)
+	} else {
+		r = &jxrTileRows{}
+	}
+	*r = jxrTileRows{source: *s, data: data, maximum: maximum, width: int(s.header.columns[len(s.header.columns)-1]), height: int(s.header.rows[len(s.header.rows)-1]), activeRow: -1, pooled: true}
+	columns := len(s.header.columns) - 1
+	r.readers = r.storage[:min(columns, len(r.storage))]
+	if columns > len(r.storage) {
+		r.readers = make([]jxrCoefficientRows, columns)
+	}
+	return r, nil
+}
+
+// jxrUpsampleRowWork 计算420全速输出的三行最终样本缓存，其他输出不需要该容量
+// 入参: s 单个局部块的已校验码流
+// 返回: uint64 附加容量字节数，几何或分量无效时返回最大值
+func jxrUpsampleRowWork(s *jxrStream) uint64 {
+	if s.primary.color != 1 || s.header.color != 3 && s.header.color != 7 {
+		return 0
+	}
+	if len(s.header.columns) != 2 || len(s.header.rows) != 2 || s.header.columns[0] != 0 || s.header.rows[0] != 0 || s.header.rows[1] == 0 || s.primary.channels < 1 || s.primary.channels > rasterMaxComponents {
+		return ^uint64(0)
+	}
+	channels := uint64(s.primary.channels)
+	if s.alpha != nil {
+		if s.alpha.channels != 1 {
+			return ^uint64(0)
+		}
+		channels++
+	}
+	stride := channels * 256 * 4 * 3
+	width := uint64(s.header.columns[1])
+	if width == 0 || width > (^uint64(0)-1024)/stride {
+		return ^uint64(0)
+	}
+	return width*stride + 1024
+}
+
+// jxrCoefficientRowWork 合并熵、必要重叠窗口及最终色度插值邻行的全部容量
+// 入参: s 单个局部块码流
+// 返回: uint64 行工作字节数，溢出或无效布局返回最大值
+func jxrCoefficientRowWork(s *jxrStream) uint64 {
+	if len(s.header.columns) > 6 || len(s.header.rows) > 6 {
+		return ^uint64(0)
+	}
+	return jxrStreamingRowWork(s)
+}
+
+// jxrStreamingRowWork 计算完整分块网格的熵状态、固定逆变换及最终色度行缓存，不分配整幅系数
+// 入参: s 已校验完整或局部码流
+// 返回: uint64 总行容量，无效几何或溢出返回最大值
+func jxrStreamingRowWork(s *jxrStream) uint64 {
+	if len(s.header.columns) < 2 || len(s.header.rows) < 2 {
+		return ^uint64(0)
+	}
+	multiple := len(s.header.columns) != 2 || len(s.header.rows) != 2
+	local := jxrRowReconstructionStream(s)
+	base := jxrSpatialRowWork(&local, 0)
+	if local.header.frequency {
+		base = jxrFrequencyRowWork(&local, 0)
+	}
+	work := base
+	if local.header.overlap != 0 {
+		work = jxrInverseRowWork(&local)
+	}
+	if multiple {
+		entropy := jxrTileRowsWork(s)
+		if work < base || entropy > ^uint64(0)-(work-base) {
+			return ^uint64(0)
+		}
+		work = entropy + (work - base)
+	}
+	extra := jxrUpsampleRowWork(&local)
+	if extra > ^uint64(0)-work {
+		return ^uint64(0)
+	}
+	return work + extra
+}
+
+// newJXRUpsampleRows 在附加预算内创建独立最终样本缓存，不分配低通系数或宏块预测元数据
+// 入参: ctx Context, s 单块420全速输出码流, maximum 当前块总额度
+// 返回: *jxrUpsampleRows 最终样本状态, error 格式、资源或取消错误
+func newJXRUpsampleRows(ctx context.Context, s *jxrStream, maximum uint64) (*jxrUpsampleRows, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	work := jxrUpsampleRowWork(s)
+	if work == 0 {
+		return nil, fmt.Errorf("%w: JPEG XR vertical sample rows", ErrInvalid)
+	}
+	if work > min(maximum, uint64(^uint(0)>>1)) {
+		return nil, fmt.Errorf("%w: JPEG XR vertical sample row memory", ErrLimit)
+	}
+	var r *jxrUpsampleRows
+	if cached := jxrUpsampleRowsPool.Get(); cached != nil {
+		r = cached.(*jxrUpsampleRows)
+	} else {
+		r = &jxrUpsampleRows{}
+	}
+	*r = jxrUpsampleRows{width: int(s.header.columns[1]), height: int(s.header.rows[1]), pooled: true}
+	r.rows[1] = 3
+	r.image.header = s.header
+	r.image.header.height, r.image.header.top, r.image.header.bottom = 48, 0, 0
+	r.image.header.rows = r.rows[:]
+	high, highPool := getJXRInt32Buf(r.width * s.primary.channels * 256 * 3)
+	r.image.primary = jxrCoefficients{plane: s.primary, high: high, highPool: highPool, longWord: s.header.longWord}
+	if s.alpha != nil {
+		alphaHigh, alphaPool := getJXRInt32Buf(r.width * 256 * 3)
+		r.image.alpha = &jxrCoefficients{plane: *s.alpha, high: alphaHigh, highPool: alphaPool, longWord: s.header.longWord}
+	}
+	if err := ctx.Err(); err != nil {
+		r.release()
+		return nil, err
+	}
+	return r, nil
+}
+
+// stripJXRFlexbits 从空间模式反量化前的高通系数中精确剥离精细位，结果等价于全零精细位包
+// 入参: p 平面信息, bits 当前宏块亮度及色度精细位数, values 宏块高通系数切片
+func stripJXRFlexbits(p *jxrPlane, bits [2]uint8, values []int32) {
+	for ch := range p.channels {
+		group := 0
+		if ch != 0 {
+			group = 1
+		}
+		width := bits[group]
+		if width == 0 {
+			continue
+		}
+		blocks := 16
+		if ch != 0 && p.color == 1 {
+			blocks = 4
+		} else if ch != 0 && p.color == 2 {
+			blocks = 8
+		}
+		base := ch * 256
+		for i := range blocks * 16 {
+			v := int64(values[base+i])
+			if v > 0 {
+				values[base+i] = int32((v >> width) << width)
+			} else if v < 0 {
+				values[base+i] = int32(-((-v >> width) << width))
 			}
 		}
 	}
@@ -1671,34 +2531,6 @@ func (d *Decoder) decodeRowsSoftTilesParallel(ctx context.Context, target *Raste
 	return true, ctx.Err()
 }
 
-// copyJXRDecodedStrip 按显示方向及各分量网格复制借用行带，不保留临时样本引用
-// 入参: ctx Context, target 独占完整图像, region 行带显示区域, strip 临时平面样本
-// 返回: error 取消错误
-func copyJXRDecodedStrip(ctx context.Context, target *Raster, region image.Rectangle, strip *Raster) error {
-	for index, info := range target.info.Components {
-		source, destination := &strip.planes[index], &target.planes[index]
-		x, y := region.Min.X/int(info.XStep), region.Min.Y/int(info.YStep)
-		width, height := source.bounds.Dx(), source.bounds.Dy()
-		stride := destination.bounds.Dx()
-		for row := range height {
-			for column := 0; column < width; {
-				if err := ctx.Err(); err != nil {
-					return err
-				}
-				count := min(16384, width-column)
-				from, to := row*width+column, (row+y)*stride+x+column
-				if source.words != nil {
-					copy(destination.words[to:to+count], source.words[from:from+count])
-				} else {
-					copy(destination.values[to:to+count], source.values[from:from+count])
-				}
-				column += count
-			}
-		}
-	}
-	return ctx.Err()
-}
-
 // DecodeStrips 单遍推进首图有效包并以固定邻行与单条可复用原生行带输出，不分配整幅系数或样本图
 // 成功返回前校验全部有效包且不触发ICC转换，已回调行带在后续出错或取消时不回滚，NewDecoderAt按需读取
 // 入参: ctx Context，nil采用Background, write 同步行带消费者，不得重入当前Decoder
@@ -1900,32 +2732,6 @@ func (d *Decoder) walkStrips(ctx context.Context, write RasterStripWriter, plan 
 	return ctx.Err()
 }
 
-// releaseJXRRowReader 归还已知具体行读取器持有的全部池化工作区与预测行缓冲
-// 入参: reader 连续宏块行读取器
-func releaseJXRRowReader(reader jxrCoefficientRows) {
-	switch r := reader.(type) {
-	case *jxrSpatialRows:
-		r.release()
-	case *jxrFrequencyRows:
-		r.release()
-	case *jxrTileRows:
-		r.release()
-	}
-}
-
-// newJXRStreamRows 根据完整流几何选择单块或跨块熵状态，单块构造会读取有效初始包头
-// 入参: ctx Context, data 可选完整流切片, s 已校验码流, maximum 可用工作容量
-// 返回: jxrCoefficientRows 连续状态, error 资源、结构或取消错误
-func newJXRStreamRows(ctx context.Context, data []byte, s *jxrStream, maximum uint64) (jxrCoefficientRows, error) {
-	if len(s.header.columns) != 2 || len(s.header.rows) != 2 {
-		return newJXRTileRows(ctx, data, s, maximum)
-	}
-	if s.header.frequency {
-		return newJXRFrequencyRows(ctx, data, s, 0, maximum)
-	}
-	return newJXRSpatialRows(ctx, data, s, 0, maximum)
-}
-
 // copy 复用独立行带描述及样本容量，转换完成后才调用消费者，并在返回后撤销临时Raster外壳
 // 入参: ctx Context, h 最终样本窗口, views 主分量样本, alpha 透明度, row 原始宏块行号
 // 返回: error 转换、网格、取消或消费者错误
@@ -2050,84 +2856,6 @@ func (a *jxrStripAlphaRows) copy(ctx context.Context, output *jxrRegionRowOutput
 	return ctx.Err()
 }
 
-// jxrSpatialRowWork 计算单块一行系数、连续熵状态及独立预测行的容量，不随块高增长
-// 入参: s 已校验空间流, tile 分块序号
-// 返回: uint64 工作预算，无效几何返回最大值
-func jxrSpatialRowWork(s *jxrStream, tile int) uint64 {
-	columns, rows := len(s.header.columns)-1, len(s.header.rows)-1
-	if s.header.frequency || columns < 1 || rows < 1 || tile < 0 || tile >= columns*rows {
-		return ^uint64(0)
-	}
-	x := tile % columns
-	width := s.header.columns[x+1] - s.header.columns[x]
-	local := *s
-	local.header.columns, local.header.rows = []uint32{0, width}, []uint32{0, 1}
-	return local.coefficientWork()
-}
-
-// newJXRSpatialRows 在总额度内建立空间包的连续读取状态，不分配整块系数
-// 入参: ctx Context, data 码流字节视图, s 已校验空间流, tile 分块序号, maximum 行处理预算
-// 返回: *jxrSpatialRows 有状态行读取器, error 参数、数据、资源或取消错误
-func newJXRSpatialRows(ctx context.Context, data []byte, s *jxrStream, tile int, maximum uint64) (*jxrSpatialRows, error) {
-	if err := ctx.Err(); err != nil {
-		return nil, err
-	}
-	if jxrSpatialRowWork(s, tile) > min(maximum, uint64(^uint(0)>>1)) {
-		return nil, fmt.Errorf("%w: JPEG XR spatial row working budget", ErrLimit)
-	}
-	if tile >= len(s.packets) {
-		return nil, fmt.Errorf("%w: JPEG XR spatial row packet", ErrInvalid)
-	}
-	columns := len(s.header.columns) - 1
-	x, y := tile%columns, tile/columns
-	var r *jxrSpatialRows
-	if cached := jxrSpatialRowsPool.Get(); cached != nil {
-		r = cached.(*jxrSpatialRows)
-	} else {
-		r = &jxrSpatialRows{}
-	}
-	r.bits = jxrPacketReader(data, s, tile)
-	r.rows = [2]*jxrTileRow{}
-	r.scratch = [2]*jxrDecodedMacro{}
-	r.channels = [2]int{}
-	r.width = int(s.header.columns[x+1] - s.header.columns[x])
-	r.height = int(s.header.rows[y+1] - s.header.rows[y])
-	r.next = 0
-	r.trim = 0
-	r.decodeBand = s.decodeBand
-	r.pooled = true
-	r.quant[0].initWithStorage(&s.primary, r.quantBuf[0][:], r.quantList[0][:])
-	if s.alpha != nil {
-		r.quant[1].initWithStorage(s.alpha, r.quantBuf[1][:], r.quantList[1][:])
-	} else {
-		r.quant[1] = jxrTileQuant{}
-	}
-	packet, err := readJXRPacket(&r.bits, s, -1, &r.quant)
-	if err != nil {
-		r.release()
-		return nil, err
-	}
-	r.trim = packet.trim
-	for i, p := range [2]*jxrPlane{&s.primary, s.alpha} {
-		if p == nil {
-			continue
-		}
-		r.channels[i] = p.channels
-		r.rows[i], err = getJXRTileRow(ctx, r.width, p.channels, maximum)
-		if err != nil {
-			r.release()
-			return nil, err
-		}
-		r.scratch[i], err = getJXRDecodedMacro(ctx, p.channels, maximum)
-		if err != nil {
-			r.release()
-			return nil, err
-		}
-		r.dc[i], r.lp[i], r.hp[i] = newJXRDC(), newJXRLP(), newJXRHP()
-	}
-	return r, nil
-}
-
 // release 归还空间行读取器持有的池化预测行、宏块工作区及结构体本身
 func (r *jxrSpatialRows) release() {
 	if r == nil {
@@ -2245,143 +2973,6 @@ func (r *jxrSpatialRows) readRow(ctx context.Context, target *jxrCoefficientImag
 		r.bits.align(true)
 	}
 	return r.bits.err
-}
-
-// jxrFrequencyRowWork 计算单行系数、有效解码预测频带及独立随机读取窗的总工作，不随分块高度增长
-// 入参: s 已校验频率流, tile 分块序号
-// 返回: uint64 总工作字节数，无效布局或溢出返回最大值
-func jxrFrequencyRowWork(s *jxrStream, tile int) uint64 {
-	if !s.header.frequency || s.primary.bands > 3 || s.decodeBand > BandDC {
-		return ^uint64(0)
-	}
-	local := *s
-	local.header.frequency = false
-	work := jxrSpatialRowWork(&local, tile)
-	if work == ^uint64(0) {
-		return work
-	}
-	count := min(4-int(s.primary.bands), 4-int(s.decodeBand))
-	column := tile % (len(s.header.columns) - 1)
-	width := uint64(s.header.columns[column+1] - s.header.columns[column])
-	for _, p := range [2]*jxrPlane{&s.primary, s.alpha} {
-		if p == nil {
-			continue
-		}
-		if p.bands > 3 {
-			return ^uint64(0)
-		}
-		row := jxrPredictionRowWork(width, p.channels)
-		for extra := 1; extra < min(3, min(count, 4-int(p.bands))); extra++ {
-			if row > ^uint64(0)-work {
-				return ^uint64(0)
-			}
-			work += row
-		}
-	}
-	if s.input != nil {
-		windows := uint64(count) * jxrReaderAtWork
-		if windows > ^uint64(0)-work {
-			return ^uint64(0)
-		}
-		work += windows
-	}
-	return work
-}
-
-// newJXRFrequencyRows 在总额度内建立独立频带状态，按DC到精细位的顺序解析量化复用关系
-// 入参: ctx Context, data 码流字节视图, s 已校验频率流, tile 分块序号, maximum 总工作额度
-// 返回: *jxrFrequencyRows 连续行状态, error 数据、资源或取消错误
-func newJXRFrequencyRows(ctx context.Context, data []byte, s *jxrStream, tile int, maximum uint64) (*jxrFrequencyRows, error) {
-	if err := ctx.Err(); err != nil {
-		return nil, err
-	}
-	if jxrFrequencyRowWork(s, tile) > min(maximum, uint64(^uint(0)>>1)) {
-		return nil, fmt.Errorf("%w: JPEG XR frequency row working budget", ErrLimit)
-	}
-	streamCount := 4 - int(s.primary.bands)
-	if tile >= len(s.packets)/streamCount {
-		return nil, fmt.Errorf("%w: JPEG XR frequency row packet", ErrInvalid)
-	}
-	count := min(streamCount, 4-int(s.decodeBand))
-	columns := len(s.header.columns) - 1
-	x, y := tile%columns, tile/columns
-	var r *jxrFrequencyRows
-	if cached := jxrFrequencyRowsPool.Get(); cached != nil {
-		r = cached.(*jxrFrequencyRows)
-	} else {
-		r = &jxrFrequencyRows{}
-	}
-	r.bits = [4]jxrBits{}
-	r.rows = [3][2]*jxrTileRow{}
-	r.scratch = [2]*jxrDecodedMacro{}
-	r.channels = [2]int{}
-	r.bands = [2]uint8{}
-	r.width = int(s.header.columns[x+1] - s.header.columns[x])
-	r.height = int(s.header.rows[y+1] - s.header.rows[y])
-	r.next = 0
-	r.count = count
-	r.trim = 0
-	r.flexValid = false
-	r.pooled = true
-	r.quant[0].initWithStorage(&s.primary, r.quantBuf[0][:], r.quantList[0][:])
-	if s.alpha != nil {
-		r.quant[1].initWithStorage(s.alpha, r.quantBuf[1][:], r.quantList[1][:])
-	} else {
-		r.quant[1] = jxrTileQuant{}
-	}
-	for band := range count {
-		if err := ctx.Err(); err != nil {
-			r.release()
-			return nil, err
-		}
-		packetIndex := tile*streamCount + band
-		if band == 3 && jxrEmptyFlexPacket(s, data, packetIndex) {
-			r.trim = 15
-			continue
-		}
-		r.bits[band] = jxrPacketReader(data, s, packetIndex)
-		if s.input != nil {
-			r.bits[band].input = &jxrReaderAt{source: s.input.source, ctx: ctx, base: s.input.base, size: s.input.size}
-		}
-		packet, err := readJXRPacket(&r.bits[band], s, band, &r.quant)
-		if err != nil {
-			r.release()
-			return nil, err
-		}
-		if band == 3 {
-			r.trim, r.flexValid = packet.trim, packet.valid
-			if !packet.valid {
-				r.trim = 15
-			}
-		}
-	}
-	for i, p := range [2]*jxrPlane{&s.primary, s.alpha} {
-		if p == nil {
-			continue
-		}
-		r.channels[i] = p.channels
-		r.bands[i] = p.bands
-		for band := range min(3, min(count, 4-int(p.bands))) {
-			var err error
-			r.rows[band][i], err = getJXRTileRow(ctx, r.width, p.channels, maximum)
-			if err != nil {
-				r.release()
-				return nil, err
-			}
-		}
-		var err error
-		r.scratch[i], err = getJXRDecodedMacro(ctx, p.channels, maximum)
-		if err != nil {
-			r.release()
-			return nil, err
-		}
-		r.dc[i], r.lp[i], r.hp[i] = newJXRDC(), newJXRLP(), newJXRHP()
-	}
-	if err := ctx.Err(); err != nil {
-		r.release()
-		return nil, err
-	}
-	return r, nil
 }
 
 // release 归还频率行读取器持有的全部频带预测行、宏块工作区及结构体本身
@@ -2522,87 +3113,6 @@ func (r *jxrFrequencyRows) readRow(ctx context.Context, target *jxrCoefficientIm
 	return ctx.Err()
 }
 
-// walkJXRReconstructedRows 从已预检的连续熵状态单遍恢复最终原生行，不构造整幅样本图或进行色度上采样
-// 入参: ctx Context, s 原始分块几何, reader 连续熵读取器, maximum 重建额度, emit 同步行消费者
-// 返回: error 数据、数值、资源、取消或消费者错误，已消费行不回滚
-func walkJXRReconstructedRows(ctx context.Context, s *jxrStream, reader jxrCoefficientRows, maximum uint64, emit jxrReconstructedRow) error {
-	if err := ctx.Err(); err != nil {
-		return err
-	}
-	if reader == nil || emit == nil {
-		return fmt.Errorf("%w: JPEG XR reconstructed row consumer", ErrInvalid)
-	}
-	if jxrStreamingRowWork(s) > min(maximum, uint64(^uint(0)>>1)) {
-		return fmt.Errorf("%w: JPEG XR reconstructed row memory", ErrLimit)
-	}
-	rows, err := newJXRReconstructedRows(ctx, s, reader, maximum)
-	if err != nil {
-		return err
-	}
-	defer rows.release()
-	for rows.nextRow < rows.height {
-		row, macroY, err := rows.next(ctx)
-		if err != nil {
-			return err
-		}
-		views := row.primary.componentViewsStorage(&row.header, true, rows.views[:16:16])
-		var alpha *jxrComponentView
-		if row.alpha != nil {
-			alphaViews := row.alpha.componentViewsStorage(&row.header, true, rows.views[16:17:17])
-			alpha = &alphaViews[0]
-		}
-		if err := emit(ctx, &row.header, views, alpha, macroY); err != nil {
-			return err
-		}
-	}
-	return ctx.Err()
-}
-
-// newJXRReconstructedRows 在熵读取前检查额度并创建固定重建窗口，不提前读取任何包
-// 入参: ctx Context, s 原始几何及平面, reader 连续熵状态, maximum 重建额度
-// 返回: *jxrReconstructedRows 按需行状态, error 资源、参数或取消错误
-func newJXRReconstructedRows(ctx context.Context, s *jxrStream, reader jxrCoefficientRows, maximum uint64) (*jxrReconstructedRows, error) {
-	if err := ctx.Err(); err != nil {
-		return nil, err
-	}
-	if reader == nil {
-		return nil, fmt.Errorf("%w: JPEG XR reconstructed row reader", ErrInvalid)
-	}
-	if jxrStreamingRowWork(s) > min(maximum, uint64(^uint(0)>>1)) {
-		return nil, fmt.Errorf("%w: JPEG XR reconstructed row cursor memory", ErrLimit)
-	}
-	frame := jxrRowReconstructionStream(s)
-	var r *jxrReconstructedRows
-	if cached := jxrReconstructedRowsPool.Get(); cached != nil {
-		r = cached.(*jxrReconstructedRows)
-	} else {
-		r = &jxrReconstructedRows{}
-	}
-	*r = jxrReconstructedRows{reader: reader, height: int(frame.header.rows[1]), pooled: true}
-	if s.header.overlap != 0 {
-		pipeline, err := newJXRInverseRows(ctx, &frame, maximum)
-		if err != nil {
-			r.release()
-			return nil, err
-		}
-		pipeline.header = s.header
-		r.pipeline = pipeline
-	} else {
-		h := frame.header
-		h.height, h.top, h.bottom, h.rows = 16, 0, 0, jxrSingleRow[:]
-		r.raw = jxrCoefficientImage{header: h, primary: newPooledJXRCoefficients(&s.primary, int(h.columns[1]), h.longWord)}
-		if s.alpha != nil {
-			alpha := newPooledJXRCoefficients(s.alpha, int(h.columns[1]), h.longWord)
-			r.raw.alpha = &alpha
-		}
-	}
-	if err := ctx.Err(); err != nil {
-		r.release()
-		return nil, err
-	}
-	return r, nil
-}
-
 // release 归还行重建游标持有的全部池化系数缓冲及结构体本身
 func (r *jxrReconstructedRows) release() {
 	if r == nil {
@@ -2685,80 +3195,6 @@ func (r *jxrReconstructedRows) next(ctx context.Context) (*jxrCoefficientImage, 
 	return &r.raw, row, ctx.Err()
 }
 
-// jxrInverseRowWork 计入连续熵状态和九行系数容量，工作量不随分块高度增长
-// 入参: s 单分块码流
-// 返回: uint64 工作字节数，无效布局或溢出返回最大值
-func jxrInverseRowWork(s *jxrStream) uint64 {
-	base := jxrSpatialRowWork(s, 0)
-	if s.header.frequency {
-		base = jxrFrequencyRowWork(s, 0)
-	}
-	if len(s.header.columns) != 2 || len(s.header.rows) != 2 || s.primary.channels < 1 || s.primary.channels > rasterMaxComponents {
-		return ^uint64(0)
-	}
-	channels, planes := uint64(s.primary.channels), uint64(1)
-	if s.alpha != nil {
-		if s.alpha.channels < 1 || s.alpha.channels > rasterMaxComponents {
-			return ^uint64(0)
-		}
-		channels += uint64(s.alpha.channels)
-		planes++
-	}
-	stride := channels*272*4 + planes*6
-	extra := uint64(s.header.columns[1]) * stride * 8
-	if extra > ^uint64(0)-base {
-		return ^uint64(0)
-	}
-	return base + extra
-}
-
-// newJXRInverseRows 在额度内建立独立系数及样本环，色度低通及样本按各自网格处理
-// 入参: ctx Context, s 单分块码流, maximum 行重建工作额度
-// 返回: *jxrInverseRows 行重建状态, error 布局、资源或取消错误
-func newJXRInverseRows(ctx context.Context, s *jxrStream, maximum uint64) (*jxrInverseRows, error) {
-	if err := ctx.Err(); err != nil {
-		return nil, err
-	}
-	if jxrInverseRowWork(s) > min(maximum, uint64(^uint(0)>>1)) {
-		return nil, fmt.Errorf("%w: JPEG XR inverse row working budget", ErrLimit)
-	}
-	if s.header.overlap < 1 || s.header.overlap > 2 {
-		return nil, fmt.Errorf("%w: JPEG XR inverse row overlap format", ErrUnsupported)
-	}
-	var r *jxrInverseRows
-	if cached := jxrInverseRowsPool.Get(); cached != nil {
-		r = cached.(*jxrInverseRows)
-	} else {
-		r = &jxrInverseRows{}
-	}
-	*r = jxrInverseRows{header: s.header, width: int(s.header.columns[1]), height: int(s.header.rows[1]), pooled: true}
-	h := s.header
-	h.height, h.top, h.bottom, h.rows = 48, 0, 0, jxrTripleRow[:]
-	for _, buffer := range []*jxrCoefficientImage{&r.raw, &r.samples, &r.work} {
-		if err := ctx.Err(); err != nil {
-			r.release()
-			return nil, err
-		}
-		buffer.header = h
-		buffer.primary = newPooledJXRCoefficients(&s.primary, r.width*3, h.longWord)
-		if buffer == &r.raw {
-			buffer.primary.enableHighDirty()
-		}
-		if s.alpha != nil {
-			alpha := newPooledJXRCoefficients(s.alpha, r.width*3, h.longWord)
-			if buffer == &r.raw {
-				alpha.enableHighDirty()
-			}
-			buffer.alpha = &alpha
-		}
-	}
-	if err := ctx.Err(); err != nil {
-		r.release()
-		return nil, err
-	}
-	return r, nil
-}
-
 // release 归还三组重叠邻行缓冲持有的池化系数切片及结构体本身
 func (r *jxrInverseRows) release() {
 	if r == nil {
@@ -2772,28 +3208,6 @@ func (r *jxrInverseRows) release() {
 	if pooled {
 		jxrInverseRowsPool.Put(r)
 	}
-}
-
-// jxrCoefficientRow 建立已预算系数的连续行视图，变换只触及该行而不改相邻预测缓存
-// 入参: source 系数缓冲, first 首宏块, count 连续宏块数
-// 返回: jxrCoefficients 共享存储的行视图
-func jxrCoefficientRow(source *jxrCoefficients, first, count int) jxrCoefficients {
-	row := *source
-	row.lowPool, row.highPool, row.infoPool, row.highDirtyPool = nil, nil, nil, nil
-	low, high := source.plane.channels*16, source.plane.channels*256
-	if len(source.low) != 0 {
-		row.low = source.low[first*low : (first+count)*low]
-	}
-	if len(source.high) != 0 {
-		row.high = source.high[first*high : (first+count)*high]
-	}
-	if len(source.info) != 0 {
-		row.info = source.info[first : first+count]
-	}
-	if len(source.highDirty) != 0 {
-		row.highDirty = source.highDirty[first*source.plane.channels : (first+count)*source.plane.channels]
-	}
-	return row
 }
 
 // inverseFirst 仅对刚读入的原始环形行执行首级逆变换，低通结果保留给相邻行后滤波
@@ -2822,55 +3236,6 @@ func (r *jxrInverseRows) inverseFirst(ctx context.Context, row int) error {
 		}
 	}
 	return ctx.Err()
-}
-
-// jxrInverseBothParallel 在无重叠大行宽路径上并发执行两级逆变换，独立成函数避免单核路径逃逸
-// 入参: ctx Context, plane 系数平面, h 局部头, total 宏块总数, maxWorkers 并发上限
-// 返回: error 数值范围或取消错误
-func jxrInverseBothParallel(ctx context.Context, plane *jxrCoefficients, h *jxrHeader, total, maxWorkers int) error {
-	workers, chunk, tasks := jxrMacroChunkPlan(total, 16, maxWorkers)
-	if workers <= 1 {
-		if err := plane.inverseFirstRange(ctx, h, 0, total); err != nil {
-			return err
-		}
-		return plane.inverseSecondRange(ctx, h, 0, total)
-	}
-	return runJXRWorkers(ctx, workers, tasks, func(runCtx context.Context, task int) error {
-		start := task * chunk
-		end := min(start+chunk, total)
-		if err := plane.inverseFirstRange(runCtx, h, start, end); err != nil {
-			return err
-		}
-		return plane.inverseSecondRange(runCtx, h, start, end)
-	})
-}
-
-// jxrInverseFirstParallel 在大行宽路径上并发执行首级逆变换，独立成函数避免单核路径结构逃逸
-// 入参: ctx Context, view 系数行视图, h 局部头, total 宏块总数, maxWorkers 并发上限
-// 返回: error 数值范围或取消错误
-func jxrInverseFirstParallel(ctx context.Context, view jxrCoefficients, h jxrHeader, total, maxWorkers int) error {
-	workers, chunk, tasks := jxrMacroChunkPlan(total, 16, maxWorkers)
-	if workers <= 1 {
-		return view.inverseFirstRange(ctx, &h, 0, total)
-	}
-	return runJXRWorkers(ctx, workers, tasks, func(runCtx context.Context, task int) error {
-		start := task * chunk
-		return view.inverseFirstRange(runCtx, &h, start, min(start+chunk, total))
-	})
-}
-
-// jxrInverseSecondIntoParallel 在大行宽路径上并发执行二级逆变换并写入目标样本行，独立成函数避免单核路径结构逃逸
-// 入参: ctx Context, view 系数行视图, h 局部头, total 宏块总数, dstHigh 目标样本行切片, maxWorkers 并发上限
-// 返回: error 数值范围或取消错误
-func jxrInverseSecondIntoParallel(ctx context.Context, view jxrCoefficients, h jxrHeader, total int, dstHigh []int32, maxWorkers int) error {
-	workers, chunk, tasks := jxrMacroChunkPlan(total, 16, maxWorkers)
-	if workers <= 1 {
-		return view.inverseSecondRangeInto(ctx, &h, 0, total, dstHigh)
-	}
-	return runJXRWorkers(ctx, workers, tasks, func(runCtx context.Context, task int) error {
-		start := task * chunk
-		return view.inverseSecondRangeInto(runCtx, &h, start, min(start+chunk, total), dstHigh)
-	})
 }
 
 // prepareWindow 复制目标行全部数据及跨越上下邻行边界所需的前后两行像素或低通系数到独立工作区，人工上下边缘不会冒充真实图像边缘
@@ -2933,74 +3298,6 @@ func (r *jxrInverseRows) prepareWindow(ctx context.Context, row int, samples boo
 		}
 	}
 	return image.Rect(0, row-first, r.width, row-first+1), [4]bool{true, first == top, true, last == bottom}, nil
-}
-
-// jxrCopySampleNeighborRow 仅拷贝相邻宏块行跨越边界所需的两行重建样本（上邻行末两行或下邻行首两行）
-// 入参: dst, src 单宏块行样本缓冲, width 宏块列数, channels 分量数, color 内部颜色格式, above 是否为上方邻行
-func jxrCopySampleNeighborRow(dst, src []int32, width, channels int, color uint8, above bool) {
-	mbStride := channels * 256
-	for mb := range width {
-		base := mb * mbStride
-		for ch := range channels {
-			chBase := base + ch*256
-			if ch != 0 && color == 1 {
-				if above {
-					copy(dst[chBase+40:chBase+48], src[chBase+40:chBase+48])
-					copy(dst[chBase+56:chBase+64], src[chBase+56:chBase+64])
-				} else {
-					copy(dst[chBase:chBase+8], src[chBase:chBase+8])
-					copy(dst[chBase+16:chBase+24], src[chBase+16:chBase+24])
-				}
-			} else if ch != 0 && color == 2 {
-				if above {
-					copy(dst[chBase+104:chBase+112], src[chBase+104:chBase+112])
-					copy(dst[chBase+120:chBase+128], src[chBase+120:chBase+128])
-				} else {
-					copy(dst[chBase:chBase+8], src[chBase:chBase+8])
-					copy(dst[chBase+16:chBase+24], src[chBase+16:chBase+24])
-				}
-			} else if above {
-				copy(dst[chBase+200:chBase+208], src[chBase+200:chBase+208])
-				copy(dst[chBase+216:chBase+224], src[chBase+216:chBase+224])
-				copy(dst[chBase+232:chBase+240], src[chBase+232:chBase+240])
-				copy(dst[chBase+248:chBase+256], src[chBase+248:chBase+256])
-			} else {
-				copy(dst[chBase:chBase+8], src[chBase:chBase+8])
-				copy(dst[chBase+16:chBase+24], src[chBase+16:chBase+24])
-				copy(dst[chBase+32:chBase+40], src[chBase+32:chBase+40])
-				copy(dst[chBase+48:chBase+56], src[chBase+48:chBase+56])
-			}
-		}
-	}
-}
-
-// jxrCopyLowNeighborRow 仅拷贝相邻宏块行跨越低通重叠边界所需的两行（子采样色度一行）低通系数
-// 入参: dst, src 单宏块行低通缓冲, width 宏块列数, channels 分量数, color 内部颜色格式, above 是否为上方邻行
-func jxrCopyLowNeighborRow(dst, src []int32, width, channels int, color uint8, above bool) {
-	mbStride := channels * 16
-	for mb := range width {
-		base := mb * mbStride
-		for ch := range channels {
-			chBase := base + ch*16
-			if ch != 0 && color == 1 {
-				if above {
-					dst[chBase+2], dst[chBase+3] = src[chBase+2], src[chBase+3]
-				} else {
-					dst[chBase], dst[chBase+1] = src[chBase], src[chBase+1]
-				}
-			} else if ch != 0 && color == 2 {
-				if above {
-					dst[chBase+6], dst[chBase+7] = src[chBase+6], src[chBase+7]
-				} else {
-					dst[chBase], dst[chBase+1] = src[chBase], src[chBase+1]
-				}
-			} else if above {
-				copy(dst[chBase+8:chBase+16], src[chBase+8:chBase+16])
-			} else {
-				copy(dst[chBase:chBase+8], src[chBase:chBase+8])
-			}
-		}
-	}
 }
 
 // inverseSecond 在首级邻行可用后恢复目标行样本，结果直接写入独立样本环等待二级后滤波
@@ -3071,169 +3368,6 @@ func (r *jxrInverseRows) outputRow(ctx context.Context, row int) (*jxrCoefficien
 	}
 	r.work.header.top = uint32(core.Min.Y * 16)
 	return &r.work, ctx.Err()
-}
-
-// jxrNeighborhoodRowWork 计算当前分块行各列熵状态、合计一行系数和目录描述，不按分块行累积熵缓存
-// 入参: s 至多五乘五分块的局部码流
-// 返回: uint64 行工作字节数，无效几何或溢出返回最大值
-func jxrNeighborhoodRowWork(s *jxrStream) uint64 {
-	columns, rows := len(s.header.columns)-1, len(s.header.rows)-1
-	if columns < 1 || columns > 5 || rows < 1 || rows > 5 {
-		return ^uint64(0)
-	}
-	return jxrTileRowsWork(s)
-}
-
-// jxrTileRowsWork 计算当前分块整行的独立熵容量，不按分块行累计已结束状态
-// 入参: s 已校验的完整或局部码流
-// 返回: uint64 描述及熵状态容量，无效几何或溢出返回最大值
-func jxrTileRowsWork(s *jxrStream) uint64 {
-	columns, rows := len(s.header.columns)-1, len(s.header.rows)-1
-	if columns < 1 || columns > 4096 || rows < 1 || rows > 4096 {
-		return ^uint64(0)
-	}
-	if columns == 1 {
-		amount := jxrSpatialRowWork(s, 0)
-		if s.header.frequency {
-			amount = jxrFrequencyRowWork(s, 0)
-		} else if s.input != nil {
-			if amount > ^uint64(0)-jxrReaderAtWork {
-				return ^uint64(0)
-			}
-			amount += jxrReaderAtWork
-		}
-		if amount > ^uint64(0)-1024 {
-			return ^uint64(0)
-		}
-		return amount + 1024
-	}
-	if s.primary.channels < 1 || s.primary.channels > rasterMaxComponents || s.primary.bands > 3 || s.decodeBand > BandDC {
-		return ^uint64(0)
-	}
-	channels, planes := uint64(s.primary.channels), uint64(1)
-	quant := s.primary.quantWork()
-	if s.alpha != nil {
-		if s.alpha.channels < 1 || s.alpha.channels > rasterMaxComponents || s.alpha.bands > 3 {
-			return ^uint64(0)
-		}
-		channels += uint64(s.alpha.channels)
-		planes++
-		quant += s.alpha.quantWork()
-	}
-	quant += channels*(33+137) + planes*128
-	totalWidth := uint64(s.header.columns[columns])
-	stride := channels*272*4 + planes*6
-	if totalWidth == 0 || stride == 0 || totalWidth > ^uint64(0)/stride {
-		return ^uint64(0)
-	}
-	work := totalWidth * stride
-	headerExtra := uint64(1024)
-	if columns > 5 {
-		headerExtra += uint64(columns) * 16
-	}
-	for _, amount := range []uint64{headerExtra, uint64(len(s.packets)) * 8, uint64(len(s.header.columns)+len(s.header.rows)+len(s.profiles)) * 4, 32768} {
-		if amount > ^uint64(0)-work {
-			return ^uint64(0)
-		}
-		work += amount
-	}
-	freqBands := 1
-	if s.header.frequency {
-		freqBands = min(4-int(s.primary.bands), 4-int(s.decodeBand))
-	}
-	maxCol := uint64(0)
-	for column := range columns {
-		colSingle := jxrSpatialRowWork(s, column)
-		if s.header.frequency {
-			colSingle = jxrFrequencyRowWork(s, column)
-		}
-		if colSingle == ^uint64(0) {
-			return ^uint64(0)
-		}
-		if colSingle > maxCol {
-			maxCol = colSingle
-		}
-		width := uint64(s.header.columns[column+1] - s.header.columns[column])
-		colWork := quant + 4096
-		for _, p := range [2]*jxrPlane{&s.primary, s.alpha} {
-			if p == nil {
-				continue
-			}
-			pred := jxrPredictionRowWork(width, p.channels)
-			copies := 1
-			if s.header.frequency {
-				copies = min(3, min(freqBands, 4-int(p.bands)))
-			}
-			for range copies {
-				if pred > ^uint64(0)-colWork {
-					return ^uint64(0)
-				}
-				colWork += pred
-			}
-		}
-		if s.input != nil {
-			windows := uint64(freqBands) * jxrReaderAtWork
-			if windows > ^uint64(0)-colWork {
-				return ^uint64(0)
-			}
-			colWork += windows
-		}
-		if colWork > ^uint64(0)-work {
-			return ^uint64(0)
-		}
-		work += colWork
-	}
-	return max(work, maxCol)
-}
-
-// jxrRowReconstructionStream 建立用于行容量与连续存储布局的全宽行几何视图，不改写包字节或原始分块边界
-// 入参: s 已校验的局部码流，至少各有两个列行端点
-// 返回: jxrStream 共享原码流描述及全宽连续行几何
-func jxrRowReconstructionStream(s *jxrStream) jxrStream {
-	local := *s
-	if len(s.header.columns) != 2 || len(s.header.rows) != 2 {
-		local.header.columns = []uint32{0, s.header.columns[len(s.header.columns)-1]}
-		local.header.rows = []uint32{0, s.header.rows[len(s.header.rows)-1]}
-	}
-	return local
-}
-
-// newJXRNeighborhoodRows 在读取任何包前检查合计工作，实际各列状态延迟至对应原分块行才创建
-// 入参: ctx Context, data 可选完整字节, s 已校验局部码流, maximum 合计行额度
-// 返回: *jxrTileRows 连续局部行读取器, error 资源或取消错误
-func newJXRNeighborhoodRows(ctx context.Context, data []byte, s *jxrStream, maximum uint64) (*jxrTileRows, error) {
-	if err := ctx.Err(); err != nil {
-		return nil, err
-	}
-	if jxrNeighborhoodRowWork(s) > min(maximum, uint64(^uint(0)>>1)) {
-		return nil, fmt.Errorf("%w: JPEG XR neighborhood row memory", ErrLimit)
-	}
-	return newJXRTileRows(ctx, data, s, maximum)
-}
-
-// newJXRTileRows 在完整网格行额度内创建惰性熵调度器，构造期间不读取包或分配所有分块行状态
-// 入参: ctx Context, data 可选完整字节, s 已校验完整或局部流, maximum 当前行总额度
-// 返回: *jxrTileRows 连续行读取器, error 资源或取消错误
-func newJXRTileRows(ctx context.Context, data []byte, s *jxrStream, maximum uint64) (*jxrTileRows, error) {
-	if err := ctx.Err(); err != nil {
-		return nil, err
-	}
-	if jxrTileRowsWork(s) > min(maximum, uint64(^uint(0)>>1)) {
-		return nil, fmt.Errorf("%w: JPEG XR tile row memory", ErrLimit)
-	}
-	var r *jxrTileRows
-	if cached := jxrTileRowsPool.Get(); cached != nil {
-		r = cached.(*jxrTileRows)
-	} else {
-		r = &jxrTileRows{}
-	}
-	*r = jxrTileRows{source: *s, data: data, maximum: maximum, width: int(s.header.columns[len(s.header.columns)-1]), height: int(s.header.rows[len(s.header.rows)-1]), activeRow: -1, pooled: true}
-	columns := len(s.header.columns) - 1
-	r.readers = r.storage[:min(columns, len(r.storage))]
-	if columns > len(r.storage) {
-		r.readers = make([]jxrCoefficientRows, columns)
-	}
-	return r, nil
 }
 
 // release 归还跨列分块行读取器当前持有的各列熵状态及结构体本身
@@ -3438,110 +3572,6 @@ func (output jxrSampleRowOutput) copy(ctx context.Context, h *jxrHeader, views [
 	return output.region.copy(ctx, h, views, alpha, row)
 }
 
-// jxrUpsampleRowWork 计算420全速输出的三行最终样本缓存，其他输出不需要该容量
-// 入参: s 单个局部块的已校验码流
-// 返回: uint64 附加容量字节数，几何或分量无效时返回最大值
-func jxrUpsampleRowWork(s *jxrStream) uint64 {
-	if s.primary.color != 1 || s.header.color != 3 && s.header.color != 7 {
-		return 0
-	}
-	if len(s.header.columns) != 2 || len(s.header.rows) != 2 || s.header.columns[0] != 0 || s.header.rows[0] != 0 || s.header.rows[1] == 0 || s.primary.channels < 1 || s.primary.channels > rasterMaxComponents {
-		return ^uint64(0)
-	}
-	channels := uint64(s.primary.channels)
-	if s.alpha != nil {
-		if s.alpha.channels != 1 {
-			return ^uint64(0)
-		}
-		channels++
-	}
-	stride := channels * 256 * 4 * 3
-	width := uint64(s.header.columns[1])
-	if width == 0 || width > (^uint64(0)-1024)/stride {
-		return ^uint64(0)
-	}
-	return width*stride + 1024
-}
-
-// jxrCoefficientRowWork 合并熵、必要重叠窗口及最终色度插值邻行的全部容量
-// 入参: s 单个局部块码流
-// 返回: uint64 行工作字节数，溢出或无效布局返回最大值
-func jxrCoefficientRowWork(s *jxrStream) uint64 {
-	if len(s.header.columns) > 6 || len(s.header.rows) > 6 {
-		return ^uint64(0)
-	}
-	return jxrStreamingRowWork(s)
-}
-
-// jxrStreamingRowWork 计算完整分块网格的熵状态、固定逆变换及最终色度行缓存，不分配整幅系数
-// 入参: s 已校验完整或局部码流
-// 返回: uint64 总行容量，无效几何或溢出返回最大值
-func jxrStreamingRowWork(s *jxrStream) uint64 {
-	if len(s.header.columns) < 2 || len(s.header.rows) < 2 {
-		return ^uint64(0)
-	}
-	multiple := len(s.header.columns) != 2 || len(s.header.rows) != 2
-	local := jxrRowReconstructionStream(s)
-	base := jxrSpatialRowWork(&local, 0)
-	if local.header.frequency {
-		base = jxrFrequencyRowWork(&local, 0)
-	}
-	work := base
-	if local.header.overlap != 0 {
-		work = jxrInverseRowWork(&local)
-	}
-	if multiple {
-		entropy := jxrTileRowsWork(s)
-		if work < base || entropy > ^uint64(0)-(work-base) {
-			return ^uint64(0)
-		}
-		work = entropy + (work - base)
-	}
-	extra := jxrUpsampleRowWork(&local)
-	if extra > ^uint64(0)-work {
-		return ^uint64(0)
-	}
-	return work + extra
-}
-
-// newJXRUpsampleRows 在附加预算内创建独立最终样本缓存，不分配低通系数或宏块预测元数据
-// 入参: ctx Context, s 单块420全速输出码流, maximum 当前块总额度
-// 返回: *jxrUpsampleRows 最终样本状态, error 格式、资源或取消错误
-func newJXRUpsampleRows(ctx context.Context, s *jxrStream, maximum uint64) (*jxrUpsampleRows, error) {
-	if err := ctx.Err(); err != nil {
-		return nil, err
-	}
-	work := jxrUpsampleRowWork(s)
-	if work == 0 {
-		return nil, fmt.Errorf("%w: JPEG XR vertical sample rows", ErrInvalid)
-	}
-	if work > min(maximum, uint64(^uint(0)>>1)) {
-		return nil, fmt.Errorf("%w: JPEG XR vertical sample row memory", ErrLimit)
-	}
-	var r *jxrUpsampleRows
-	if cached := jxrUpsampleRowsPool.Get(); cached != nil {
-		r = cached.(*jxrUpsampleRows)
-	} else {
-		r = &jxrUpsampleRows{}
-	}
-	*r = jxrUpsampleRows{width: int(s.header.columns[1]), height: int(s.header.rows[1]), pooled: true}
-	r.rows[1] = 3
-	r.image.header = s.header
-	r.image.header.height, r.image.header.top, r.image.header.bottom = 48, 0, 0
-	r.image.header.rows = r.rows[:]
-	high, highPool := getJXRInt32Buf(r.width * s.primary.channels * 256 * 3)
-	r.image.primary = jxrCoefficients{plane: s.primary, high: high, highPool: highPool, longWord: s.header.longWord}
-	if s.alpha != nil {
-		alphaHigh, alphaPool := getJXRInt32Buf(r.width * 256 * 3)
-		r.image.alpha = &jxrCoefficients{plane: *s.alpha, high: alphaHigh, highPool: alphaPool, longWord: s.header.longWord}
-	}
-	if err := ctx.Err(); err != nil {
-		r.release()
-		return nil, err
-	}
-	return r, nil
-}
-
 // release 归还上采样三行样本缓存持有的池化存储及结构体本身
 func (r *jxrUpsampleRows) release() {
 	if r == nil {
@@ -3718,34 +3748,4 @@ func (d *Decoder) decodeUncompressedStripsLocked(ctx context.Context, write Rast
 		}
 	}
 	return ctx.Err()
-}
-
-// stripJXRFlexbits 从空间模式反量化前的高通系数中精确剥离精细位，结果等价于全零精细位包
-// 入参: p 平面信息, bits 当前宏块亮度及色度精细位数, values 宏块高通系数切片
-func stripJXRFlexbits(p *jxrPlane, bits [2]uint8, values []int32) {
-	for ch := range p.channels {
-		group := 0
-		if ch != 0 {
-			group = 1
-		}
-		width := bits[group]
-		if width == 0 {
-			continue
-		}
-		blocks := 16
-		if ch != 0 && p.color == 1 {
-			blocks = 4
-		} else if ch != 0 && p.color == 2 {
-			blocks = 8
-		}
-		base := ch * 256
-		for i := range blocks * 16 {
-			v := int64(values[base+i])
-			if v > 0 {
-				values[base+i] = int32((v >> width) << width)
-			} else if v < 0 {
-				values[base+i] = int32(-((-v >> width) << width))
-			}
-		}
-	}
 }

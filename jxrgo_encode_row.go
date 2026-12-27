@@ -108,6 +108,251 @@ func NewRowEncoder(ctx context.Context, w io.Writer, info Info, opts *EncodeOpti
 	return enc, nil
 }
 
+// copyJXRStageToWriter 将已完成回填的暂存流从零起点按块流式拷贝至最终顺序输出流
+// 入参: ctx 已规范化Context, dst 最终顺序输出, src 可定位暂存源, length 待拷贝字节数
+// 返回: error 定位、读取、写入或取消错误
+func copyJXRStageToWriter(ctx context.Context, dst io.Writer, src io.ReadSeeker, length int64) error {
+	if length < 0 {
+		return fmt.Errorf("%w: staged output length", ErrInvalid)
+	}
+	if _, err := src.Seek(0, io.SeekStart); err != nil {
+		return err
+	}
+	var buf [jxrRowStageCopyBytes]byte
+	remaining := length
+	for remaining > 0 {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		chunk := min(int64(len(buf)), remaining)
+		if err := readJXRAlphaRowStorage(ctx, src, buf[:int(chunk)]); err != nil {
+			return err
+		}
+		if err := writeEncoderOutput(ctx, dst, buf[:int(chunk)]); err != nil {
+			return err
+		}
+		remaining -= chunk
+	}
+	return ctx.Err()
+}
+
+// encodeJXRRowsSequential 借助Scratch或有界内存暂存支持EncodeRows写入普通顺序io.Writer
+// 入参: ctx 已规范化Context, w 顺序输出流, info 原生描述, read 顺序行源, opts 编码选项, file 是否写JXR容器文件
+// 返回: error 参数、资源、源、暂存、取消或写入错误
+func encodeJXRRowsSequential(ctx context.Context, w io.Writer, info Info, read RasterRowReader, opts *EncodeOptions, file bool) error {
+	var settings EncodeOptions
+	if opts != nil {
+		settings = *opts
+	}
+	if err := checkJXREncodeOptions(settings); err != nil {
+		return err
+	}
+	if file {
+		settings.Format = FormatJXR
+	} else {
+		settings.Format = FormatCodestream
+	}
+	if settings.Scratch == nil {
+		enc, err := newRowEncoder(ctx, w, info, &settings)
+		if err != nil {
+			return err
+		}
+		defer enc.release()
+		for y := 0; y < enc.height; y += enc.step {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			height := min(enc.step, enc.height-y)
+			view := enc.bindRingRowView(height)
+			if err := read(ctx, y, view); err != nil {
+				return err
+			}
+			if err := enc.commitStep(ctx, height); err != nil {
+				return err
+			}
+		}
+		return enc.finish(ctx)
+	}
+	limits := settings.Limits.normalized()
+	if sameInterfaceTarget(w, settings.Scratch) {
+		return fmt.Errorf("%w: row output scratch aliases output", ErrInvalid)
+	}
+	if limits.MaxMemoryBytes <= jxrRowStageCopyBytes {
+		return &LimitError{Resource: "max memory bytes", Limit: limits.MaxMemoryBytes, Required: jxrRowStageCopyBytes + 1, Detail: "sequential row copy buffer"}
+	}
+	var stage io.ReadWriteSeeker
+	if settings.SeparateAlpha && !settings.Uncompressed {
+		alphaLen, err := jxrAlphaRowByteLength(info)
+		if err != nil {
+			return err
+		}
+		origScratch := settings.Scratch
+		settings.Scratch = &jxrOffsetReadWriteSeeker{target: origScratch, base: 0}
+		stage = &jxrOffsetReadWriteSeeker{target: origScratch, base: int64(alphaLen)}
+	} else {
+		if err := seekJXRImageOutput(ctx, settings.Scratch, 0); err != nil {
+			return err
+		}
+		stage = settings.Scratch
+		settings.Scratch = nil
+	}
+	limits.MaxMemoryBytes -= jxrRowStageCopyBytes
+	settings.Limits = limits
+	if err := encodeJXRRows(ctx, stage, info, read, &settings, file); err != nil {
+		return err
+	}
+	endPos, err := stage.Seek(0, io.SeekCurrent)
+	if err != nil {
+		return err
+	}
+	return copyJXRStageToWriter(ctx, w, stage, endPos)
+}
+
+// jxrAlphaRowByteLength 计算单通道透明度原始行样本暂存所需的精确字节长度
+// 入参: info 原始图像描述
+// 返回: uint64 精确暂存字节数, error 元数据或容量错误
+func jxrAlphaRowByteLength(info Info) (uint64, error) {
+	count := len(info.Components)
+	if count < 1 || count > rasterMaxComponents+1 || info.Bounds.Empty() || info.Bounds.Min != (image.Point{}) || uint64(info.Bounds.Max.X) > 1<<32 || uint64(info.Bounds.Max.Y) > 1<<32 {
+		return 0, fmt.Errorf("%w: row source geometry", ErrInvalid)
+	}
+	if !info.Alpha || count < 2 || info.Channels != 0 && info.Channels != count-1 {
+		return 0, fmt.Errorf("%w: row alpha scratch metadata", ErrInvalid)
+	}
+	comp := info.Components[count-1]
+	sampleBytes := uint64(2)
+	if comp.Precision == 32 {
+		sampleBytes = 4
+	}
+	dx, dy := uint64(info.Bounds.Dx()), uint64(info.Bounds.Dy())
+	if dx > uint64(math.MaxInt64)/sampleBytes/dy {
+		return 0, &LimitError{Resource: "row alpha scratch extent", Limit: uint64(math.MaxInt64), Required: jxrSaturatedMul(jxrSaturatedMul(dx, dy), sampleBytes)}
+	}
+	return dx * dy * sampleBytes, nil
+}
+
+// newRowEncoder 校验并初始化推式流式行编码器的全部状态、环形行缓存、输出暂存及码流前缀
+// 入参: ctx 已规范化Context, w 目标输出流, info 完整原生图像元数据, opts 可选编码选项
+// 返回: *RowEncoder 推式行编码器, error 参数、格式、预算、取消或输出错误
+func newRowEncoder(ctx context.Context, w io.Writer, info Info, opts *EncodeOptions) (*RowEncoder, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if w == nil {
+		return nil, fmt.Errorf("%w: nil row encoder output", ErrInvalid)
+	}
+	var settings EncodeOptions
+	if opts != nil {
+		settings = *opts
+	}
+	if err := checkJXREncodeOptions(settings); err != nil {
+		return nil, err
+	}
+	file := settings.Format != FormatCodestream
+	if file && info.ImageType&ImageTypePreview != 0 {
+		return nil, fmt.Errorf("%w: JPEG XR preview requires corresponding image", ErrInvalid)
+	}
+	if file {
+		settings.Format = FormatJXR
+	} else {
+		settings.Format = FormatCodestream
+	}
+	limits := settings.Limits.normalized()
+	maxBytes := resolveJXRMaxOutputBytes(settings.MaxOutputBytes, limits)
+	if file {
+		maxBytes = min(maxBytes, uint64(math.MaxUint32))
+	}
+	settings.MaxOutputBytes = maxBytes
+	count := len(info.Components)
+	metadata := uint64(4096) + uint64(count)*512
+	if count < 1 || count > rasterMaxComponents+1 || info.Bounds.Empty() || info.Bounds.Min != (image.Point{}) || uint64(info.Bounds.Max.X) > 1<<32 || uint64(info.Bounds.Max.Y) > 1<<32 {
+		return nil, fmt.Errorf("%w: row encoder geometry", ErrInvalid)
+	}
+	if metadata >= limits.MaxMemoryBytes {
+		return nil, &LimitError{Resource: "row encoder descriptors", Limit: limits.MaxMemoryBytes, Required: jxrSaturatedAdd(metadata, 1)}
+	}
+	if uint64(info.Bounds.Dx()) > limits.MaxPixels/uint64(info.Bounds.Dy()) {
+		return nil, &LimitError{Resource: "row encoder pixels", Limit: limits.MaxPixels, Required: jxrSaturatedMul(uint64(info.Bounds.Dx()), uint64(info.Bounds.Dy()))}
+	}
+	cleanInfo := jxrStripContainerMetadata(info)
+	if file {
+		cleanInfo = jxrStripContainerMetadata(jxrWithContainerMetadata(info, &settings))
+	}
+	cleanInfo.Components = cloneComponentInfo(info.Components)
+	cleanInfo.ColorEncoding = cloneColorEncoding(cleanInfo.ColorEncoding)
+	if err := normalizeRasterInfo(&cleanInfo); err != nil {
+		return nil, err
+	}
+	formatInfo, err := rasterPixelFormat(cleanInfo)
+	if err != nil {
+		return nil, err
+	}
+	enc := &RowEncoder{
+		finalWriter:  w,
+		info:         cleanInfo,
+		file:         file,
+		separate:     settings.SeparateAlpha,
+		uncompressed: settings.Uncompressed,
+		width:        cleanInfo.Bounds.Dx(),
+		height:       cleanInfo.Bounds.Dy(),
+		step:         1,
+	}
+	defer enc.unbindContext()
+	for _, comp := range cleanInfo.Components {
+		enc.step = max(enc.step, int(comp.YStep))
+	}
+	if ws, ok := w.(io.WriteSeeker); ok {
+		enc.stageWriter = ws
+	} else if settings.Scratch != nil {
+		if sameInterfaceTarget(w, settings.Scratch) {
+			return nil, fmt.Errorf("%w: row encoder scratch aliases output", ErrInvalid)
+		}
+		if limits.MaxMemoryBytes <= jxrRowStageCopyBytes+metadata {
+			return nil, &LimitError{Resource: "max memory bytes", Limit: limits.MaxMemoryBytes, Required: jxrRowStageCopyBytes + metadata + 1, Detail: "row encoder copy buffer"}
+		}
+		limits.MaxMemoryBytes -= jxrRowStageCopyBytes
+		if settings.SeparateAlpha && !settings.Uncompressed {
+			alphaLen, err := jxrAlphaRowByteLength(cleanInfo)
+			if err != nil {
+				return nil, err
+			}
+			origScratch := settings.Scratch
+			settings.Scratch = &jxrOffsetReadWriteSeeker{target: origScratch, base: 0}
+			stage := &jxrOffsetReadWriteSeeker{target: origScratch, base: int64(alphaLen)}
+			enc.stageWriter, enc.stageReader = stage, stage
+		} else {
+			if err := seekJXRImageOutput(ctx, settings.Scratch, 0); err != nil {
+				return nil, err
+			}
+			enc.stageWriter, enc.stageReader = settings.Scratch, settings.Scratch
+			settings.Scratch = nil
+		}
+	} else {
+		mem := &jxrMemWriteSeeker{ctx: ctx, maxBytes: maxBytes, maxMemory: limits.MaxMemoryBytes}
+		enc.memStage = mem
+		enc.stageWriter, enc.stageReader = mem, mem
+	}
+	settings.Limits = limits
+	if settings.Uncompressed {
+		if err := enc.initUncompressed(ctx, info, settings); err != nil {
+			return nil, err
+		}
+		return enc, nil
+	}
+	settings = jxrResolveEncodeOptions(settings)
+	if settings.TileSize == (image.Point{}) {
+		tileSize, err := jxrDefaultRowTileSize(cleanInfo, formatInfo, settings)
+		if err != nil {
+			return nil, err
+		}
+		settings.TileSize = tileSize
+	}
+	if err := enc.initCompressed(ctx, info, formatInfo, settings, metadata); err != nil {
+		return nil, err
+	}
+	return enc, nil
+}
+
 // Info 返回编码器规范化后的图像元数据副本，关闭后或接收者为nil时返回零值
 // 返回: Info 图像元数据副本
 func (e *RowEncoder) Info() Info {
@@ -463,254 +708,6 @@ func (s *jxrOffsetReadWriteSeeker) Seek(offset int64, whence int) (int64, error)
 	}
 	s.pos = next
 	return s.pos, nil
-}
-
-// copyJXRStageToWriter 将已完成回填的暂存流从零起点按块流式拷贝至最终顺序输出流
-// 入参: ctx 已规范化Context, dst 最终顺序输出, src 可定位暂存源, length 待拷贝字节数
-// 返回: error 定位、读取、写入或取消错误
-func copyJXRStageToWriter(ctx context.Context, dst io.Writer, src io.ReadSeeker, length int64) error {
-	if length < 0 {
-		return fmt.Errorf("%w: staged output length", ErrInvalid)
-	}
-	if _, err := src.Seek(0, io.SeekStart); err != nil {
-		return err
-	}
-	var buf [jxrRowStageCopyBytes]byte
-	remaining := length
-	for remaining > 0 {
-		if err := ctx.Err(); err != nil {
-			return err
-		}
-		chunk := min(int64(len(buf)), remaining)
-		if err := readJXRAlphaRowStorage(ctx, src, buf[:int(chunk)]); err != nil {
-			return err
-		}
-		if err := writeEncoderOutput(ctx, dst, buf[:int(chunk)]); err != nil {
-			return err
-		}
-		remaining -= chunk
-	}
-	return ctx.Err()
-}
-
-// encodeJXRRowsSequential 借助Scratch或有界内存暂存支持EncodeRows写入普通顺序io.Writer
-// 入参: ctx 已规范化Context, w 顺序输出流, info 原生描述, read 顺序行源, opts 编码选项, file 是否写JXR容器文件
-// 返回: error 参数、资源、源、暂存、取消或写入错误
-func encodeJXRRowsSequential(ctx context.Context, w io.Writer, info Info, read RasterRowReader, opts *EncodeOptions, file bool) error {
-	var settings EncodeOptions
-	if opts != nil {
-		settings = *opts
-	}
-	if err := checkJXREncodeOptions(settings); err != nil {
-		return err
-	}
-	if file {
-		settings.Format = FormatJXR
-	} else {
-		settings.Format = FormatCodestream
-	}
-	if settings.Scratch == nil {
-		enc, err := newRowEncoder(ctx, w, info, &settings)
-		if err != nil {
-			return err
-		}
-		defer enc.release()
-		for y := 0; y < enc.height; y += enc.step {
-			if err := ctx.Err(); err != nil {
-				return err
-			}
-			height := min(enc.step, enc.height-y)
-			view := enc.bindRingRowView(height)
-			if err := read(ctx, y, view); err != nil {
-				return err
-			}
-			if err := enc.commitStep(ctx, height); err != nil {
-				return err
-			}
-		}
-		return enc.finish(ctx)
-	}
-	limits := settings.Limits.normalized()
-	if sameInterfaceTarget(w, settings.Scratch) {
-		return fmt.Errorf("%w: row output scratch aliases output", ErrInvalid)
-	}
-	if limits.MaxMemoryBytes <= jxrRowStageCopyBytes {
-		return &LimitError{Resource: "max memory bytes", Limit: limits.MaxMemoryBytes, Required: jxrRowStageCopyBytes + 1, Detail: "sequential row copy buffer"}
-	}
-	var stage io.ReadWriteSeeker
-	if settings.SeparateAlpha && !settings.Uncompressed {
-		alphaLen, err := jxrAlphaRowByteLength(info)
-		if err != nil {
-			return err
-		}
-		origScratch := settings.Scratch
-		settings.Scratch = &jxrOffsetReadWriteSeeker{target: origScratch, base: 0}
-		stage = &jxrOffsetReadWriteSeeker{target: origScratch, base: int64(alphaLen)}
-	} else {
-		if err := seekJXRImageOutput(ctx, settings.Scratch, 0); err != nil {
-			return err
-		}
-		stage = settings.Scratch
-		settings.Scratch = nil
-	}
-	limits.MaxMemoryBytes -= jxrRowStageCopyBytes
-	settings.Limits = limits
-	if err := encodeJXRRows(ctx, stage, info, read, &settings, file); err != nil {
-		return err
-	}
-	endPos, err := stage.Seek(0, io.SeekCurrent)
-	if err != nil {
-		return err
-	}
-	return copyJXRStageToWriter(ctx, w, stage, endPos)
-}
-
-// jxrAlphaRowByteLength 计算单通道透明度原始行样本暂存所需的精确字节长度
-// 入参: info 原始图像描述
-// 返回: uint64 精确暂存字节数, error 元数据或容量错误
-func jxrAlphaRowByteLength(info Info) (uint64, error) {
-	count := len(info.Components)
-	if count < 1 || count > rasterMaxComponents+1 || info.Bounds.Empty() || info.Bounds.Min != (image.Point{}) || uint64(info.Bounds.Max.X) > 1<<32 || uint64(info.Bounds.Max.Y) > 1<<32 {
-		return 0, fmt.Errorf("%w: row source geometry", ErrInvalid)
-	}
-	if !info.Alpha || count < 2 || info.Channels != 0 && info.Channels != count-1 {
-		return 0, fmt.Errorf("%w: row alpha scratch metadata", ErrInvalid)
-	}
-	comp := info.Components[count-1]
-	sampleBytes := uint64(2)
-	if comp.Precision == 32 {
-		sampleBytes = 4
-	}
-	dx, dy := uint64(info.Bounds.Dx()), uint64(info.Bounds.Dy())
-	if dx > uint64(math.MaxInt64)/sampleBytes/dy {
-		return 0, &LimitError{Resource: "row alpha scratch extent", Limit: uint64(math.MaxInt64), Required: jxrSaturatedMul(jxrSaturatedMul(dx, dy), sampleBytes)}
-	}
-	return dx * dy * sampleBytes, nil
-}
-
-// newRowEncoder 校验并初始化推式流式行编码器的全部状态、环形行缓存、输出暂存及码流前缀
-// 入参: ctx 已规范化Context, w 目标输出流, info 完整原生图像元数据, opts 可选编码选项
-// 返回: *RowEncoder 推式行编码器, error 参数、格式、预算、取消或输出错误
-func newRowEncoder(ctx context.Context, w io.Writer, info Info, opts *EncodeOptions) (*RowEncoder, error) {
-	if err := ctx.Err(); err != nil {
-		return nil, err
-	}
-	if w == nil {
-		return nil, fmt.Errorf("%w: nil row encoder output", ErrInvalid)
-	}
-	var settings EncodeOptions
-	if opts != nil {
-		settings = *opts
-	}
-	if err := checkJXREncodeOptions(settings); err != nil {
-		return nil, err
-	}
-	file := settings.Format != FormatCodestream
-	if file && info.ImageType&ImageTypePreview != 0 {
-		return nil, fmt.Errorf("%w: JPEG XR preview requires corresponding image", ErrInvalid)
-	}
-	if file {
-		settings.Format = FormatJXR
-	} else {
-		settings.Format = FormatCodestream
-	}
-	limits := settings.Limits.normalized()
-	maxBytes := settings.MaxOutputBytes
-	if maxBytes == 0 {
-		maxBytes = 64 << 20
-	}
-	if file {
-		maxBytes = min(maxBytes, uint64(math.MaxUint32))
-	}
-	settings.MaxOutputBytes = maxBytes
-	count := len(info.Components)
-	metadata := uint64(4096) + uint64(count)*512
-	if count < 1 || count > rasterMaxComponents+1 || info.Bounds.Empty() || info.Bounds.Min != (image.Point{}) || uint64(info.Bounds.Max.X) > 1<<32 || uint64(info.Bounds.Max.Y) > 1<<32 {
-		return nil, fmt.Errorf("%w: row encoder geometry", ErrInvalid)
-	}
-	if metadata >= limits.MaxMemoryBytes {
-		return nil, &LimitError{Resource: "row encoder descriptors", Limit: limits.MaxMemoryBytes, Required: jxrSaturatedAdd(metadata, 1)}
-	}
-	if uint64(info.Bounds.Dx()) > limits.MaxPixels/uint64(info.Bounds.Dy()) {
-		return nil, &LimitError{Resource: "row encoder pixels", Limit: limits.MaxPixels, Required: jxrSaturatedMul(uint64(info.Bounds.Dx()), uint64(info.Bounds.Dy()))}
-	}
-	cleanInfo := jxrStripContainerMetadata(info)
-	if file {
-		cleanInfo = jxrStripContainerMetadata(jxrWithContainerMetadata(info, &settings))
-	}
-	cleanInfo.Components = cloneComponentInfo(info.Components)
-	cleanInfo.ColorEncoding = cloneColorEncoding(cleanInfo.ColorEncoding)
-	if err := normalizeRasterInfo(&cleanInfo); err != nil {
-		return nil, err
-	}
-	formatInfo, err := rasterPixelFormat(cleanInfo)
-	if err != nil {
-		return nil, err
-	}
-	enc := &RowEncoder{
-		finalWriter:  w,
-		info:         cleanInfo,
-		file:         file,
-		separate:     settings.SeparateAlpha,
-		uncompressed: settings.Uncompressed,
-		width:        cleanInfo.Bounds.Dx(),
-		height:       cleanInfo.Bounds.Dy(),
-		step:         1,
-	}
-	defer enc.unbindContext()
-	for _, comp := range cleanInfo.Components {
-		enc.step = max(enc.step, int(comp.YStep))
-	}
-	if ws, ok := w.(io.WriteSeeker); ok {
-		enc.stageWriter = ws
-	} else if settings.Scratch != nil {
-		if sameInterfaceTarget(w, settings.Scratch) {
-			return nil, fmt.Errorf("%w: row encoder scratch aliases output", ErrInvalid)
-		}
-		if limits.MaxMemoryBytes <= jxrRowStageCopyBytes+metadata {
-			return nil, &LimitError{Resource: "max memory bytes", Limit: limits.MaxMemoryBytes, Required: jxrRowStageCopyBytes + metadata + 1, Detail: "row encoder copy buffer"}
-		}
-		limits.MaxMemoryBytes -= jxrRowStageCopyBytes
-		if settings.SeparateAlpha && !settings.Uncompressed {
-			alphaLen, err := jxrAlphaRowByteLength(cleanInfo)
-			if err != nil {
-				return nil, err
-			}
-			origScratch := settings.Scratch
-			settings.Scratch = &jxrOffsetReadWriteSeeker{target: origScratch, base: 0}
-			stage := &jxrOffsetReadWriteSeeker{target: origScratch, base: int64(alphaLen)}
-			enc.stageWriter, enc.stageReader = stage, stage
-		} else {
-			if err := seekJXRImageOutput(ctx, settings.Scratch, 0); err != nil {
-				return nil, err
-			}
-			enc.stageWriter, enc.stageReader = settings.Scratch, settings.Scratch
-			settings.Scratch = nil
-		}
-	} else {
-		mem := &jxrMemWriteSeeker{ctx: ctx, maxBytes: maxBytes, maxMemory: limits.MaxMemoryBytes}
-		enc.memStage = mem
-		enc.stageWriter, enc.stageReader = mem, mem
-	}
-	settings.Limits = limits
-	if settings.Uncompressed {
-		if err := enc.initUncompressed(ctx, info, settings); err != nil {
-			return nil, err
-		}
-		return enc, nil
-	}
-	settings = jxrResolveEncodeOptions(settings)
-	if settings.TileSize == (image.Point{}) {
-		tileSize, err := jxrDefaultRowTileSize(cleanInfo, formatInfo, settings)
-		if err != nil {
-			return nil, err
-		}
-		settings.TileSize = tileSize
-	}
-	if err := enc.initCompressed(ctx, info, formatInfo, settings, metadata); err != nil {
-		return nil, err
-	}
-	return enc, nil
 }
 
 // initUncompressed 初始化无压缩模式的推式行编码器，非转置顺序流无需定位时直接向最终Writer写出以达成常量行内存

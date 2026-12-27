@@ -834,64 +834,6 @@ func readJXRAbsoluteEscape(b *jxrBits) int64 {
 	return 2 + (int64(1) << width) + int64(b.read(uint(width)))
 }
 
-// readChecked 在平面静态布局已校验前提下读取DC残差并更新模型
-// 入参: b 读取器, p 已校验平面格式, adapt 是否调整编码表, values 残差缓冲
-func (c *jxrDC) readChecked(b *jxrBits, p *jxrPlane, adapt bool, values []int64) {
-	if b.err != nil {
-		return
-	}
-	mean := c.readResidualChecked(b, p, values)
-	if b.err == nil {
-		c.model.update(mean, p, 0)
-		if adapt {
-			c.luma.adapt()
-			c.chroma.adapt()
-		}
-	}
-}
-
-// readResidualChecked 在平面分量已校验前提下读取逐分量DC残差语法
-// 入参: b 读取器, p 已校验平面格式, values 调用方提供的残差缓冲
-// 返回: [2]int 亮度及其他分量的非零计数，错误保存在读取器中
-func (c *jxrDC) readResidualChecked(b *jxrBits, p *jxrPlane, values []int64) [2]int {
-	var mean [2]int
-	if len(values) < p.channels || c.model.bits[0] > 15 || c.model.bits[1] > 15 || c.luma.table > 1 || c.chroma.table > 1 {
-		b.fail(fmt.Errorf("%w: JPEG XR DC input storage or state", ErrInvalid))
-		return mean
-	}
-	clear(values[:p.channels])
-	if p.color == 0 || p.color == 4 || p.color == 6 {
-		for n := range p.channels {
-			group := 0
-			if n != 0 {
-				group = 1
-			}
-			present := b.flag()
-			if present {
-				mean[group]++
-			}
-			values[n] = readJXRDCValue(b, &c.luma, c.model.bits[group], present)
-			if b.err != nil {
-				return mean
-			}
-		}
-	} else {
-		flags := readJXRDCFlags(b)
-		for n := range 3 {
-			group, level := 0, &c.luma
-			if n != 0 {
-				group, level = 1, &c.chroma
-			}
-			present := flags&(4>>n) != 0
-			if present {
-				mean[group]++
-			}
-			values[n] = readJXRDCValue(b, level, c.model.bits[group], present)
-		}
-	}
-	return mean
-}
-
 // readJXRDCFlags 读取亮度和双路色度的联合非零标志
 // 入参: b 码流读取器
 // 返回: uint8 三分量标志，错误保存在读取器中
@@ -963,6 +905,864 @@ func readJXRDCValue(b *jxrBits, level *jxrPairVLC, bits uint8, present bool) int
 		value = -value
 	}
 	return value
+}
+
+// writeJXRDCValue 写入DC绝对值、细化位及符号位，零系数不写符号
+// 入参: b 位写入器, level 绝对值编码状态, modelBits 细化位数, value DC残差
+func writeJXRDCValue(b *jxrBitWriter, level *jxrPairVLC, modelBits uint8, value int64) {
+	if b.err != nil {
+		return
+	}
+	if modelBits > 15 {
+		b.err = fmt.Errorf("%w: JPEG XR DC refinement width", ErrInvalid)
+		return
+	}
+	if value < jxrLongWordMin || value > jxrLongWordMax {
+		b.err = fmt.Errorf("%w: JPEG XR 32-bit coefficient range", ErrInvalid)
+		return
+	}
+	magnitude := jxrAbs(value)
+	coarse := magnitude >> modelBits
+	if coarse != 0 {
+		level.writeAbsolute(b, coarse+1)
+	}
+	if modelBits != 0 {
+		b.write(uint32(magnitude&(int64(1)<<modelBits-1)), uint(modelBits))
+	}
+	if magnitude != 0 {
+		b.flag(value < 0)
+	}
+}
+
+// jxrMakeAbsWriteTable 预计算二至十七非逃逸绝对值的合并编码与判别增量查找表
+// 返回: [2][18]jxrAbsWriteCode 双表合并编码查表
+func jxrMakeAbsWriteTable() [2][18]jxrAbsWriteCode {
+	var table [2][18]jxrAbsWriteCode
+	for t := range 2 {
+		for at := range 6 {
+			prefix := jxrAbsoluteWriteCode[t][at]
+			extraBits := jxrLevelBits[at]
+			delta := int8(0)
+			if at == 0 {
+				delta = 1
+			} else if at > 1 {
+				delta = -1
+			}
+			span := 1 << extraBits
+			for off := range span {
+				val := int(jxrLevelBase[at]) + off
+				table[t][val] = jxrAbsWriteCode{
+					value: uint16(prefix.value)<<extraBits | uint16(off),
+					bits:  prefix.bits + extraBits,
+					delta: delta,
+				}
+			}
+		}
+	}
+	return table
+}
+
+// beginJXRFastBits 在剩余已分配容量及字节预算满足最坏需求时启动六十四位局部寄存器写位缓冲
+// 入参: b 位写入器, maxBytes 本次批量写入的最坏字节上限
+// 返回: jxrFastBits 局部写位寄存器, bool 是否满足快路径条件
+func beginJXRFastBits(b *jxrBitWriter, maxBytes uint64) (jxrFastBits, bool) {
+	if b.err != nil {
+		return jxrFastBits{}, false
+	}
+	pos := b.bit
+	if pos > ^uint64(0)-maxBytes*8-64 {
+		return jxrFastBits{}, false
+	}
+	bytePos := pos >> 3
+	if bytePos+maxBytes+4 > uint64(cap(b.data)) || bytePos+maxBytes > b.maxBytes {
+		return jxrFastBits{}, false
+	}
+	if !b.noCancel {
+		if b.checks < 4 || b.checks&255 == 0 {
+			if err := b.ctx.Err(); err != nil {
+				b.err = err
+				return jxrFastBits{}, false
+			}
+		}
+		b.checks++
+	}
+	shift := uint(pos & 7)
+	buf := b.data[:cap(b.data)]
+	var acc uint64
+	if shift != 0 {
+		acc = uint64(buf[bytePos]) >> (8 - shift)
+	}
+	return jxrFastBits{buf: buf, bytePos: bytePos, acc: acc, used: shift}, true
+}
+
+// writeJXRQPIndex 写入非零标志及量化索引细化字段，不生成保留索引值
+// 入参: b 位写入器, count 量化集合数量，范围为2到16, index 集合索引
+func writeJXRQPIndex(b *jxrBitWriter, count, index int) {
+	if b.err != nil {
+		return
+	}
+	if count < 2 || count > 16 || index < 0 || index >= count {
+		b.err = fmt.Errorf("%w: JPEG XR output quantization index", ErrInvalid)
+		return
+	}
+	b.flag(index != 0)
+	if index != 0 {
+		b.write(uint32(index-1), uint(jxrQPBits[count]))
+	}
+}
+
+// newJXRLP 初始化分块低通系数的独立状态
+// 返回: jxrLP 初始状态
+func newJXRLP() jxrLP {
+	return jxrLP{block: newJXRBlock(), model: newJXRModel(1), scan: newJXRScan(false), countZero: 1, countMax: 1}
+}
+
+// readJXRLPPattern 读取联合低通非零标志
+// 入参: b 码流读取器, subsampled 是否采用抽样色度的二组编码
+// 返回: uint32 联合标志，错误保存在读取器中
+func readJXRLPPattern(b *jxrBits, subsampled bool) uint32 {
+	if !b.flag() {
+		return 0
+	}
+	if subsampled {
+		if !b.flag() {
+			return 1
+		}
+		return 2 + b.read(1)
+	}
+	prefix := b.read(2)
+	if prefix == 0 {
+		return 1
+	}
+	return prefix*2 + b.read(1)
+}
+
+// refineJXRLP 组合低通变长编码值及固定长度细化位，零值单独读取符号
+// 入参: b 码流读取器, value 变长编码值, bits 细化位数
+// 返回: int64 完整有符号系数，错误保存在读取器中
+func refineJXRLP(b *jxrBits, value int64, bits uint8) int64 {
+	ref := int64(b.read(uint(bits)))
+	if value > 0 {
+		return value<<bits + ref
+	}
+	if value < 0 {
+		return value<<bits - ref
+	}
+	if ref != 0 && b.flag() {
+		return -ref
+	}
+	return ref
+}
+
+// writeJXRLPRefinement 写入低通系数的固定长度细化位，变长部分为零时另写符号
+// 入参: b 位写入器, value 完整有符号系数, width 细化位数，范围为1到15
+func writeJXRLPRefinement(b *jxrBitWriter, value int64, width uint8) {
+	if b.err != nil {
+		return
+	}
+	if width < 1 || width > 15 {
+		b.err = fmt.Errorf("%w: JPEG XR lowpass output refinement width", ErrInvalid)
+		return
+	}
+	if value < jxrLongWordMin || value > jxrLongWordMax {
+		b.err = fmt.Errorf("%w: JPEG XR 32-bit coefficient range", ErrInvalid)
+		return
+	}
+	magnitude := jxrAbs(value)
+	b.write(uint32(magnitude&(int64(1)<<width-1)), uint(width))
+	if magnitude != 0 && magnitude>>width == 0 {
+		b.flag(value < 0)
+	}
+}
+
+// newJXRHP 初始化分块高通系数的独立状态
+// 返回: jxrHP 初始状态
+func newJXRHP() jxrHP {
+	return jxrHP{block: newJXRBlock(), model: newJXRModel(2), scan: [2]jxrScan{newJXRScan(false), newJXRScan(true)}, cbp: newJXRCBP()}
+}
+
+// readJXRFlexBlock 读取单个四乘四高通块的十五个高频系数的精细位并原地组合三十二位系数
+// 入参: b 码流读取器, blockValues 长度为十六的块系数切片, width 模型细化位数, trim 截断位数, remaining 实际读取位数
+func readJXRFlexBlock(b *jxrBits, blockValues []int32, width, trim uint8, remaining uint) {
+	if data, bytePos, cache, avail, ok := b.fastState(); ok {
+		src := jxrFastBitSrc{b: b, data: data, limit4: uint64(len(data)) - 4}
+		bytePos, cache, avail, ok = readJXRFlexBlockReg(&src, bytePos, cache, avail, (*[16]int32)(blockValues), width, trim, remaining)
+		if ok {
+			b.syncFast(bytePos, cache, avail)
+		}
+		return
+	}
+	_ = blockValues[15]
+	need := uint64(remaining + 1)
+	if b.ensure(need) {
+		cache, avail, cacheEnd := b.cache, b.avail, b.cacheEnd
+		rem64 := uint64(remaining)
+		shift := 64 - remaining
+		var ov uint64
+		for n := 1; n < 16; n++ {
+			if avail < need {
+				b.cache, b.avail, b.bit = cache, avail, cacheEnd-avail
+				if ov>>32 != 0 {
+					b.fail(fmt.Errorf("%w: JPEG XR 32-bit coefficient range", ErrInvalid))
+					return
+				}
+				if !b.refill() {
+					readJXRFlexBlockTail(b, blockValues, width, trim, remaining, n)
+					return
+				}
+				cache, avail, cacheEnd = b.cache, b.avail, b.cacheEnd
+			}
+			at := jxrLPTranspose[0][n]
+			value := int64(blockValues[at])
+			ref := int64(cache >> shift)
+			cache <<= remaining
+			avail -= rem64
+			if value != 0 {
+				sign := value >> 63
+				ref = (ref ^ sign) - sign
+			} else if ref != 0 {
+				sign := int64(cache) >> 63
+				ref = (ref ^ sign) - sign
+				cache <<= 1
+				avail--
+			}
+			combined := value<<width + ref<<trim
+			ov |= uint64(combined) + jxrInt32Bias
+			blockValues[at] = int32(combined)
+		}
+		b.cache, b.avail, b.bit = cache, avail, cacheEnd-avail
+		if ov>>32 != 0 {
+			b.fail(fmt.Errorf("%w: JPEG XR 32-bit coefficient range", ErrInvalid))
+		}
+		return
+	}
+	readJXRFlexBlockTail(b, blockValues, width, trim, remaining, 1)
+}
+
+// readJXRFlexZeroBlock 读取无变长非零系数的四乘四高通块精细位并写入带符号三十二位系数
+// 入参: b 码流读取器, blockValues 长度为十六且已清零的块系数切片, trim 截断位数, remaining 实际读取位数
+// 返回: bool 块内是否写入任意非零精细位系数
+func readJXRFlexZeroBlock(b *jxrBits, blockValues []int32, trim uint8, remaining uint) bool {
+	if data, bytePos, cache, avail, ok := b.fastState(); ok {
+		src := jxrFastBitSrc{b: b, data: data, limit4: uint64(len(data)) - 4}
+		var wrote bool
+		bytePos, cache, avail, wrote, ok = readJXRFlexZeroBlockReg(&src, bytePos, cache, avail, (*[16]int32)(blockValues), trim, remaining)
+		if ok {
+			b.syncFast(bytePos, cache, avail)
+		}
+		return wrote
+	}
+	_ = blockValues[15]
+	wrote := false
+	need := uint64(remaining + 1)
+	if b.ensure(need) {
+		cache, avail, cacheEnd := b.cache, b.avail, b.cacheEnd
+		rem64 := uint64(remaining)
+		shift := 64 - remaining
+		for n := 1; n < 16; n++ {
+			if avail < need {
+				b.cache, b.avail, b.bit = cache, avail, cacheEnd-avail
+				if !b.refill() {
+					return readJXRFlexZeroBlockTail(b, blockValues, trim, remaining, n, wrote)
+				}
+				cache, avail, cacheEnd = b.cache, b.avail, b.cacheEnd
+			}
+			ref := int64(cache >> shift)
+			cache <<= remaining
+			avail -= rem64
+			if ref != 0 {
+				sign := int64(cache) >> 63
+				ref = (ref ^ sign) - sign
+				cache <<= 1
+				avail--
+				blockValues[jxrLPTranspose[0][n]] = int32(ref << trim)
+				wrote = true
+			}
+		}
+		b.cache, b.avail, b.bit = cache, avail, cacheEnd-avail
+		return wrote
+	}
+	return readJXRFlexZeroBlockTail(b, blockValues, trim, remaining, 1, false)
+}
+
+// refineJXRHigh 读取一个宏块的精细位并原地组合高通系数，缺失精细位时仅保留变长部分
+// 入参: b 精细位读取器, p 图像平面, bits 当前宏块的双组细化位数, trim 包截断量，缺失精细位时为15, values 分量步长为256的高通系数
+// 返回: error 数据或缓冲错误
+func refineJXRHigh(b *jxrBits, p *jxrPlane, bits [2]uint8, trim uint8, values []int32) error {
+	if len(values) < p.channels*256 {
+		return fmt.Errorf("%w: JPEG XR flex coefficient buffer", ErrInvalid)
+	}
+	var src jxrFastBitSrc
+	var bytePos, cache uint64
+	var avail uint
+	fast := false
+	needStream := bits[0] > trim || p.channels > 1 && bits[1] > trim
+	if needStream {
+		var data []byte
+		data, bytePos, cache, avail, fast = b.fastState()
+		if fast {
+			src = jxrFastBitSrc{b: b, data: data, limit4: uint64(len(data)) - 4}
+		}
+	}
+	for i := range p.channels {
+		group, blocks := 0, 16
+		if i != 0 {
+			group = 1
+			if p.color == 1 {
+				blocks = 4
+			} else if p.color == 2 {
+				blocks = 8
+			}
+		}
+		width := bits[group]
+		if width == 0 {
+			continue
+		}
+		chBase := i * 256
+		if width <= trim {
+			var ov uint64
+			for block := range blocks {
+				mapped := block
+				if blocks == 16 {
+					mapped = int(jxrHPBlockOrder[block])
+				}
+				dst := (*[16]int32)(values[chBase+mapped*16 : chBase+mapped*16+16])
+				for n := 1; n < 16; n++ {
+					shifted := int64(dst[n]) << width
+					ov |= uint64(shifted) + jxrInt32Bias
+					dst[n] = int32(shifted)
+				}
+			}
+			if ov>>32 != 0 {
+				if fast {
+					b.syncFast(bytePos, cache, avail)
+				}
+				return fmt.Errorf("%w: JPEG XR 32-bit coefficient range", ErrInvalid)
+			}
+			continue
+		}
+		remaining := uint(width - trim)
+		for block := range blocks {
+			mapped := block
+			if blocks == 16 {
+				mapped = int(jxrHPBlockOrder[block])
+			}
+			blockValues := values[chBase+mapped*16 : chBase+mapped*16+16]
+			if fast {
+				bytePos, cache, avail, fast = readJXRFlexBlockReg(&src, bytePos, cache, avail, (*[16]int32)(blockValues), width, trim, remaining)
+			} else {
+				readJXRFlexBlock(b, blockValues, width, trim, remaining)
+			}
+			if b.err != nil {
+				return b.err
+			}
+		}
+	}
+	if fast {
+		b.syncFast(bytePos, cache, avail)
+	}
+	return b.err
+}
+
+// makeJXRHighPattern 按当前细化位数生成层次扫描顺序的非零块标志，并校验系数布局与数值范围
+// 入参: p 平面格式, values 完整高通残差, widths 亮度及其他分量细化位数, pattern 调用方提供的逐分量标志缓冲
+// 返回: error 布局、数值、缓冲或逃逸范围错误，仅修改有效分量的输出
+func makeJXRHighPattern(p *jxrPlane, values []int64, widths [2]uint8, pattern []uint16) error {
+	if err := checkJXRPlaneComponents(p); err != nil {
+		return err
+	}
+	if p.channels > len(pattern) {
+		return fmt.Errorf("%w: JPEG XR highpass pattern component storage", ErrInvalid)
+	}
+	if widths[0] > 15 || widths[1] > 15 || len(values) < p.channels*256 {
+		return fmt.Errorf("%w: JPEG XR highpass output coefficient layout", ErrInvalid)
+	}
+	if err := checkJXRWords(values[:p.channels*256], true); err != nil {
+		return err
+	}
+	clear(pattern[:p.channels])
+	for n := range p.channels {
+		group, blocks := 0, 16
+		if n != 0 {
+			group = 1
+			if p.color == 1 {
+				blocks = 4
+			} else if p.color == 2 {
+				blocks = 8
+			}
+		}
+		width := widths[group]
+		threshold := int64(1) << width
+		chValues := values[n*256 : (n+1)*256]
+		var pat uint16
+		for block := range 16 {
+			mapped := block
+			if blocks == 16 {
+				mapped = int(jxrHPBlockOrder[block])
+			}
+			blockValues := chValues[mapped*16 : mapped*16+16]
+			if block >= blocks {
+				for _, value := range blockValues {
+					if value != 0 {
+						return fmt.Errorf("%w: JPEG XR highpass output reserved coefficient", ErrInvalid)
+					}
+				}
+				continue
+			}
+			if blockValues[0] != 0 {
+				return fmt.Errorf("%w: JPEG XR highpass output reserved coefficient", ErrInvalid)
+			}
+			if width == 0 {
+				for k := 1; k < 16; k++ {
+					value := blockValues[k]
+					if value == 0 {
+						continue
+					}
+					magnitude := value
+					if magnitude < 0 {
+						magnitude = -magnitude
+					}
+					if magnitude > 1<<30+1 {
+						return fmt.Errorf("%w: JPEG XR highpass absolute level escape range", ErrUnsupported)
+					}
+					pat |= 1 << block
+				}
+				continue
+			}
+			for k := 1; k < 16; k++ {
+				value := blockValues[k]
+				if value >= threshold || value <= -threshold {
+					pat |= 1 << block
+					break
+				}
+			}
+		}
+		pattern[n] = pat
+	}
+	return nil
+}
+
+// makeJXRHighPatternChecked 在平面布局与三十二位残差范围已由准备阶段校验前提下生成非零块标志，保留块首零位与逃逸上限检查
+// 入参: p 已校验平面格式, values 已校验完整高通残差, widths 亮度及其他分量细化位数, pattern 调用方提供的逐分量标志缓冲
+// 返回: error 保留位或逃逸范围错误
+func makeJXRHighPatternChecked(p *jxrPlane, values []int64, widths [2]uint8, pattern []uint16) error {
+	for n := range p.channels {
+		group, blocks := 0, 16
+		if n != 0 {
+			group = 1
+			if p.color == 1 {
+				blocks = 4
+			} else if p.color == 2 {
+				blocks = 8
+			}
+		}
+		width := widths[group]
+		threshold := int64(1) << width
+		chValues := values[n*256 : (n+1)*256]
+		var pat uint16
+		for block := range blocks {
+			mapped := block
+			if blocks == 16 {
+				mapped = int(jxrHPBlockOrder[block])
+			}
+			blockValues := chValues[mapped*16 : mapped*16+16]
+			if blockValues[0] != 0 {
+				return fmt.Errorf("%w: JPEG XR highpass output reserved coefficient", ErrInvalid)
+			}
+			if width == 0 {
+				for k := 1; k < 16; k++ {
+					value := blockValues[k]
+					if value == 0 {
+						continue
+					}
+					magnitude := value
+					if magnitude < 0 {
+						magnitude = -magnitude
+					}
+					if magnitude > 1<<30+1 {
+						return fmt.Errorf("%w: JPEG XR highpass absolute level escape range", ErrUnsupported)
+					}
+					pat |= 1 << block
+				}
+				continue
+			}
+			for k := 1; k < 16; k++ {
+				value := blockValues[k]
+				if value >= threshold || value <= -threshold {
+					pat |= 1 << block
+					break
+				}
+			}
+		}
+		pattern[n] = pat
+	}
+	return nil
+}
+
+// newJXRCBP 初始化高通块标志的编码及预测计数
+// 返回: jxrCBP 初始状态
+func newJXRCBP() jxrCBP {
+	return jxrCBP{ones: [2]int{-4, -4}, zeroes: [2]int{4, 4}}
+}
+
+// refineJXRCBP 按非零块数量读取四块组的位置标志
+// 入参: b 码流读取器, count 非零块数量
+// 返回: uint8 四块位置标志，错误保存在读取器中
+func refineJXRCBP(b *jxrBits, count uint8) uint8 {
+	switch count {
+	case 1:
+		return 1 << b.read(2)
+	case 2:
+		if b.ensure(3) {
+			cache := b.cache
+			prefix := cache >> 62
+			if prefix < 2 {
+				b.cache = cache << 2
+				b.avail -= 2
+				b.bit += 2
+				return 3 + uint8(prefix)*2
+			}
+			b.cache = cache << 3
+			b.avail -= 3
+			b.bit += 3
+			return [4]uint8{6, 9, 10, 12}[(cache>>61)&3]
+		}
+		prefix := b.read(2)
+		if prefix < 2 {
+			return 3 + uint8(prefix)*2
+		}
+		return [4]uint8{6, 9, 10, 12}[(prefix-2)*2+b.read(1)]
+	case 3:
+		return 15 ^ (1 << b.read(2))
+	case 4:
+		return 15
+	default:
+		return 0
+	}
+}
+
+// readJXRThird 读取三符号前缀码
+// 入参: b 码流读取器
+// 返回: uint8 零至二的符号，错误保存在读取器中
+func readJXRThird(b *jxrBits) uint8 {
+	if b.ensure(2) {
+		if b.cache>>63 != 0 {
+			b.cache <<= 1
+			b.avail--
+			b.bit++
+			return 0
+		}
+		v := 2 - uint8((b.cache>>62)&1)
+		b.cache <<= 2
+		b.avail -= 2
+		b.bit += 2
+		return v
+	}
+	if b.flag() {
+		return 0
+	}
+	return 2 - uint8(b.read(1))
+}
+
+// writeJXRCBPRefinement 按非零块数量写入四块组的实际位置
+// 入参: b 位写入器, pattern 四块位置掩码
+func writeJXRCBPRefinement(b *jxrBitWriter, pattern uint8) {
+	if b.err != nil {
+		return
+	}
+	if pattern > 15 {
+		b.err = fmt.Errorf("%w: JPEG XR output CBP refinement pattern", ErrInvalid)
+		return
+	}
+	switch bits.OnesCount8(pattern) {
+	case 1:
+		b.write(uint32(bits.TrailingZeros8(pattern)), 2)
+	case 2:
+		writeJXRVLC(b, &jxrCBPRefineWriteCode, pattern)
+	case 3:
+		b.write(uint32(bits.TrailingZeros8(15^pattern)), 2)
+	}
+}
+
+// newJXRBlock 初始化一个频带的亮色及自适应编码表
+// 返回: jxrBlock 初始状态
+func newJXRBlock() jxrBlock {
+	var c jxrBlock
+	for i := range 2 {
+		c.first[i] = newJXRMultiVLC()
+		for j := range 2 {
+			c.index[i][j] = newJXRMultiVLC()
+		}
+	}
+	return c
+}
+
+// readJXRRun 读取非零游程并校验范围
+// 入参: b 码流读取器, maximum 当前扫描位置允许的最大游程
+// 返回: uint8 游程，错误保存在读取器中
+func readJXRRun(b *jxrBits, maximum int) uint8 {
+	if maximum < 1 || maximum > 14 {
+		b.fail(fmt.Errorf("%w: JPEG XR run range", ErrInvalid))
+		return 0
+	}
+	if maximum == 1 {
+		return 1
+	}
+	run := uint8(1)
+	if b.ensure(7) {
+		cache := b.cache
+		lz := uint(bits.LeadingZeros64(cache))
+		if maximum < 5 {
+			limit := uint(maximum - 1)
+			if lz < limit {
+				used := lz + 1
+				b.cache = cache << used
+				b.avail -= uint64(used)
+				b.bit += uint64(used)
+				return uint8(used)
+			}
+			b.cache = cache << limit
+			b.avail -= uint64(limit)
+			b.bit += uint64(limit)
+			return uint8(maximum)
+		}
+		var index int
+		var used uint
+		if lz < 3 {
+			index = int(lz)
+			used = lz + 1
+		} else {
+			index = 3 + int((cache>>60)&1)
+			used = 4
+		}
+		index += 5 * int(jxrRunBin[maximum])
+		run = jxrRunBase[index]
+		if extra := uint(jxrRunBits[index]); extra != 0 {
+			run += uint8((cache << used) >> (64 - extra))
+			used += extra
+		}
+		b.cache = cache << used
+		b.avail -= uint64(used)
+		b.bit += uint64(used)
+	} else if maximum < 5 {
+		for int(run) < maximum && !b.flag() {
+			run++
+		}
+	} else {
+		index := 0
+		for index < 3 && !b.flag() {
+			index++
+		}
+		if index == 3 && b.flag() {
+			index = 4
+		}
+		index += 5 * int(jxrRunBin[maximum])
+		run = jxrRunBase[index]
+		if extra := jxrRunBits[index]; extra != 0 {
+			run += uint8(b.read(uint(extra)))
+		}
+	}
+	if int(run) > maximum {
+		b.fail(fmt.Errorf("%w: JPEG XR run exceeds block", ErrInvalid))
+	}
+	return run
+}
+
+// jxrMakeRunWriteTable 预计算全部有效游程的前缀与细化位合并编码
+// 返回: [15][15]jxrWriteCode 按最大游程与游程索引的编码表
+func jxrMakeRunWriteTable() [15][15]jxrWriteCode {
+	var table [15][15]jxrWriteCode
+	for maximum := 1; maximum <= 14; maximum++ {
+		for run := uint8(1); int(run) <= maximum; run++ {
+			if maximum < 5 {
+				width := run
+				value := uint8(1)
+				if int(run) == maximum {
+					width--
+					value = 0
+				}
+				table[maximum][run] = jxrWriteCode{value: value, bits: width}
+				continue
+			}
+			base := 5 * int(jxrRunBin[maximum])
+			for index := range 5 {
+				at := base + index
+				if run >= jxrRunBase[at] && int(run-jxrRunBase[at]) < 1<<jxrRunBits[at] {
+					prefix := jxrRunWriteCode[index]
+					extraBits := jxrRunBits[at]
+					extraValue := run - jxrRunBase[at]
+					table[maximum][run] = jxrWriteCode{value: prefix.value<<extraBits | extraValue, bits: prefix.bits + extraBits}
+					break
+				}
+			}
+		}
+	}
+	return table
+}
+
+// writeJXRRun 写入非零游程的前缀及细化位，单一可选游程不占码位
+// 入参: b 位写入器, maximum 当前位置允许的最大游程, run 非零游程
+func writeJXRRun(b *jxrBitWriter, maximum int, run uint8) {
+	if b.err != nil {
+		return
+	}
+	if maximum < 1 || maximum > 14 || run == 0 || int(run) > maximum {
+		b.err = fmt.Errorf("%w: JPEG XR output run range", ErrInvalid)
+		return
+	}
+	if code := jxrRunCombinedCode[maximum][run]; code.bits != 0 {
+		b.write(uint32(code.value), uint(code.bits))
+	}
+}
+
+// writeJXRHighFlexChecked 在平面与系数缓冲静态布局已校验前提下写入宏块精细位，保留全部字长与精度检查
+// 入参: b 位写入器, p 已校验平面格式, bits 当前宏块的双组细化位数, trim 包截断量, values 完整高通残差, exact 是否要求精确恢复
+func writeJXRHighFlexChecked(b *jxrBitWriter, p *jxrPlane, bits [2]uint8, trim uint8, values []int64, exact bool) {
+	if b.err != nil {
+		return
+	}
+	for n := range p.channels {
+		group, blocks := 0, 16
+		if n != 0 {
+			group = 1
+			if p.color == 1 {
+				blocks = 4
+			} else if p.color == 2 {
+				blocks = 8
+			}
+		}
+		width := bits[group]
+		chBase := n * 256
+		if width <= trim {
+			truncMask := int64(0)
+			if exact && width != 0 {
+				truncMask = int64(1)<<width - 1
+			}
+			for block := range blocks {
+				mapped := block
+				if blocks == 16 {
+					mapped = int(jxrHPBlockOrder[block])
+				}
+				blockValues := values[chBase+mapped*16 : chBase+mapped*16+16]
+				if truncMask == 0 {
+					for k := 1; k < 16; k++ {
+						value := blockValues[k]
+						if value < jxrLongWordMin || value > jxrLongWordMax {
+							b.err = fmt.Errorf("%w: JPEG XR 32-bit coefficient range", ErrInvalid)
+							return
+						}
+					}
+					continue
+				}
+				for k := 1; k < 16; k++ {
+					value := blockValues[jxrLPTranspose[0][k]]
+					if value < jxrLongWordMin || value > jxrLongWordMax {
+						b.err = fmt.Errorf("%w: JPEG XR 32-bit coefficient range", ErrInvalid)
+						return
+					}
+					if value&truncMask != 0 {
+						b.err = fmt.Errorf("%w: JPEG XR refinement truncation precision", ErrUnsupported)
+						return
+					}
+				}
+			}
+			continue
+		}
+		remaining := uint(width - trim)
+		refMask := int64(1)<<width - 1
+		truncMask := int64(0)
+		if exact && trim != 0 {
+			truncMask = int64(1)<<trim - 1
+		}
+		for block := range blocks {
+			mapped := block
+			if blocks == 16 {
+				mapped = int(jxrHPBlockOrder[block])
+			}
+			blockValues := values[chBase+mapped*16 : chBase+mapped*16+16]
+			for k := 1; k < 16; k++ {
+				value := blockValues[jxrLPTranspose[0][k]]
+				if value < jxrLongWordMin || value > jxrLongWordMax {
+					b.err = fmt.Errorf("%w: JPEG XR 32-bit coefficient range", ErrInvalid)
+					return
+				}
+				if truncMask != 0 && value&truncMask != 0 {
+					b.err = fmt.Errorf("%w: JPEG XR refinement truncation precision", ErrUnsupported)
+					return
+				}
+				magnitude := value
+				if magnitude < 0 {
+					magnitude = -magnitude
+				}
+				ref := (magnitude & refMask) >> trim
+				b.write(uint32(ref), remaining)
+				if magnitude>>width == 0 && ref != 0 {
+					b.flag(value < 0)
+				}
+			}
+			if b.err != nil {
+				return
+			}
+		}
+	}
+}
+
+// readChecked 在平面静态布局已校验前提下读取DC残差并更新模型
+// 入参: b 读取器, p 已校验平面格式, adapt 是否调整编码表, values 残差缓冲
+func (c *jxrDC) readChecked(b *jxrBits, p *jxrPlane, adapt bool, values []int64) {
+	if b.err != nil {
+		return
+	}
+	mean := c.readResidualChecked(b, p, values)
+	if b.err == nil {
+		c.model.update(mean, p, 0)
+		if adapt {
+			c.luma.adapt()
+			c.chroma.adapt()
+		}
+	}
+}
+
+// readResidualChecked 在平面分量已校验前提下读取逐分量DC残差语法
+// 入参: b 读取器, p 已校验平面格式, values 调用方提供的残差缓冲
+// 返回: [2]int 亮度及其他分量的非零计数，错误保存在读取器中
+func (c *jxrDC) readResidualChecked(b *jxrBits, p *jxrPlane, values []int64) [2]int {
+	var mean [2]int
+	if len(values) < p.channels || c.model.bits[0] > 15 || c.model.bits[1] > 15 || c.luma.table > 1 || c.chroma.table > 1 {
+		b.fail(fmt.Errorf("%w: JPEG XR DC input storage or state", ErrInvalid))
+		return mean
+	}
+	clear(values[:p.channels])
+	if p.color == 0 || p.color == 4 || p.color == 6 {
+		for n := range p.channels {
+			group := 0
+			if n != 0 {
+				group = 1
+			}
+			present := b.flag()
+			if present {
+				mean[group]++
+			}
+			values[n] = readJXRDCValue(b, &c.luma, c.model.bits[group], present)
+			if b.err != nil {
+				return mean
+			}
+		}
+	} else {
+		flags := readJXRDCFlags(b)
+		for n := range 3 {
+			group, level := 0, &c.luma
+			if n != 0 {
+				group, level = 1, &c.chroma
+			}
+			present := flags&(4>>n) != 0
+			if present {
+				mean[group]++
+			}
+			values[n] = readJXRDCValue(b, level, c.model.bits[group], present)
+		}
+	}
+	return mean
 }
 
 // absolute 读取系数绝对值并累计编码表选择的判别值
@@ -1122,94 +1922,6 @@ func (c *jxrDC) writeResidualChecked(b *jxrBitWriter, p *jxrPlane, values []int6
 	return mean
 }
 
-// writeJXRDCValue 写入DC绝对值、细化位及符号位，零系数不写符号
-// 入参: b 位写入器, level 绝对值编码状态, modelBits 细化位数, value DC残差
-func writeJXRDCValue(b *jxrBitWriter, level *jxrPairVLC, modelBits uint8, value int64) {
-	if b.err != nil {
-		return
-	}
-	if modelBits > 15 {
-		b.err = fmt.Errorf("%w: JPEG XR DC refinement width", ErrInvalid)
-		return
-	}
-	if value < jxrLongWordMin || value > jxrLongWordMax {
-		b.err = fmt.Errorf("%w: JPEG XR 32-bit coefficient range", ErrInvalid)
-		return
-	}
-	magnitude := jxrAbs(value)
-	coarse := magnitude >> modelBits
-	if coarse != 0 {
-		level.writeAbsolute(b, coarse+1)
-	}
-	if modelBits != 0 {
-		b.write(uint32(magnitude&(int64(1)<<modelBits-1)), uint(modelBits))
-	}
-	if magnitude != 0 {
-		b.flag(value < 0)
-	}
-}
-
-// jxrMakeAbsWriteTable 预计算二至十七非逃逸绝对值的合并编码与判别增量查找表
-// 返回: [2][18]jxrAbsWriteCode 双表合并编码查表
-func jxrMakeAbsWriteTable() [2][18]jxrAbsWriteCode {
-	var table [2][18]jxrAbsWriteCode
-	for t := range 2 {
-		for at := range 6 {
-			prefix := jxrAbsoluteWriteCode[t][at]
-			extraBits := jxrLevelBits[at]
-			delta := int8(0)
-			if at == 0 {
-				delta = 1
-			} else if at > 1 {
-				delta = -1
-			}
-			span := 1 << extraBits
-			for off := range span {
-				val := int(jxrLevelBase[at]) + off
-				table[t][val] = jxrAbsWriteCode{
-					value: uint16(prefix.value)<<extraBits | uint16(off),
-					bits:  prefix.bits + extraBits,
-					delta: delta,
-				}
-			}
-		}
-	}
-	return table
-}
-
-// beginJXRFastBits 在剩余已分配容量及字节预算满足最坏需求时启动六十四位局部寄存器写位缓冲
-// 入参: b 位写入器, maxBytes 本次批量写入的最坏字节上限
-// 返回: jxrFastBits 局部写位寄存器, bool 是否满足快路径条件
-func beginJXRFastBits(b *jxrBitWriter, maxBytes uint64) (jxrFastBits, bool) {
-	if b.err != nil {
-		return jxrFastBits{}, false
-	}
-	pos := b.bit
-	if pos > ^uint64(0)-maxBytes*8-64 {
-		return jxrFastBits{}, false
-	}
-	bytePos := pos >> 3
-	if bytePos+maxBytes+4 > uint64(cap(b.data)) || bytePos+maxBytes > b.maxBytes {
-		return jxrFastBits{}, false
-	}
-	if !b.noCancel {
-		if b.checks < 4 || b.checks&255 == 0 {
-			if err := b.ctx.Err(); err != nil {
-				b.err = err
-				return jxrFastBits{}, false
-			}
-		}
-		b.checks++
-	}
-	shift := uint(pos & 7)
-	buf := b.data[:cap(b.data)]
-	var acc uint64
-	if shift != 0 {
-		acc = uint64(buf[bytePos]) >> (8 - shift)
-	}
-	return jxrFastBits{buf: buf, bytePos: bytePos, acc: acc, used: shift}, true
-}
-
 // put 将不超过三十二位的无符号码值压入局部六十四位寄存器，满三十二位即大端写出四字节
 // 入参: val 字段值, n 字段位数
 func (f *jxrFastBits) put(val uint32, n uint) {
@@ -1299,28 +2011,6 @@ func (v *jxrPairVLC) writeAbsoluteFast(f *jxrFastBits, value int64) {
 	}
 	f.put(uint32(value-2-(int64(1)<<width)), width)
 	v.discriminant--
-}
-
-// writeJXRQPIndex 写入非零标志及量化索引细化字段，不生成保留索引值
-// 入参: b 位写入器, count 量化集合数量，范围为2到16, index 集合索引
-func writeJXRQPIndex(b *jxrBitWriter, count, index int) {
-	if b.err != nil {
-		return
-	}
-	if count < 2 || count > 16 || index < 0 || index >= count {
-		b.err = fmt.Errorf("%w: JPEG XR output quantization index", ErrInvalid)
-		return
-	}
-	b.flag(index != 0)
-	if index != 0 {
-		b.write(uint32(index-1), uint(jxrQPBits[count]))
-	}
-}
-
-// newJXRLP 初始化分块低通系数的独立状态
-// 返回: jxrLP 初始状态
-func newJXRLP() jxrLP {
-	return jxrLP{block: newJXRBlock(), model: newJXRModel(1), scan: newJXRScan(false), countZero: 1, countMax: 1}
 }
 
 // readChecked 在平面静态布局已校验前提下读取低通残差并更新模型
@@ -1447,43 +2137,6 @@ func (c *jxrLP) readResidualChecked(b *jxrBits, p *jxrPlane, reset bool, values 
 		}
 	}
 	return mean
-}
-
-// readJXRLPPattern 读取联合低通非零标志
-// 入参: b 码流读取器, subsampled 是否采用抽样色度的二组编码
-// 返回: uint32 联合标志，错误保存在读取器中
-func readJXRLPPattern(b *jxrBits, subsampled bool) uint32 {
-	if !b.flag() {
-		return 0
-	}
-	if subsampled {
-		if !b.flag() {
-			return 1
-		}
-		return 2 + b.read(1)
-	}
-	prefix := b.read(2)
-	if prefix == 0 {
-		return 1
-	}
-	return prefix*2 + b.read(1)
-}
-
-// refineJXRLP 组合低通变长编码值及固定长度细化位，零值单独读取符号
-// 入参: b 码流读取器, value 变长编码值, bits 细化位数
-// 返回: int64 完整有符号系数，错误保存在读取器中
-func refineJXRLP(b *jxrBits, value int64, bits uint8) int64 {
-	ref := int64(b.read(uint(bits)))
-	if value > 0 {
-		return value<<bits + ref
-	}
-	if value < 0 {
-		return value<<bits - ref
-	}
-	if ref != 0 && b.flag() {
-		return -ref
-	}
-	return ref
 }
 
 // writeChecked 在平面静态布局已校验前提下写入低通残差并更新模型
@@ -1729,137 +2382,6 @@ func (c *jxrLP) writeResidualChecked(b *jxrBitWriter, p *jxrPlane, values [][16]
 	return mean
 }
 
-// writeJXRLPRefinement 写入低通系数的固定长度细化位，变长部分为零时另写符号
-// 入参: b 位写入器, value 完整有符号系数, width 细化位数，范围为1到15
-func writeJXRLPRefinement(b *jxrBitWriter, value int64, width uint8) {
-	if b.err != nil {
-		return
-	}
-	if width < 1 || width > 15 {
-		b.err = fmt.Errorf("%w: JPEG XR lowpass output refinement width", ErrInvalid)
-		return
-	}
-	if value < jxrLongWordMin || value > jxrLongWordMax {
-		b.err = fmt.Errorf("%w: JPEG XR 32-bit coefficient range", ErrInvalid)
-		return
-	}
-	magnitude := jxrAbs(value)
-	b.write(uint32(magnitude&(int64(1)<<width-1)), uint(width))
-	if magnitude != 0 && magnitude>>width == 0 {
-		b.flag(value < 0)
-	}
-}
-
-// newJXRHP 初始化分块高通系数的独立状态
-// 返回: jxrHP 初始状态
-func newJXRHP() jxrHP {
-	return jxrHP{block: newJXRBlock(), model: newJXRModel(2), scan: [2]jxrScan{newJXRScan(false), newJXRScan(true)}, cbp: newJXRCBP()}
-}
-
-// readJXRFlexBlock 读取单个四乘四高通块的十五个高频系数的精细位并原地组合三十二位系数
-// 入参: b 码流读取器, blockValues 长度为十六的块系数切片, width 模型细化位数, trim 截断位数, remaining 实际读取位数
-func readJXRFlexBlock(b *jxrBits, blockValues []int32, width, trim uint8, remaining uint) {
-	if data, bytePos, cache, avail, ok := b.fastState(); ok {
-		src := jxrFastBitSrc{b: b, data: data, limit4: uint64(len(data)) - 4}
-		bytePos, cache, avail, ok = readJXRFlexBlockReg(&src, bytePos, cache, avail, (*[16]int32)(blockValues), width, trim, remaining)
-		if ok {
-			b.syncFast(bytePos, cache, avail)
-		}
-		return
-	}
-	_ = blockValues[15]
-	need := uint64(remaining + 1)
-	if b.ensure(need) {
-		cache, avail, cacheEnd := b.cache, b.avail, b.cacheEnd
-		rem64 := uint64(remaining)
-		shift := 64 - remaining
-		var ov uint64
-		for n := 1; n < 16; n++ {
-			if avail < need {
-				b.cache, b.avail, b.bit = cache, avail, cacheEnd-avail
-				if ov>>32 != 0 {
-					b.fail(fmt.Errorf("%w: JPEG XR 32-bit coefficient range", ErrInvalid))
-					return
-				}
-				if !b.refill() {
-					readJXRFlexBlockTail(b, blockValues, width, trim, remaining, n)
-					return
-				}
-				cache, avail, cacheEnd = b.cache, b.avail, b.cacheEnd
-			}
-			at := jxrLPTranspose[0][n]
-			value := int64(blockValues[at])
-			ref := int64(cache >> shift)
-			cache <<= remaining
-			avail -= rem64
-			if value != 0 {
-				sign := value >> 63
-				ref = (ref ^ sign) - sign
-			} else if ref != 0 {
-				sign := int64(cache) >> 63
-				ref = (ref ^ sign) - sign
-				cache <<= 1
-				avail--
-			}
-			combined := value<<width + ref<<trim
-			ov |= uint64(combined) + jxrInt32Bias
-			blockValues[at] = int32(combined)
-		}
-		b.cache, b.avail, b.bit = cache, avail, cacheEnd-avail
-		if ov>>32 != 0 {
-			b.fail(fmt.Errorf("%w: JPEG XR 32-bit coefficient range", ErrInvalid))
-		}
-		return
-	}
-	readJXRFlexBlockTail(b, blockValues, width, trim, remaining, 1)
-}
-
-// readJXRFlexZeroBlock 读取无变长非零系数的四乘四高通块精细位并写入带符号三十二位系数
-// 入参: b 码流读取器, blockValues 长度为十六且已清零的块系数切片, trim 截断位数, remaining 实际读取位数
-// 返回: bool 块内是否写入任意非零精细位系数
-func readJXRFlexZeroBlock(b *jxrBits, blockValues []int32, trim uint8, remaining uint) bool {
-	if data, bytePos, cache, avail, ok := b.fastState(); ok {
-		src := jxrFastBitSrc{b: b, data: data, limit4: uint64(len(data)) - 4}
-		var wrote bool
-		bytePos, cache, avail, wrote, ok = readJXRFlexZeroBlockReg(&src, bytePos, cache, avail, (*[16]int32)(blockValues), trim, remaining)
-		if ok {
-			b.syncFast(bytePos, cache, avail)
-		}
-		return wrote
-	}
-	_ = blockValues[15]
-	wrote := false
-	need := uint64(remaining + 1)
-	if b.ensure(need) {
-		cache, avail, cacheEnd := b.cache, b.avail, b.cacheEnd
-		rem64 := uint64(remaining)
-		shift := 64 - remaining
-		for n := 1; n < 16; n++ {
-			if avail < need {
-				b.cache, b.avail, b.bit = cache, avail, cacheEnd-avail
-				if !b.refill() {
-					return readJXRFlexZeroBlockTail(b, blockValues, trim, remaining, n, wrote)
-				}
-				cache, avail, cacheEnd = b.cache, b.avail, b.cacheEnd
-			}
-			ref := int64(cache >> shift)
-			cache <<= remaining
-			avail -= rem64
-			if ref != 0 {
-				sign := int64(cache) >> 63
-				ref = (ref ^ sign) - sign
-				cache <<= 1
-				avail--
-				blockValues[jxrLPTranspose[0][n]] = int32(ref << trim)
-				wrote = true
-			}
-		}
-		b.cache, b.avail, b.bit = cache, avail, cacheEnd-avail
-		return wrote
-	}
-	return readJXRFlexZeroBlockTail(b, blockValues, trim, remaining, 1, false)
-}
-
 // readChecked 在平面、块标志与系数缓冲布局已校验前提下按脏位图按需清零并读取宏块高通系数
 // 入参: b 码流读取器, p 已校验图像平面, pattern 已校验逐分量块标志, control 宏块读取控制, values 系数缓冲
 // 返回: [2]uint8 亮度及其他分量的细化位数，错误保存在读取器中
@@ -1996,85 +2518,6 @@ func (c *jxrHP) readChecked(b *jxrBits, p *jxrPlane, pattern []uint16, control j
 		c.cbp.adapt()
 	}
 	return bits
-}
-
-// refineJXRHigh 读取一个宏块的精细位并原地组合高通系数，缺失精细位时仅保留变长部分
-// 入参: b 精细位读取器, p 图像平面, bits 当前宏块的双组细化位数, trim 包截断量，缺失精细位时为15, values 分量步长为256的高通系数
-// 返回: error 数据或缓冲错误
-func refineJXRHigh(b *jxrBits, p *jxrPlane, bits [2]uint8, trim uint8, values []int32) error {
-	if len(values) < p.channels*256 {
-		return fmt.Errorf("%w: JPEG XR flex coefficient buffer", ErrInvalid)
-	}
-	var src jxrFastBitSrc
-	var bytePos, cache uint64
-	var avail uint
-	fast := false
-	needStream := bits[0] > trim || p.channels > 1 && bits[1] > trim
-	if needStream {
-		var data []byte
-		data, bytePos, cache, avail, fast = b.fastState()
-		if fast {
-			src = jxrFastBitSrc{b: b, data: data, limit4: uint64(len(data)) - 4}
-		}
-	}
-	for i := range p.channels {
-		group, blocks := 0, 16
-		if i != 0 {
-			group = 1
-			if p.color == 1 {
-				blocks = 4
-			} else if p.color == 2 {
-				blocks = 8
-			}
-		}
-		width := bits[group]
-		if width == 0 {
-			continue
-		}
-		chBase := i * 256
-		if width <= trim {
-			var ov uint64
-			for block := range blocks {
-				mapped := block
-				if blocks == 16 {
-					mapped = int(jxrHPBlockOrder[block])
-				}
-				dst := (*[16]int32)(values[chBase+mapped*16 : chBase+mapped*16+16])
-				for n := 1; n < 16; n++ {
-					shifted := int64(dst[n]) << width
-					ov |= uint64(shifted) + jxrInt32Bias
-					dst[n] = int32(shifted)
-				}
-			}
-			if ov>>32 != 0 {
-				if fast {
-					b.syncFast(bytePos, cache, avail)
-				}
-				return fmt.Errorf("%w: JPEG XR 32-bit coefficient range", ErrInvalid)
-			}
-			continue
-		}
-		remaining := uint(width - trim)
-		for block := range blocks {
-			mapped := block
-			if blocks == 16 {
-				mapped = int(jxrHPBlockOrder[block])
-			}
-			blockValues := values[chBase+mapped*16 : chBase+mapped*16+16]
-			if fast {
-				bytePos, cache, avail, fast = readJXRFlexBlockReg(&src, bytePos, cache, avail, (*[16]int32)(blockValues), width, trim, remaining)
-			} else {
-				readJXRFlexBlock(b, blockValues, width, trim, remaining)
-			}
-			if b.err != nil {
-				return b.err
-			}
-		}
-	}
-	if fast {
-		b.syncFast(bytePos, cache, avail)
-	}
-	return b.err
 }
 
 // writeChecked 在平面、模型与刚生成的非零块标志已校验前提下写入宏块高通残差，跳过重复全量重扫
@@ -2280,147 +2723,6 @@ func (c *jxrHP) writeChecked(b *jxrBitWriter, p *jxrPlane, pattern []uint16, con
 	return modelBits
 }
 
-// makeJXRHighPattern 按当前细化位数生成层次扫描顺序的非零块标志，并校验系数布局与数值范围
-// 入参: p 平面格式, values 完整高通残差, widths 亮度及其他分量细化位数, pattern 调用方提供的逐分量标志缓冲
-// 返回: error 布局、数值、缓冲或逃逸范围错误，仅修改有效分量的输出
-func makeJXRHighPattern(p *jxrPlane, values []int64, widths [2]uint8, pattern []uint16) error {
-	if err := checkJXRPlaneComponents(p); err != nil {
-		return err
-	}
-	if p.channels > len(pattern) {
-		return fmt.Errorf("%w: JPEG XR highpass pattern component storage", ErrInvalid)
-	}
-	if widths[0] > 15 || widths[1] > 15 || len(values) < p.channels*256 {
-		return fmt.Errorf("%w: JPEG XR highpass output coefficient layout", ErrInvalid)
-	}
-	if err := checkJXRWords(values[:p.channels*256], true); err != nil {
-		return err
-	}
-	clear(pattern[:p.channels])
-	for n := range p.channels {
-		group, blocks := 0, 16
-		if n != 0 {
-			group = 1
-			if p.color == 1 {
-				blocks = 4
-			} else if p.color == 2 {
-				blocks = 8
-			}
-		}
-		width := widths[group]
-		threshold := int64(1) << width
-		chValues := values[n*256 : (n+1)*256]
-		var pat uint16
-		for block := range 16 {
-			mapped := block
-			if blocks == 16 {
-				mapped = int(jxrHPBlockOrder[block])
-			}
-			blockValues := chValues[mapped*16 : mapped*16+16]
-			if block >= blocks {
-				for _, value := range blockValues {
-					if value != 0 {
-						return fmt.Errorf("%w: JPEG XR highpass output reserved coefficient", ErrInvalid)
-					}
-				}
-				continue
-			}
-			if blockValues[0] != 0 {
-				return fmt.Errorf("%w: JPEG XR highpass output reserved coefficient", ErrInvalid)
-			}
-			if width == 0 {
-				for k := 1; k < 16; k++ {
-					value := blockValues[k]
-					if value == 0 {
-						continue
-					}
-					magnitude := value
-					if magnitude < 0 {
-						magnitude = -magnitude
-					}
-					if magnitude > 1<<30+1 {
-						return fmt.Errorf("%w: JPEG XR highpass absolute level escape range", ErrUnsupported)
-					}
-					pat |= 1 << block
-				}
-				continue
-			}
-			for k := 1; k < 16; k++ {
-				value := blockValues[k]
-				if value >= threshold || value <= -threshold {
-					pat |= 1 << block
-					break
-				}
-			}
-		}
-		pattern[n] = pat
-	}
-	return nil
-}
-
-// makeJXRHighPatternChecked 在平面布局与三十二位残差范围已由准备阶段校验前提下生成非零块标志，保留块首零位与逃逸上限检查
-// 入参: p 已校验平面格式, values 已校验完整高通残差, widths 亮度及其他分量细化位数, pattern 调用方提供的逐分量标志缓冲
-// 返回: error 保留位或逃逸范围错误
-func makeJXRHighPatternChecked(p *jxrPlane, values []int64, widths [2]uint8, pattern []uint16) error {
-	for n := range p.channels {
-		group, blocks := 0, 16
-		if n != 0 {
-			group = 1
-			if p.color == 1 {
-				blocks = 4
-			} else if p.color == 2 {
-				blocks = 8
-			}
-		}
-		width := widths[group]
-		threshold := int64(1) << width
-		chValues := values[n*256 : (n+1)*256]
-		var pat uint16
-		for block := range blocks {
-			mapped := block
-			if blocks == 16 {
-				mapped = int(jxrHPBlockOrder[block])
-			}
-			blockValues := chValues[mapped*16 : mapped*16+16]
-			if blockValues[0] != 0 {
-				return fmt.Errorf("%w: JPEG XR highpass output reserved coefficient", ErrInvalid)
-			}
-			if width == 0 {
-				for k := 1; k < 16; k++ {
-					value := blockValues[k]
-					if value == 0 {
-						continue
-					}
-					magnitude := value
-					if magnitude < 0 {
-						magnitude = -magnitude
-					}
-					if magnitude > 1<<30+1 {
-						return fmt.Errorf("%w: JPEG XR highpass absolute level escape range", ErrUnsupported)
-					}
-					pat |= 1 << block
-				}
-				continue
-			}
-			for k := 1; k < 16; k++ {
-				value := blockValues[k]
-				if value >= threshold || value <= -threshold {
-					pat |= 1 << block
-					break
-				}
-			}
-		}
-		pattern[n] = pat
-	}
-	return nil
-}
-
-// newJXRCBP 初始化高通块标志的编码及预测计数
-// 返回: jxrCBP 初始状态
-func newJXRCBP() jxrCBP {
-	return jxrCBP{ones: [2]int{-4, -4}, zeroes: [2]int{4, 4}}
-}
-
 // readChecked 在平面、存储与编码表状态已校验前提下读取高通块标志残差
 // 入参: b 码流读取器, p 已校验图像平面, values 逐分量块标志残差缓冲
 func (c *jxrCBP) readChecked(b *jxrBits, p *jxrPlane, values []uint16) {
@@ -2589,65 +2891,6 @@ func (c *jxrCBP) adapt() {
 	c.block.adapt()
 }
 
-// refineJXRCBP 按非零块数量读取四块组的位置标志
-// 入参: b 码流读取器, count 非零块数量
-// 返回: uint8 四块位置标志，错误保存在读取器中
-func refineJXRCBP(b *jxrBits, count uint8) uint8 {
-	switch count {
-	case 1:
-		return 1 << b.read(2)
-	case 2:
-		if b.ensure(3) {
-			cache := b.cache
-			prefix := cache >> 62
-			if prefix < 2 {
-				b.cache = cache << 2
-				b.avail -= 2
-				b.bit += 2
-				return 3 + uint8(prefix)*2
-			}
-			b.cache = cache << 3
-			b.avail -= 3
-			b.bit += 3
-			return [4]uint8{6, 9, 10, 12}[(cache>>61)&3]
-		}
-		prefix := b.read(2)
-		if prefix < 2 {
-			return 3 + uint8(prefix)*2
-		}
-		return [4]uint8{6, 9, 10, 12}[(prefix-2)*2+b.read(1)]
-	case 3:
-		return 15 ^ (1 << b.read(2))
-	case 4:
-		return 15
-	default:
-		return 0
-	}
-}
-
-// readJXRThird 读取三符号前缀码
-// 入参: b 码流读取器
-// 返回: uint8 零至二的符号，错误保存在读取器中
-func readJXRThird(b *jxrBits) uint8 {
-	if b.ensure(2) {
-		if b.cache>>63 != 0 {
-			b.cache <<= 1
-			b.avail--
-			b.bit++
-			return 0
-		}
-		v := 2 - uint8((b.cache>>62)&1)
-		b.cache <<= 2
-		b.avail -= 2
-		b.bit += 2
-		return v
-	}
-	if b.flag() {
-		return 0
-	}
-	return 2 - uint8(b.read(1))
-}
-
 // writeChecked 在平面、残差与编码表状态已校验前提下写入高通块标志残差
 // 入参: b 位写入器, p 已校验平面格式, values 已校验逐分量块标志残差
 func (c *jxrCBP) writeChecked(b *jxrBitWriter, p *jxrPlane, values []uint16) {
@@ -2807,39 +3050,6 @@ func (c *jxrCBP) residualChecked(p *jxrPlane, values, left, top []uint16, firstC
 		c.update(group, values[n], count)
 		residual[n] = value
 	}
-}
-
-// writeJXRCBPRefinement 按非零块数量写入四块组的实际位置
-// 入参: b 位写入器, pattern 四块位置掩码
-func writeJXRCBPRefinement(b *jxrBitWriter, pattern uint8) {
-	if b.err != nil {
-		return
-	}
-	if pattern > 15 {
-		b.err = fmt.Errorf("%w: JPEG XR output CBP refinement pattern", ErrInvalid)
-		return
-	}
-	switch bits.OnesCount8(pattern) {
-	case 1:
-		b.write(uint32(bits.TrailingZeros8(pattern)), 2)
-	case 2:
-		writeJXRVLC(b, &jxrCBPRefineWriteCode, pattern)
-	case 3:
-		b.write(uint32(bits.TrailingZeros8(15^pattern)), 2)
-	}
-}
-
-// newJXRBlock 初始化一个频带的亮色及自适应编码表
-// 返回: jxrBlock 初始状态
-func newJXRBlock() jxrBlock {
-	var c jxrBlock
-	for i := range 2 {
-		c.first[i] = newJXRMultiVLC()
-		for j := range 2 {
-			c.index[i][j] = newJXRMultiVLC()
-		}
-	}
-	return c
 }
 
 // read 读取不超过十五个非零系数的游程编码，非法位置不用于访问系数数组
@@ -3604,109 +3814,6 @@ func (c *jxrBlock) adapt() {
 	c.level[1].adapt()
 }
 
-// readJXRRun 读取非零游程并校验范围
-// 入参: b 码流读取器, maximum 当前扫描位置允许的最大游程
-// 返回: uint8 游程，错误保存在读取器中
-func readJXRRun(b *jxrBits, maximum int) uint8 {
-	if maximum < 1 || maximum > 14 {
-		b.fail(fmt.Errorf("%w: JPEG XR run range", ErrInvalid))
-		return 0
-	}
-	if maximum == 1 {
-		return 1
-	}
-	run := uint8(1)
-	if b.ensure(7) {
-		cache := b.cache
-		lz := uint(bits.LeadingZeros64(cache))
-		if maximum < 5 {
-			limit := uint(maximum - 1)
-			if lz < limit {
-				used := lz + 1
-				b.cache = cache << used
-				b.avail -= uint64(used)
-				b.bit += uint64(used)
-				return uint8(used)
-			}
-			b.cache = cache << limit
-			b.avail -= uint64(limit)
-			b.bit += uint64(limit)
-			return uint8(maximum)
-		}
-		var index int
-		var used uint
-		if lz < 3 {
-			index = int(lz)
-			used = lz + 1
-		} else {
-			index = 3 + int((cache>>60)&1)
-			used = 4
-		}
-		index += 5 * int(jxrRunBin[maximum])
-		run = jxrRunBase[index]
-		if extra := uint(jxrRunBits[index]); extra != 0 {
-			run += uint8((cache << used) >> (64 - extra))
-			used += extra
-		}
-		b.cache = cache << used
-		b.avail -= uint64(used)
-		b.bit += uint64(used)
-	} else if maximum < 5 {
-		for int(run) < maximum && !b.flag() {
-			run++
-		}
-	} else {
-		index := 0
-		for index < 3 && !b.flag() {
-			index++
-		}
-		if index == 3 && b.flag() {
-			index = 4
-		}
-		index += 5 * int(jxrRunBin[maximum])
-		run = jxrRunBase[index]
-		if extra := jxrRunBits[index]; extra != 0 {
-			run += uint8(b.read(uint(extra)))
-		}
-	}
-	if int(run) > maximum {
-		b.fail(fmt.Errorf("%w: JPEG XR run exceeds block", ErrInvalid))
-	}
-	return run
-}
-
-// jxrMakeRunWriteTable 预计算全部有效游程的前缀与细化位合并编码
-// 返回: [15][15]jxrWriteCode 按最大游程与游程索引的编码表
-func jxrMakeRunWriteTable() [15][15]jxrWriteCode {
-	var table [15][15]jxrWriteCode
-	for maximum := 1; maximum <= 14; maximum++ {
-		for run := uint8(1); int(run) <= maximum; run++ {
-			if maximum < 5 {
-				width := run
-				value := uint8(1)
-				if int(run) == maximum {
-					width--
-					value = 0
-				}
-				table[maximum][run] = jxrWriteCode{value: value, bits: width}
-				continue
-			}
-			base := 5 * int(jxrRunBin[maximum])
-			for index := range 5 {
-				at := base + index
-				if run >= jxrRunBase[at] && int(run-jxrRunBase[at]) < 1<<jxrRunBits[at] {
-					prefix := jxrRunWriteCode[index]
-					extraBits := jxrRunBits[at]
-					extraValue := run - jxrRunBase[at]
-					table[maximum][run] = jxrWriteCode{value: prefix.value<<extraBits | extraValue, bits: prefix.bits + extraBits}
-					break
-				}
-			}
-		}
-	}
-	return table
-}
-
 // valid 检查块级自适应编码器全部内部表索引是否处于合法状态
 // 返回: bool 全部内部编码表状态合法时为真
 func (c *jxrBlock) valid() bool {
@@ -3949,113 +4056,6 @@ func (c *jxrBlock) write(b *jxrBitWriter, chroma bool, start int, values []jxrRu
 		}
 		if b.err != nil {
 			return
-		}
-	}
-}
-
-// writeJXRRun 写入非零游程的前缀及细化位，单一可选游程不占码位
-// 入参: b 位写入器, maximum 当前位置允许的最大游程, run 非零游程
-func writeJXRRun(b *jxrBitWriter, maximum int, run uint8) {
-	if b.err != nil {
-		return
-	}
-	if maximum < 1 || maximum > 14 || run == 0 || int(run) > maximum {
-		b.err = fmt.Errorf("%w: JPEG XR output run range", ErrInvalid)
-		return
-	}
-	if code := jxrRunCombinedCode[maximum][run]; code.bits != 0 {
-		b.write(uint32(code.value), uint(code.bits))
-	}
-}
-
-// writeJXRHighFlexChecked 在平面与系数缓冲静态布局已校验前提下写入宏块精细位，保留全部字长与精度检查
-// 入参: b 位写入器, p 已校验平面格式, bits 当前宏块的双组细化位数, trim 包截断量, values 完整高通残差, exact 是否要求精确恢复
-func writeJXRHighFlexChecked(b *jxrBitWriter, p *jxrPlane, bits [2]uint8, trim uint8, values []int64, exact bool) {
-	if b.err != nil {
-		return
-	}
-	for n := range p.channels {
-		group, blocks := 0, 16
-		if n != 0 {
-			group = 1
-			if p.color == 1 {
-				blocks = 4
-			} else if p.color == 2 {
-				blocks = 8
-			}
-		}
-		width := bits[group]
-		chBase := n * 256
-		if width <= trim {
-			truncMask := int64(0)
-			if exact && width != 0 {
-				truncMask = int64(1)<<width - 1
-			}
-			for block := range blocks {
-				mapped := block
-				if blocks == 16 {
-					mapped = int(jxrHPBlockOrder[block])
-				}
-				blockValues := values[chBase+mapped*16 : chBase+mapped*16+16]
-				if truncMask == 0 {
-					for k := 1; k < 16; k++ {
-						value := blockValues[k]
-						if value < jxrLongWordMin || value > jxrLongWordMax {
-							b.err = fmt.Errorf("%w: JPEG XR 32-bit coefficient range", ErrInvalid)
-							return
-						}
-					}
-					continue
-				}
-				for k := 1; k < 16; k++ {
-					value := blockValues[jxrLPTranspose[0][k]]
-					if value < jxrLongWordMin || value > jxrLongWordMax {
-						b.err = fmt.Errorf("%w: JPEG XR 32-bit coefficient range", ErrInvalid)
-						return
-					}
-					if value&truncMask != 0 {
-						b.err = fmt.Errorf("%w: JPEG XR refinement truncation precision", ErrUnsupported)
-						return
-					}
-				}
-			}
-			continue
-		}
-		remaining := uint(width - trim)
-		refMask := int64(1)<<width - 1
-		truncMask := int64(0)
-		if exact && trim != 0 {
-			truncMask = int64(1)<<trim - 1
-		}
-		for block := range blocks {
-			mapped := block
-			if blocks == 16 {
-				mapped = int(jxrHPBlockOrder[block])
-			}
-			blockValues := values[chBase+mapped*16 : chBase+mapped*16+16]
-			for k := 1; k < 16; k++ {
-				value := blockValues[jxrLPTranspose[0][k]]
-				if value < jxrLongWordMin || value > jxrLongWordMax {
-					b.err = fmt.Errorf("%w: JPEG XR 32-bit coefficient range", ErrInvalid)
-					return
-				}
-				if truncMask != 0 && value&truncMask != 0 {
-					b.err = fmt.Errorf("%w: JPEG XR refinement truncation precision", ErrUnsupported)
-					return
-				}
-				magnitude := value
-				if magnitude < 0 {
-					magnitude = -magnitude
-				}
-				ref := (magnitude & refMask) >> trim
-				b.write(uint32(ref), remaining)
-				if magnitude>>width == 0 && ref != 0 {
-					b.flag(value < 0)
-				}
-			}
-			if b.err != nil {
-				return
-			}
 		}
 	}
 }

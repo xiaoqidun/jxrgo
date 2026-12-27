@@ -139,6 +139,276 @@ type jxrArithmetic struct {
 	longWord         bool
 }
 
+// newJXRBitWriter 创建有界位写入器，缓冲增长同时计入旧、新容量
+// 入参: ctx 已规范化Context, maxBytes 输出字节上限, maxMemory 缓冲内存上限
+// 返回: jxrBitWriter 空写入器，错误保存在err字段中
+func newJXRBitWriter(ctx context.Context, maxBytes, maxMemory uint64) jxrBitWriter {
+	noCancel := ctx == context.Background() || ctx == context.TODO()
+	b := jxrBitWriter{ctx: ctx, maxBytes: min(maxBytes, uint64(^uint(0)>>1), ^uint64(0)/8), maxMemory: maxMemory, noCancel: noCancel}
+	if !noCancel {
+		if err := ctx.Err(); err != nil {
+			b.err = err
+			return b
+		}
+	}
+	if maxBytes == 0 {
+		b.maxBytesExceeded = true
+		b.err = &LimitError{Resource: "max output bytes", Limit: 0, Required: 1, Detail: "JPEG XR output buffer budget"}
+	} else if maxMemory == 0 {
+		b.err = &LimitError{Resource: "max memory bytes", Limit: 0, Required: 1, Detail: "JPEG XR output buffer budget"}
+	}
+	return b
+}
+
+// jxrPutBits 将跨越多个字节的高位优先码值写入已清零的新扩缓冲区
+// 入参: data 起始字节切片, value 字段值, total 起始位偏移与字段位数之和
+func jxrPutBits(data []byte, value uint32, total uint) {
+	bits := uint64(value) << (64 - total)
+	data[0] |= byte(bits >> 56)
+	switch {
+	case total <= 16:
+		data[1] = byte(bits >> 48)
+	case total <= 24:
+		data[2] = byte(bits >> 40)
+		data[1] = byte(bits >> 48)
+	case total <= 32:
+		data[3] = byte(bits >> 32)
+		data[2] = byte(bits >> 40)
+		data[1] = byte(bits >> 48)
+	default:
+		data[4] = byte(bits >> 24)
+		data[3] = byte(bits >> 32)
+		data[2] = byte(bits >> 40)
+		data[1] = byte(bits >> 48)
+	}
+}
+
+// jxrMakeVLC 展开标准固定前缀码，不接受来自文件的编码表定义
+// 入参: codes 按符号编号排列的不超过八位的标准前缀码
+// 返回: [256]jxrCode 八位前缀查找表
+func jxrMakeVLC(codes []string) [256]jxrCode {
+	var table [256]jxrCode
+	for value, code := range codes {
+		prefix := 0
+		for _, bit := range code {
+			prefix = prefix<<1 | int(bit-'0')
+		}
+		count := 1 << (8 - len(code))
+		for at := prefix * count; at < (prefix+1)*count; at++ {
+			table[at] = jxrCode{uint8(value), uint8(len(code))}
+		}
+	}
+	return table
+}
+
+// readJXRVLC 查看最多八位前缀，仅推进实际编码位数，不以补零替代截断数据
+// 入参: b 码流读取器, table 标准前缀查找表
+// 返回: uint8 符号，错误保存在读取器中
+func readJXRVLC(b *jxrBits, table *[256]jxrCode) uint8 {
+	if b.avail >= 8 {
+		if c := table[b.cache>>56]; c.bits != 0 {
+			n := uint64(c.bits)
+			b.cache <<= n
+			b.avail -= n
+			b.bit += n
+			return c.value
+		}
+	}
+	return readJXRVLCRefill(b, table)
+}
+
+// readJXRVLCRefill 在位缓冲不足八位时尝试批量加载并回退至精确前缀解码
+// 入参: b 码流读取器, table 标准前缀查找表
+// 返回: uint8 符号，错误保存在读取器中
+func readJXRVLCRefill(b *jxrBits, table *[256]jxrCode) uint8 {
+	if b.refill() {
+		code := table[b.cache>>56]
+		if code.bits != 0 {
+			n := uint64(code.bits)
+			b.cache <<= n
+			b.avail -= n
+			b.bit += n
+			return code.value
+		}
+		b.err = fmt.Errorf("%w: JPEG XR variable-length code", ErrInvalid)
+		b.avail = 0
+		return 0
+	}
+	return readJXRVLCSlow(b, table)
+}
+
+// readJXRVLCSlow 处理流末尾、显式边界及随机读取窗的前缀解码
+// 入参: b 码流读取器, table 标准前缀查找表
+// 返回: uint8 符号，错误保存在读取器中
+func readJXRVLCSlow(b *jxrBits, table *[256]jxrCode) uint8 {
+	b.avail = 0
+	if b.err != nil {
+		return 0
+	}
+	total := b.length()
+	if total > ^uint64(0)/8 || b.input == nil && total > uint64(len(b.data)) || b.bit >= total*8 {
+		b.err = fmt.Errorf("%w: JPEG XR variable-length code end", ErrInvalid)
+		return 0
+	}
+	pos := b.bit
+	at, shift := pos>>3, uint(pos&7)
+	data := b.data
+	if b.input != nil {
+		var err error
+		data, err = b.input.boundedBytes(at, uint(min(uint64(2), total-at)), b.end)
+		if err != nil {
+			b.err = err
+			return 0
+		}
+		at = 0
+	}
+	window := uint16(data[at]) << 8
+	if at+1 < uint64(len(data)) && (b.input != nil || at+1 < total) {
+		window |= uint16(data[at+1])
+	}
+	code := table[uint8(window>>(8-shift))]
+	if code.bits == 0 {
+		b.err = fmt.Errorf("%w: JPEG XR variable-length code", ErrInvalid)
+		return 0
+	}
+	if uint64(code.bits) > total*8-pos {
+		b.err = fmt.Errorf("%w: JPEG XR bitstream end", ErrInvalid)
+		return 0
+	}
+	b.bit = pos + uint64(code.bits)
+	return code.value
+}
+
+// newJXRMultiVLC 初始化多编码表选择状态
+// 返回: jxrMultiVLC 初始状态
+func newJXRMultiVLC() jxrMultiVLC {
+	return jxrMultiVLC{table: 1, delta: [2]uint8{0, 1}}
+}
+
+// newJXRModel 初始化频带归一化状态
+// 入参: band 已校验的DC、低通或高通频带索引
+// 返回: jxrModel 初始状态
+func newJXRModel(band uint8) jxrModel {
+	return jxrModel{bits: [2]uint8{(2 - band) * 4, (2 - band) * 4}}
+}
+
+// newJXRArithmetic 创建十六位或三十二位的局部变量校验器
+// 入参: longWord 是否使用三十二位范围
+// 返回: jxrArithmetic 运算校验状态
+func newJXRArithmetic(longWord bool) jxrArithmetic {
+	return jxrArithmetic{longWord: longWord}
+}
+
+// jxrSafeBlock16 判断十六个输入值是否均处于零溢出快路径的安全上界内
+// 入参: v 待检查的十六个输入值, longWord 是否使用三十二位范围
+// 返回: bool 全部值处于安全上界内时为真
+func jxrSafeBlock16(v *[16]int64, longWord bool) bool {
+	offset := jxrSafeShortLimit
+	if longWord {
+		offset = jxrSafeLongLimit
+	}
+	acc := (uint64(v[0]) + offset) | (uint64(v[1]) + offset) | (uint64(v[2]) + offset) | (uint64(v[3]) + offset) |
+		(uint64(v[4]) + offset) | (uint64(v[5]) + offset) | (uint64(v[6]) + offset) | (uint64(v[7]) + offset) |
+		(uint64(v[8]) + offset) | (uint64(v[9]) + offset) | (uint64(v[10]) + offset) | (uint64(v[11]) + offset) |
+		(uint64(v[12]) + offset) | (uint64(v[13]) + offset) | (uint64(v[14]) + offset) | (uint64(v[15]) + offset)
+	return acc < offset<<1
+}
+
+// jxrSafeValues4 判断四个输入值是否均处于零溢出快路径的安全上界内
+// 入参: a, b, c, d 待检查的四个输入值, longWord 是否使用三十二位范围
+// 返回: bool 全部值处于安全上界内时为真
+func jxrSafeValues4(a, b, c, d int64, longWord bool) bool {
+	offset := jxrSafeShortLimit
+	if longWord {
+		offset = jxrSafeLongLimit
+	}
+	acc := (uint64(a) + offset) | (uint64(b) + offset) | (uint64(c) + offset) | (uint64(d) + offset)
+	return acc < offset<<1
+}
+
+// jxrSafeValues2 判断两个输入值是否均处于零溢出快路径的安全上界内
+// 入参: a, b 待检查的两个输入值, longWord 是否使用三十二位范围
+// 返回: bool 两个值处于安全上界内时为真
+func jxrSafeValues2(a, b int64, longWord bool) bool {
+	offset := jxrSafeShortLimit
+	if longWord {
+		offset = jxrSafeLongLimit
+	}
+	return ((uint64(a) + offset) | (uint64(b) + offset)) < offset<<1
+}
+
+// jxrWordBounds 取得LONG_WORD_FLAG规定的有符号数组范围
+// 入参: longWord 是否使用三十二位范围
+// 返回: int64 最小值, int64 最大值
+func jxrWordBounds(longWord bool) (int64, int64) {
+	width := uint(16)
+	if longWord {
+		width = 32
+	}
+	low := -int64(1) << (width - 1)
+	return low, -low - 1
+}
+
+// scaleJXRWord 先检查反量化结果的声明范围，再执行不会溢出的乘法
+// 入参: value 系数, factor 正量化倍率, longWord 是否使用三十二位范围
+// 返回: int64 反量化系数, error 数值范围错误
+func scaleJXRWord(value, factor int64, longWord bool) (int64, error) {
+	low, high := jxrWordBounds(longWord)
+	if factor < 1 || value < low/factor || value > high/factor {
+		return 0, fmt.Errorf("%w: JPEG XR dequantized coefficient range", ErrInvalid)
+	}
+	return value * factor, nil
+}
+
+// checkJXRWords 检查LONG_WORD_FLAG规定的数组值范围，越界按数据错误处理
+// 入参: values 待校验的数组值, longWord 是否使用三十二位数值范围
+// 返回: error 数值范围错误
+func checkJXRWords(values []int64, longWord bool) error {
+	bits := uint(16)
+	if longWord {
+		bits = 32
+	}
+	low, high := jxrWordBounds(longWord)
+	for _, value := range values {
+		if value < low || value > high {
+			return fmt.Errorf("%w: JPEG XR %d-bit coefficient range", ErrInvalid, bits)
+		}
+	}
+	return nil
+}
+
+// checkJXRWords32 检查三十二位系数切片是否满足LONG_WORD_FLAG规定的数值范围
+// 入参: values 待校验的三十二位数组值, longWord 是否使用三十二位数值范围
+// 返回: error 数值范围错误
+func checkJXRWords32(values []int32, longWord bool) error {
+	if longWord {
+		return nil
+	}
+	for _, value := range values {
+		if value < -32768 || value > 32767 {
+			return fmt.Errorf("%w: JPEG XR 16-bit coefficient range", ErrInvalid)
+		}
+	}
+	return nil
+}
+
+// checkJXRWordsContext 分段校验大型系数缓冲，避免整幅扫描阻塞取消响应
+// 入参: ctx Context, values 待校验的数组值, longWord 是否使用三十二位数值范围
+// 返回: error 数值范围或取消错误
+func checkJXRWordsContext(ctx context.Context, values []int64, longWord bool) error {
+	for len(values) != 0 {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		n := min(len(values), 16384)
+		if err := checkJXRWords(values[:n], longWord); err != nil {
+			return err
+		}
+		values = values[n:]
+	}
+	return ctx.Err()
+}
+
 // seek 调整位读取位置并失效缓冲寄存器
 // 入参: bit 目标位偏移
 func (b *jxrBits) seek(bit uint64) {
@@ -490,27 +760,6 @@ func (s *jxrSharedWriteBudget) release(amount uint64) {
 	}
 }
 
-// newJXRBitWriter 创建有界位写入器，缓冲增长同时计入旧、新容量
-// 入参: ctx 已规范化Context, maxBytes 输出字节上限, maxMemory 缓冲内存上限
-// 返回: jxrBitWriter 空写入器，错误保存在err字段中
-func newJXRBitWriter(ctx context.Context, maxBytes, maxMemory uint64) jxrBitWriter {
-	noCancel := ctx == context.Background() || ctx == context.TODO()
-	b := jxrBitWriter{ctx: ctx, maxBytes: min(maxBytes, uint64(^uint(0)>>1), ^uint64(0)/8), maxMemory: maxMemory, noCancel: noCancel}
-	if !noCancel {
-		if err := ctx.Err(); err != nil {
-			b.err = err
-			return b
-		}
-	}
-	if maxBytes == 0 {
-		b.maxBytesExceeded = true
-		b.err = &LimitError{Resource: "max output bytes", Limit: 0, Required: 1, Detail: "JPEG XR output buffer budget"}
-	} else if maxMemory == 0 {
-		b.err = &LimitError{Resource: "max memory bytes", Limit: 0, Required: 1, Detail: "JPEG XR output buffer budget"}
-	}
-	return b
-}
-
 // reset 归还当前缓冲在共享预算中的已占容量并重置写入器状态以便安全回退
 func (b *jxrBitWriter) reset() {
 	if b.budget != nil {
@@ -606,29 +855,6 @@ func (b *jxrBitWriter) writeSlow(value uint32, count uint) {
 		return
 	}
 	jxrPutBits(b.data[at:], value, shift+count)
-}
-
-// jxrPutBits 将跨越多个字节的高位优先码值写入已清零的新扩缓冲区
-// 入参: data 起始字节切片, value 字段值, total 起始位偏移与字段位数之和
-func jxrPutBits(data []byte, value uint32, total uint) {
-	bits := uint64(value) << (64 - total)
-	data[0] |= byte(bits >> 56)
-	switch {
-	case total <= 16:
-		data[1] = byte(bits >> 48)
-	case total <= 24:
-		data[2] = byte(bits >> 40)
-		data[1] = byte(bits >> 48)
-	case total <= 32:
-		data[3] = byte(bits >> 32)
-		data[2] = byte(bits >> 40)
-		data[1] = byte(bits >> 48)
-	default:
-		data[4] = byte(bits >> 24)
-		data[3] = byte(bits >> 32)
-		data[2] = byte(bits >> 40)
-		data[1] = byte(bits >> 48)
-	}
 }
 
 // flag 写入单个标志位
@@ -819,108 +1045,6 @@ func (b *jxrBitWriter) appendBytes(data []byte) {
 	}
 }
 
-// jxrMakeVLC 展开标准固定前缀码，不接受来自文件的编码表定义
-// 入参: codes 按符号编号排列的不超过八位的标准前缀码
-// 返回: [256]jxrCode 八位前缀查找表
-func jxrMakeVLC(codes []string) [256]jxrCode {
-	var table [256]jxrCode
-	for value, code := range codes {
-		prefix := 0
-		for _, bit := range code {
-			prefix = prefix<<1 | int(bit-'0')
-		}
-		count := 1 << (8 - len(code))
-		for at := prefix * count; at < (prefix+1)*count; at++ {
-			table[at] = jxrCode{uint8(value), uint8(len(code))}
-		}
-	}
-	return table
-}
-
-// readJXRVLC 查看最多八位前缀，仅推进实际编码位数，不以补零替代截断数据
-// 入参: b 码流读取器, table 标准前缀查找表
-// 返回: uint8 符号，错误保存在读取器中
-func readJXRVLC(b *jxrBits, table *[256]jxrCode) uint8 {
-	if b.avail >= 8 {
-		if c := table[b.cache>>56]; c.bits != 0 {
-			n := uint64(c.bits)
-			b.cache <<= n
-			b.avail -= n
-			b.bit += n
-			return c.value
-		}
-	}
-	return readJXRVLCRefill(b, table)
-}
-
-// readJXRVLCRefill 在位缓冲不足八位时尝试批量加载并回退至精确前缀解码
-// 入参: b 码流读取器, table 标准前缀查找表
-// 返回: uint8 符号，错误保存在读取器中
-func readJXRVLCRefill(b *jxrBits, table *[256]jxrCode) uint8 {
-	if b.refill() {
-		code := table[b.cache>>56]
-		if code.bits != 0 {
-			n := uint64(code.bits)
-			b.cache <<= n
-			b.avail -= n
-			b.bit += n
-			return code.value
-		}
-		b.err = fmt.Errorf("%w: JPEG XR variable-length code", ErrInvalid)
-		b.avail = 0
-		return 0
-	}
-	return readJXRVLCSlow(b, table)
-}
-
-// readJXRVLCSlow 处理流末尾、显式边界及随机读取窗的前缀解码
-// 入参: b 码流读取器, table 标准前缀查找表
-// 返回: uint8 符号，错误保存在读取器中
-func readJXRVLCSlow(b *jxrBits, table *[256]jxrCode) uint8 {
-	b.avail = 0
-	if b.err != nil {
-		return 0
-	}
-	total := b.length()
-	if total > ^uint64(0)/8 || b.input == nil && total > uint64(len(b.data)) || b.bit >= total*8 {
-		b.err = fmt.Errorf("%w: JPEG XR variable-length code end", ErrInvalid)
-		return 0
-	}
-	pos := b.bit
-	at, shift := pos>>3, uint(pos&7)
-	data := b.data
-	if b.input != nil {
-		var err error
-		data, err = b.input.boundedBytes(at, uint(min(uint64(2), total-at)), b.end)
-		if err != nil {
-			b.err = err
-			return 0
-		}
-		at = 0
-	}
-	window := uint16(data[at]) << 8
-	if at+1 < uint64(len(data)) && (b.input != nil || at+1 < total) {
-		window |= uint16(data[at+1])
-	}
-	code := table[uint8(window>>(8-shift))]
-	if code.bits == 0 {
-		b.err = fmt.Errorf("%w: JPEG XR variable-length code", ErrInvalid)
-		return 0
-	}
-	if uint64(code.bits) > total*8-pos {
-		b.err = fmt.Errorf("%w: JPEG XR bitstream end", ErrInvalid)
-		return 0
-	}
-	b.bit = pos + uint64(code.bits)
-	return code.value
-}
-
-// newJXRMultiVLC 初始化多编码表选择状态
-// 返回: jxrMultiVLC 初始状态
-func newJXRMultiVLC() jxrMultiVLC {
-	return jxrMultiVLC{table: 1, delta: [2]uint8{0, 1}}
-}
-
 // first 读取首系数索引并累计相邻编码表的判别值
 // 入参: b 码流读取器
 // 返回: uint8 首系数索引，错误保存在读取器中
@@ -969,13 +1093,6 @@ func (v *jxrMultiVLC) adapt(maximum uint8) {
 		v.discriminant[0] = min(64, max(-64, v.discriminant[0]))
 		v.discriminant[1] = min(64, max(-64, v.discriminant[1]))
 	}
-}
-
-// newJXRModel 初始化频带归一化状态
-// 入参: band 已校验的DC、低通或高通频带索引
-// 返回: jxrModel 初始状态
-func newJXRModel(band uint8) jxrModel {
-	return jxrModel{bits: [2]uint8{(2 - band) * 4, (2 - band) * 4}}
 }
 
 // update 按宏块非零系数数量更新归一化状态，算术右移保留标准的负数舍入规则，支持至四千一百一十一通道
@@ -1027,13 +1144,6 @@ func (m *jxrModel) update(mean [2]int, p *jxrPlane, band uint8) {
 	}
 }
 
-// newJXRArithmetic 创建十六位或三十二位的局部变量校验器
-// 入参: longWord 是否使用三十二位范围
-// 返回: jxrArithmetic 运算校验状态
-func newJXRArithmetic(longWord bool) jxrArithmetic {
-	return jxrArithmetic{longWord: longWord}
-}
-
 // value 记录赋给局部变量的数值范围，不裁剪或回绕；空接收者不记录范围
 // 入参: value 运算结果
 // 返回: int64 原始运算结果
@@ -1055,116 +1165,6 @@ func (c *jxrArithmetic) error() error {
 		}
 	}
 	return nil
-}
-
-// jxrSafeBlock16 判断十六个输入值是否均处于零溢出快路径的安全上界内
-// 入参: v 待检查的十六个输入值, longWord 是否使用三十二位范围
-// 返回: bool 全部值处于安全上界内时为真
-func jxrSafeBlock16(v *[16]int64, longWord bool) bool {
-	offset := jxrSafeShortLimit
-	if longWord {
-		offset = jxrSafeLongLimit
-	}
-	acc := (uint64(v[0]) + offset) | (uint64(v[1]) + offset) | (uint64(v[2]) + offset) | (uint64(v[3]) + offset) |
-		(uint64(v[4]) + offset) | (uint64(v[5]) + offset) | (uint64(v[6]) + offset) | (uint64(v[7]) + offset) |
-		(uint64(v[8]) + offset) | (uint64(v[9]) + offset) | (uint64(v[10]) + offset) | (uint64(v[11]) + offset) |
-		(uint64(v[12]) + offset) | (uint64(v[13]) + offset) | (uint64(v[14]) + offset) | (uint64(v[15]) + offset)
-	return acc < offset<<1
-}
-
-// jxrSafeValues4 判断四个输入值是否均处于零溢出快路径的安全上界内
-// 入参: a, b, c, d 待检查的四个输入值, longWord 是否使用三十二位范围
-// 返回: bool 全部值处于安全上界内时为真
-func jxrSafeValues4(a, b, c, d int64, longWord bool) bool {
-	offset := jxrSafeShortLimit
-	if longWord {
-		offset = jxrSafeLongLimit
-	}
-	acc := (uint64(a) + offset) | (uint64(b) + offset) | (uint64(c) + offset) | (uint64(d) + offset)
-	return acc < offset<<1
-}
-
-// jxrSafeValues2 判断两个输入值是否均处于零溢出快路径的安全上界内
-// 入参: a, b 待检查的两个输入值, longWord 是否使用三十二位范围
-// 返回: bool 两个值处于安全上界内时为真
-func jxrSafeValues2(a, b int64, longWord bool) bool {
-	offset := jxrSafeShortLimit
-	if longWord {
-		offset = jxrSafeLongLimit
-	}
-	return ((uint64(a) + offset) | (uint64(b) + offset)) < offset<<1
-}
-
-// jxrWordBounds 取得LONG_WORD_FLAG规定的有符号数组范围
-// 入参: longWord 是否使用三十二位范围
-// 返回: int64 最小值, int64 最大值
-func jxrWordBounds(longWord bool) (int64, int64) {
-	width := uint(16)
-	if longWord {
-		width = 32
-	}
-	low := -int64(1) << (width - 1)
-	return low, -low - 1
-}
-
-// scaleJXRWord 先检查反量化结果的声明范围，再执行不会溢出的乘法
-// 入参: value 系数, factor 正量化倍率, longWord 是否使用三十二位范围
-// 返回: int64 反量化系数, error 数值范围错误
-func scaleJXRWord(value, factor int64, longWord bool) (int64, error) {
-	low, high := jxrWordBounds(longWord)
-	if factor < 1 || value < low/factor || value > high/factor {
-		return 0, fmt.Errorf("%w: JPEG XR dequantized coefficient range", ErrInvalid)
-	}
-	return value * factor, nil
-}
-
-// checkJXRWords 检查LONG_WORD_FLAG规定的数组值范围，越界按数据错误处理
-// 入参: values 待校验的数组值, longWord 是否使用三十二位数值范围
-// 返回: error 数值范围错误
-func checkJXRWords(values []int64, longWord bool) error {
-	bits := uint(16)
-	if longWord {
-		bits = 32
-	}
-	low, high := jxrWordBounds(longWord)
-	for _, value := range values {
-		if value < low || value > high {
-			return fmt.Errorf("%w: JPEG XR %d-bit coefficient range", ErrInvalid, bits)
-		}
-	}
-	return nil
-}
-
-// checkJXRWords32 检查三十二位系数切片是否满足LONG_WORD_FLAG规定的数值范围
-// 入参: values 待校验的三十二位数组值, longWord 是否使用三十二位数值范围
-// 返回: error 数值范围错误
-func checkJXRWords32(values []int32, longWord bool) error {
-	if longWord {
-		return nil
-	}
-	for _, value := range values {
-		if value < -32768 || value > 32767 {
-			return fmt.Errorf("%w: JPEG XR 16-bit coefficient range", ErrInvalid)
-		}
-	}
-	return nil
-}
-
-// checkJXRWordsContext 分段校验大型系数缓冲，避免整幅扫描阻塞取消响应
-// 入参: ctx Context, values 待校验的数组值, longWord 是否使用三十二位数值范围
-// 返回: error 数值范围或取消错误
-func checkJXRWordsContext(ctx context.Context, values []int64, longWord bool) error {
-	for len(values) != 0 {
-		if err := ctx.Err(); err != nil {
-			return err
-		}
-		n := min(len(values), 16384)
-		if err := checkJXRWords(values[:n], longWord); err != nil {
-			return err
-		}
-		values = values[n:]
-	}
-	return ctx.Err()
 }
 
 // checkLow 检查实际分量中保存的DC及低通系数范围

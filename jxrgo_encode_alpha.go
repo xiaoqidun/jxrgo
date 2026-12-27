@@ -432,61 +432,6 @@ func encodeJXRSeparateRowsPreparedAt(ctx context.Context, w io.WriteSeeker, info
 	})
 }
 
-// transfer 按原生位模式保存或恢复一条透明度行带，不改变精度、预乘状态或浮点特殊值
-// 入参: ctx Context, plane 临时透明度行带, save 是否写入暂存
-// 返回: error 容量、暂存或取消错误
-func (s *jxrAlphaRowStorage) transfer(ctx context.Context, plane *imageComponents, save bool) error {
-	count := plane.bounds.Dx() * plane.bounds.Dy()
-	if s.position > s.length || uint64(count) > (s.length-s.position)/uint64(s.sampleBytes) {
-		return fmt.Errorf("%w: row alpha scratch capacity", ErrInvalid)
-	}
-	for at := 0; at < count; {
-		if err := ctx.Err(); err != nil {
-			return err
-		}
-		part := min(count-at, 32768/s.sampleBytes)
-		size := part * s.sampleBytes
-		var data []byte
-		if s.storage == nil {
-			data = s.data[s.position : s.position+uint64(size)]
-		} else {
-			data = s.buffer[:size]
-			if !save {
-				if err := readJXRAlphaRowStorage(ctx, s.storage, data); err != nil {
-					return err
-				}
-			}
-		}
-		for index := range part {
-			value := data[index*s.sampleBytes:]
-			if save {
-				bits := plane.sampleBits(at + index)
-				if s.sampleBytes == 2 {
-					binary.LittleEndian.PutUint16(value, uint16(bits))
-				} else {
-					binary.LittleEndian.PutUint32(value, bits)
-				}
-			} else {
-				bits := uint32(0)
-				if s.sampleBytes == 2 {
-					bits = uint32(binary.LittleEndian.Uint16(value))
-				} else {
-					bits = binary.LittleEndian.Uint32(value)
-				}
-				plane.storeBits(at+index, bits)
-			}
-		}
-		if s.storage != nil && save {
-			if err := writeEncoderOutput(ctx, s.storage, data); err != nil {
-				return err
-			}
-		}
-		s.position += uint64(size)
-		at += part
-	}
-	return ctx.Err()
-}
-
 // readJXRAlphaRowStorage 填满当前暂存片段，校验读取计数并限制无进展读取
 // 入参: ctx Context, source 透明度暂存, target 本次完整片段
 // 返回: error 读取协议、底层、截断或取消错误
@@ -898,4 +843,59 @@ func encodeJXRProjectedTilesTo(ctx context.Context, w io.WriteSeeker, original, 
 		}
 		return local, loadCtx.Err()
 	})
+}
+
+// transfer 按原生位模式保存或恢复一条透明度行带，不改变精度、预乘状态或浮点特殊值
+// 入参: ctx Context, plane 临时透明度行带, save 是否写入暂存
+// 返回: error 容量、暂存或取消错误
+func (s *jxrAlphaRowStorage) transfer(ctx context.Context, plane *imageComponents, save bool) error {
+	count := plane.bounds.Dx() * plane.bounds.Dy()
+	if s.position > s.length || uint64(count) > (s.length-s.position)/uint64(s.sampleBytes) {
+		return fmt.Errorf("%w: row alpha scratch capacity", ErrInvalid)
+	}
+	for at := 0; at < count; {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		part := min(count-at, 32768/s.sampleBytes)
+		size := part * s.sampleBytes
+		var data []byte
+		if s.storage == nil {
+			data = s.data[s.position : s.position+uint64(size)]
+		} else {
+			data = s.buffer[:size]
+			if !save {
+				if err := readJXRAlphaRowStorage(ctx, s.storage, data); err != nil {
+					return err
+				}
+			}
+		}
+		for index := range part {
+			value := data[index*s.sampleBytes:]
+			if save {
+				bits := plane.sampleBits(at + index)
+				if s.sampleBytes == 2 {
+					binary.LittleEndian.PutUint16(value, uint16(bits))
+				} else {
+					binary.LittleEndian.PutUint32(value, bits)
+				}
+			} else {
+				bits := uint32(0)
+				if s.sampleBytes == 2 {
+					bits = uint32(binary.LittleEndian.Uint16(value))
+				} else {
+					bits = binary.LittleEndian.Uint32(value)
+				}
+				plane.storeBits(at+index, bits)
+			}
+		}
+		if s.storage != nil && save {
+			if err := writeEncoderOutput(ctx, s.storage, data); err != nil {
+				return err
+			}
+		}
+		s.position += uint64(size)
+		at += part
+	}
+	return ctx.Err()
 }

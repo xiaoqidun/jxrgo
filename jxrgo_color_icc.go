@@ -517,6 +517,1156 @@ func buildJXRICCMatrixFast8(transform *jxrICCTransform) *jxrICCMatrixFast8 {
 	return f
 }
 
+// jxrEvalICCTableChunk 对整块双精度浮点缓冲执行传统单通道ICC查找表线性插值
+// 入参: table 依次排列的单通道表, channel 表索引, entries 每表样本数, precision 每样本字节数, buf 待原地变换的分量切片, n 元素数量, needClamp 是否需要NaN保护与单位区间裁剪
+func jxrEvalICCTableChunk(table []byte, channel, entries, precision int, buf []float64, n int, needClamp bool) {
+	last := entries - 1
+	lastF := float64(last)
+	if precision == 1 {
+		base := channel * entries
+		tab := table[base : base+entries]
+		_ = tab[last]
+		if !needClamp {
+			for i := range n {
+				pos := float64(buf[i] * lastF)
+				low := int(pos)
+				hi := low + 1
+				if hi > last {
+					hi = last
+				}
+				a := jxrByteToFloat64[tab[low]]
+				b := jxrByteToFloat64[tab[hi]]
+				buf[i] = a + float64((b-a)*(pos-float64(low)))
+			}
+			return
+		}
+		for i := range n {
+			v := buf[i]
+			if math.IsNaN(v) || v < 0 {
+				v = 0
+			} else if v > 1 {
+				v = 1
+			}
+			pos := float64(v * lastF)
+			low := int(pos)
+			hi := low + 1
+			if hi > last {
+				hi = last
+			}
+			a := jxrByteToFloat64[tab[low]]
+			b := jxrByteToFloat64[tab[hi]]
+			buf[i] = a + float64((b-a)*(pos-float64(low)))
+		}
+		return
+	}
+	base := channel * entries * 2
+	tab := table[base : base+entries*2]
+	_ = tab[entries*2-1]
+	if !needClamp {
+		for i := range n {
+			pos := float64(buf[i] * lastF)
+			low := int(pos)
+			hi := low + 1
+			if hi > last {
+				hi = last
+			}
+			a := float64(binary.BigEndian.Uint16(tab[low*2:])) / 65535
+			b := float64(binary.BigEndian.Uint16(tab[hi*2:])) / 65535
+			buf[i] = a + float64((b-a)*(pos-float64(low)))
+		}
+		return
+	}
+	for i := range n {
+		v := buf[i]
+		if math.IsNaN(v) || v < 0 {
+			v = 0
+		} else if v > 1 {
+			v = 1
+		}
+		pos := float64(v * lastF)
+		low := int(pos)
+		hi := low + 1
+		if hi > last {
+			hi = last
+		}
+		a := float64(binary.BigEndian.Uint16(tab[low*2:])) / 65535
+		b := float64(binary.BigEndian.Uint16(tab[hi*2:])) / 65535
+		buf[i] = a + float64((b-a)*(pos-float64(low)))
+	}
+}
+
+// jxrEvalICCCurveChunk 对整块双精度缓冲原地应用ICC单通道曲线求值，恒等且无需裁剪时直接跳过
+// 入参: curve ICC单通道曲线指针, buf 待原地变换的分量切片, n 元素数量, needClamp 是否可能越界需要裁剪
+func jxrEvalICCCurveChunk(curve *jxrICCCurve, buf []float64, n int, needClamp bool) {
+	if curve.isIdentity() {
+		if !needClamp {
+			return
+		}
+		for i := range n {
+			buf[i] = colorClamp(buf[i])
+		}
+		return
+	}
+	for i := range n {
+		buf[i] = curve.value(buf[i])
+	}
+}
+
+// jxrPackICCChunkNRGBA8 将一段已变换的线性scRGB或直出sRGB浮点三通道与可选透明度打包为八位NRGBA字节
+// 入参: out0, out1, out2 三通道浮点切片, a0 可选透明度源切片, step 透明度像素步长, n 元素数量, directOutput 是否直出sRGB值, is8 透明度是否八位无符号, dst 目标八位RGBA切片
+func jxrPackICCChunkNRGBA8(out0, out1, out2 []float64, a0 []uint16, step, n int, directOutput, is8 bool, dst []byte) {
+	if directOutput {
+		if a0 == nil {
+			for i := range n {
+				di := i * 4
+				dst[di], dst[di+1], dst[di+2], dst[di+3] = displayByte(out0[i]), displayByte(out1[i]), displayByte(out2[i]), 0xff
+			}
+			return
+		}
+		if is8 {
+			for i, si := 0, 0; i < n; i, si = i+1, si+step {
+				di := i * 4
+				dst[di], dst[di+1], dst[di+2], dst[di+3] = displayByte(out0[i]), displayByte(out1[i]), displayByte(out2[i]), byte(a0[si])
+			}
+			return
+		}
+		for i, si := 0, 0; i < n; i, si = i+1, si+step {
+			di := i * 4
+			dst[di], dst[di+1], dst[di+2], dst[di+3] = displayByte(out0[i]), displayByte(out1[i]), displayByte(out2[i]), displayByte(float64(a0[si])/65535.0)
+		}
+		return
+	}
+	if a0 == nil {
+		for i := range n {
+			di := i * 4
+			dst[di], dst[di+1], dst[di+2], dst[di+3] = srgbEncodeLinear8(out0[i]), srgbEncodeLinear8(out1[i]), srgbEncodeLinear8(out2[i]), 0xff
+		}
+		return
+	}
+	if is8 {
+		for i, si := 0, 0; i < n; i, si = i+1, si+step {
+			di := i * 4
+			dst[di], dst[di+1], dst[di+2], dst[di+3] = srgbEncodeLinear8(out0[i]), srgbEncodeLinear8(out1[i]), srgbEncodeLinear8(out2[i]), byte(a0[si])
+		}
+		return
+	}
+	for i, si := 0, 0; i < n; i, si = i+1, si+step {
+		di := i * 4
+		dst[di], dst[di+1], dst[di+2], dst[di+3] = srgbEncodeLinear8(out0[i]), srgbEncodeLinear8(out1[i]), srgbEncodeLinear8(out2[i]), displayByte(float64(a0[si])/65535.0)
+	}
+}
+
+// jxrPackICCChunkNRGBA64 将一段已变换的线性scRGB或直出sRGB浮点三通道与可选透明度打包为大端十六位NRGBA64字节
+// 入参: out0, out1, out2 三通道浮点切片, a0 可选透明度源切片, step 透明度像素步长, n 元素数量, directOutput 是否直出sRGB值, is8 透明度是否八位无符号, dst 目标大端十六位RGBA切片
+func jxrPackICCChunkNRGBA64(out0, out1, out2 []float64, a0 []uint16, step, n int, directOutput, is8 bool, dst []byte) {
+	if directOutput {
+		if a0 == nil {
+			for i := range n {
+				rv, gv, bv := uint64(displayWord(out0[i])), uint64(displayWord(out1[i])), uint64(displayWord(out2[i]))
+				binary.BigEndian.PutUint64(dst[i*8:], rv<<48|gv<<32|bv<<16|0xffff)
+			}
+			return
+		}
+		if is8 {
+			for i, si := 0, 0; i < n; i, si = i+1, si+step {
+				rv, gv, bv, av := uint64(displayWord(out0[i])), uint64(displayWord(out1[i])), uint64(displayWord(out2[i])), uint64(byte(a0[si]))*0x0101
+				binary.BigEndian.PutUint64(dst[i*8:], rv<<48|gv<<32|bv<<16|av)
+			}
+			return
+		}
+		for i, si := 0, 0; i < n; i, si = i+1, si+step {
+			rv, gv, bv, av := uint64(displayWord(out0[i])), uint64(displayWord(out1[i])), uint64(displayWord(out2[i])), uint64(a0[si])
+			binary.BigEndian.PutUint64(dst[i*8:], rv<<48|gv<<32|bv<<16|av)
+		}
+		return
+	}
+	if a0 == nil {
+		for i := range n {
+			rv, gv, bv := uint64(displayLinearWord(out0[i])), uint64(displayLinearWord(out1[i])), uint64(displayLinearWord(out2[i]))
+			binary.BigEndian.PutUint64(dst[i*8:], rv<<48|gv<<32|bv<<16|0xffff)
+		}
+		return
+	}
+	if is8 {
+		for i, si := 0, 0; i < n; i, si = i+1, si+step {
+			rv, gv, bv, av := uint64(displayLinearWord(out0[i])), uint64(displayLinearWord(out1[i])), uint64(displayLinearWord(out2[i])), uint64(byte(a0[si]))*0x0101
+			binary.BigEndian.PutUint64(dst[i*8:], rv<<48|gv<<32|bv<<16|av)
+		}
+		return
+	}
+	for i, si := 0, 0; i < n; i, si = i+1, si+step {
+		rv, gv, bv, av := uint64(displayLinearWord(out0[i])), uint64(displayLinearWord(out1[i])), uint64(displayLinearWord(out2[i])), uint64(a0[si])
+		binary.BigEndian.PutUint64(dst[i*8:], rv<<48|gv<<32|bv<<16|av)
+	}
+}
+
+// jxrPackICCChunkLinear 将一段已变换的线性scRGB或直出sRGB浮点三通道与可选透明度写入线性scRGB浮点目标切片
+// 入参: out0, out1, out2 三通道浮点切片, a0 可选透明度源切片, step 透明度像素步长, n 元素数量, directOutput 是否直出sRGB值, is8 透明度是否八位无符号, dst 目标线性浮点切片
+func jxrPackICCChunkLinear(out0, out1, out2 []float64, a0 []uint16, step, n int, directOutput, is8 bool, dst []float64) {
+	if directOutput {
+		if a0 == nil {
+			for i := range n {
+				di := i * 4
+				dst[di] = jxrCICPInverseTransfer(out0[i], 13, true)
+				dst[di+1] = jxrCICPInverseTransfer(out1[i], 13, true)
+				dst[di+2] = jxrCICPInverseTransfer(out2[i], 13, true)
+				dst[di+3] = 1
+			}
+			return
+		}
+		if is8 {
+			for i, si := 0, 0; i < n; i, si = i+1, si+step {
+				di := i * 4
+				dst[di] = jxrCICPInverseTransfer(out0[i], 13, true)
+				dst[di+1] = jxrCICPInverseTransfer(out1[i], 13, true)
+				dst[di+2] = jxrCICPInverseTransfer(out2[i], 13, true)
+				dst[di+3] = jxrByteToFloat64[byte(a0[si])]
+			}
+			return
+		}
+		for i, si := 0, 0; i < n; i, si = i+1, si+step {
+			di := i * 4
+			dst[di] = jxrCICPInverseTransfer(out0[i], 13, true)
+			dst[di+1] = jxrCICPInverseTransfer(out1[i], 13, true)
+			dst[di+2] = jxrCICPInverseTransfer(out2[i], 13, true)
+			dst[di+3] = float64(a0[si]) / 65535.0
+		}
+		return
+	}
+	if a0 == nil {
+		for i := range n {
+			di := i * 4
+			dst[di], dst[di+1], dst[di+2], dst[di+3] = out0[i], out1[i], out2[i], 1
+		}
+		return
+	}
+	if is8 {
+		for i, si := 0, 0; i < n; i, si = i+1, si+step {
+			di := i * 4
+			dst[di], dst[di+1], dst[di+2], dst[di+3] = out0[i], out1[i], out2[i], jxrByteToFloat64[byte(a0[si])]
+		}
+		return
+	}
+	for i, si := 0, 0; i < n; i, si = i+1, si+step {
+		di := i * 4
+		dst[di], dst[di+1], dst[di+2], dst[di+3] = out0[i], out1[i], out2[i], float64(a0[si])/65535.0
+	}
+}
+
+// jxrICCTargetSpec 按配置类与PCS签名确定输出通道数和目标空间类别
+// 入参: class 配置类签名, pcs 目标连接空间签名
+// 返回: int 输出通道数, uint8 目标空间类别, bool 组合是否受支持
+func jxrICCTargetSpec(class, pcs string) (int, uint8, bool) {
+	switch pcs {
+	case "XYZ ":
+		return 3, jxrICCTargetXYZ, true
+	case "Lab ":
+		return 3, jxrICCTargetLab, true
+	case "RGB ":
+		if class == "link" {
+			return 3, jxrICCTargetRGB, true
+		}
+	case "GRAY":
+		if class == "link" {
+			return 1, jxrICCTargetGray, true
+		}
+	}
+	return 0, 0, false
+}
+
+// jxrICCScaleMatrix 按列缩放三阶输出矩阵，等价于矩阵右乘对角白点缩放阵
+// 入参: matrix 基础三阶输出矩阵, scale 三通道白点比例因子
+// 返回: [3][3]float64 缩放后的三阶矩阵
+func jxrICCScaleMatrix(matrix [3][3]float64, scale [3]float64) [3][3]float64 {
+	var result [3][3]float64
+	for row := range 3 {
+		for col := range 3 {
+			result[row][col] = matrix[row][col] * scale[col]
+		}
+	}
+	return result
+}
+
+// jxrICCIntentTags 按ICC.1规范返回渲染意图对应的D2B与A2B标签签名及回退标签
+// 入参: intent 已校验的渲染意图
+// 返回: uint32 D2B标签, uint32 首选A2B标签, uint32 回退A2B标签，无需回退时为零
+func jxrICCIntentTags(intent RenderingIntent) (uint32, uint32, uint32) {
+	switch intent {
+	case IntentPerceptual:
+		return 0x44324230, 0x41324230, 0
+	case IntentSaturation:
+		return 0x44324232, 0x41324232, 0x41324230
+	default:
+		return 0x44324231, 0x41324231, 0x41324230
+	}
+}
+
+// jxrICCColorants 读取三个PCS XYZ色度矩阵列
+// 入参: profile ICC配置字节, tags 已排序标签目录
+// 返回: [3][3]float64 RGB到PCS XYZ矩阵, error 标签或数值错误
+func jxrICCColorants(profile []byte, tags []jxrICCTag) ([3][3]float64, error) {
+	var colorants [3][3]float64
+	for col, id := range [...]uint32{0x7258595a, 0x6758595a, 0x6258595a} {
+		value, err := jxrICCXYZ(jxrICCData(profile, tags, id))
+		if err != nil {
+			return [3][3]float64{}, err
+		}
+		colorants[col] = value
+	}
+	return colorants, nil
+}
+
+// jxrICCProfileView 校验ICC头并将读取范围限制在配置声明的大小内
+// 入参: profile 原始ICC配置字节
+// 返回: []byte 有效ICC配置切片, error 头部、长度或版本错误
+func jxrICCProfileView(profile []byte) ([]byte, error) {
+	if len(profile) < 132 || string(profile[36:40]) != "acsp" {
+		return nil, fmt.Errorf("%w: ICC profile header", ErrInvalid)
+	}
+	size := uint64(binary.BigEndian.Uint32(profile))
+	if size < 132 || size > uint64(len(profile)) {
+		return nil, fmt.Errorf("%w: ICC profile size", ErrInvalid)
+	}
+	if profile[8] != 2 && profile[8] != 4 {
+		return nil, fmt.Errorf("%w: ICC profile version", ErrUnsupported)
+	}
+	return profile[:size], nil
+}
+
+// jxrICCDeviceChannels 核对已知设备通道顺序及ICC xCLR的声明数量
+// 入参: device ICC设备色彩签名, info 原生分量描述
+// 返回: int 匹配的通道数，零表示无可用解释
+func jxrICCDeviceChannels(device string, info Info) int {
+	count := 0
+	switch device {
+	case "GRAY":
+		if info.ColorSpace == ColorGray || info.ColorSpace == ColorMultiChannel {
+			count = 1
+		}
+	case "RGB ":
+		if info.ColorSpace == ColorRGB || info.ColorSpace == ColorYCC || info.ColorSpace == ColorMultiChannel {
+			count = 3
+		}
+	case "YCbr":
+		if info.ColorSpace == ColorYCC || info.ColorSpace == ColorMultiChannel {
+			count = 3
+		}
+	case "XYZ ", "Lab ":
+		if info.ColorSpace == ColorRGB || info.ColorSpace == ColorMultiChannel {
+			count = 3
+		}
+	case "CMYK":
+		if info.ColorSpace == ColorCMYK || info.ColorSpace == ColorCMYKDirect || info.ColorSpace == ColorMultiChannel {
+			count = 4
+		}
+	default:
+		if info.ColorSpace == ColorMultiChannel && device[1:] == "CLR" {
+			switch prefix := device[0]; {
+			case prefix >= '2' && prefix <= '9':
+				count = int(prefix - '0')
+			case prefix >= 'A' && prefix <= 'F':
+				count = int(prefix - 'A' + 10)
+			}
+		}
+	}
+	if count != info.Channels {
+		return 0
+	}
+	return count
+}
+
+// jxrReadICCDirectory 校验标签边界与重叠，允许多个签名引用同一完整标签
+// 入参: ctx 已规范化Context, profile 已限定的ICC范围, maximum 工作额度
+// 返回: []jxrICCTag 按签名排序的目录, error 格式、资源或取消错误
+func jxrReadICCDirectory(ctx context.Context, profile []byte, maximum uint64) ([]jxrICCTag, error) {
+	count := uint64(binary.BigEndian.Uint32(profile[128:]))
+	size := uint64(len(profile))
+	if count > (size-132)/12 {
+		return nil, fmt.Errorf("%w: ICC tag count", ErrInvalid)
+	}
+	if maximum < jxrICCDisplayWork || count > (maximum-jxrICCDisplayWork)/16 || count > uint64(^uint(0)>>1)/16 {
+		return nil, fmt.Errorf("%w: ICC tag directory storage", ErrLimit)
+	}
+	first := 132 + 12*count
+	tags := make([]jxrICCTag, int(count))
+	for i := range tags {
+		if i&1023 == 0 {
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
+		}
+		at := 132 + i*12
+		tag := jxrICCTag{binary.BigEndian.Uint32(profile[at:]), binary.BigEndian.Uint32(profile[at+4:]), binary.BigEndian.Uint32(profile[at+8:])}
+		start, length := uint64(tag.start), uint64(tag.length)
+		if start%4 != 0 || start < first || start > size || length < 8 || length > size-start {
+			return nil, fmt.Errorf("%w: ICC tag extent", ErrInvalid)
+		}
+		tags[i] = tag
+	}
+	slices.SortFunc(tags, func(a, b jxrICCTag) int {
+		return cmp.Compare(a.start, b.start)
+	})
+	for i := 1; i < len(tags); i++ {
+		if i&1023 == 0 {
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
+		}
+		a, b := tags[i-1], tags[i]
+		if a.start == b.start && a.length == b.length {
+			continue
+		}
+		if uint64(a.start)+uint64(a.length) > uint64(b.start) {
+			return nil, fmt.Errorf("%w: overlapping ICC tags", ErrInvalid)
+		}
+	}
+	slices.SortFunc(tags, func(a, b jxrICCTag) int {
+		return cmp.Compare(a.signature, b.signature)
+	})
+	for i := 1; i < len(tags); i++ {
+		if tags[i-1].signature == tags[i].signature {
+			return nil, fmt.Errorf("%w: duplicate ICC tag", ErrInvalid)
+		}
+	}
+	return tags, ctx.Err()
+}
+
+// jxrICCData 查找已验证的指定标签，切片引用原始配置
+// 入参: profile ICC数据, tags 已排序目录, signature 标签签名
+// 返回: []byte 原始标签，缺省时为nil
+func jxrICCData(profile []byte, tags []jxrICCTag, signature uint32) []byte {
+	index, found := slices.BinarySearchFunc(tags, signature, func(tag jxrICCTag, value uint32) int {
+		return cmp.Compare(tag.signature, value)
+	})
+	if !found {
+		return nil
+	}
+	tag := tags[index]
+	return profile[tag.start : uint64(tag.start)+uint64(tag.length)]
+}
+
+// jxrICCXYZ 读取一个ICC XYZType三刺激值
+// 入参: data 单一XYZ标签
+// 返回: [3]float64 有符号定点XYZ, error 标签格式错误
+func jxrICCXYZ(data []byte) ([3]float64, error) {
+	var xyz [3]float64
+	if len(data) != 20 || string(data[:4]) != "XYZ " || binary.BigEndian.Uint32(data[4:]) != 0 {
+		return xyz, fmt.Errorf("%w: ICC XYZ tag", ErrInvalid)
+	}
+	for i := range xyz {
+		xyz[i] = jxrICCFixed(data[8+4*i:])
+	}
+	return xyz, nil
+}
+
+// jxrICCMulMatrix 将左乘输出矩阵与按列存放的源色度矩阵相乘
+// 入参: left 左乘三阶输出矩阵, columns 源配置的D50 PCS色度列
+// 返回: [3][3]float64 合并后的三阶线性转换矩阵
+func jxrICCMulMatrix(left, columns [3][3]float64) [3][3]float64 {
+	var result [3][3]float64
+	for row := range 3 {
+		for col := range 3 {
+			for k := range 3 {
+				result[row][col] += left[row][k] * columns[col][k]
+			}
+		}
+	}
+	return result
+}
+
+// jxrBasicRasterDisplay 选择原有的基本显示解释，并对无元数据YCC采用T.832默认sYCC策略
+// 入参: info 原生元数据, peakNits 可选HDR峰值亮度，零值采用标准标称峰值
+// 返回: jxrDisplayMapping 基本显示转换, error 颜色能力错误
+func jxrBasicRasterDisplay(info Info, peakNits float64) (jxrDisplayMapping, error) {
+	if len(info.ICCProfile) != 0 {
+		return jxrDisplayMapping{}, fmt.Errorf("%w: display color interpretation", ErrUnsupported)
+	}
+	if info.ColorEncoding == nil && info.ColorHint != ColorHintUnspecified && info.ColorSpace == ColorYCC {
+		if mapping, supported := jxrCICPDisplay(info, ColorEncoding{Primaries: 1, Transfer: 13, Matrix: 5, FullRange: true}, peakNits); supported {
+			return mapping, nil
+		}
+		return jxrDisplayMapping{}, fmt.Errorf("%w: display color interpretation", ErrUnsupported)
+	}
+	return jxrDisplayColorEncoding(info, peakNits)
+}
+
+// jxrManagedRasterDisplay 启用支持的ICC模型，缺少ICC时沿用基本显示策略
+// 入参: ctx 已规范化Context, info 原生元数据, maximum 色彩转换工作额度, peakNits 可选HDR峰值亮度, intent ICC渲染意图
+// 返回: jxrDisplayMapping 显示转换, error 颜色、格式、资源或取消错误
+func jxrManagedRasterDisplay(ctx context.Context, info Info, maximum uint64, peakNits float64, intent RenderingIntent) (jxrDisplayMapping, error) {
+	if len(info.ICCProfile) == 0 {
+		return jxrBasicRasterDisplay(info, peakNits)
+	}
+	icc, err := jxrReadICCTransform(ctx, info.ICCProfile, info, maximum, intent)
+	return jxrDisplayMapping{icc: icc}, err
+}
+
+// jxrICCCurveSame 判断两条ICC色调曲线是否具有完全相同的定义，用于多通道共享预建查找表
+// 入参: a, b 待比较曲线指针
+// 返回: bool 定义完全一致时为真
+func jxrICCCurveSame(a, b *jxrICCCurve) bool {
+	if a.function != b.function || a.params != b.params || a.threshold != b.threshold || len(a.table) != len(b.table) {
+		return false
+	}
+	return len(a.table) == 0 || &a.table[0] == &b.table[0]
+}
+
+// jxrICCCurveSize 确定独立或嵌入曲线的有效字节长度
+// 入参: data 曲线起始位置的可用字节
+// 返回: int 曲线长度, error 格式或函数能力错误
+func jxrICCCurveSize(data []byte) (int, error) {
+	if len(data) < 12 || binary.BigEndian.Uint32(data[4:]) != 0 {
+		return 0, fmt.Errorf("%w: ICC tone curve header", ErrInvalid)
+	}
+	var size uint64
+	switch string(data[:4]) {
+	case "curv":
+		size = 12 + 2*uint64(binary.BigEndian.Uint32(data[8:]))
+	case "para":
+		function := binary.BigEndian.Uint16(data[8:])
+		if binary.BigEndian.Uint16(data[10:]) != 0 {
+			return 0, fmt.Errorf("%w: ICC parametric curve reserved field", ErrInvalid)
+		}
+		if function > 4 {
+			return 0, fmt.Errorf("%w: ICC parametric curve function", ErrUnsupported)
+		}
+		size = uint64(12 + 4*[...]int{1, 3, 4, 5, 7}[function])
+	default:
+		return 0, fmt.Errorf("%w: ICC tone curve type", ErrUnsupported)
+	}
+	if size > uint64(len(data)) {
+		return 0, fmt.Errorf("%w: ICC tone curve extent", ErrInvalid)
+	}
+	return int(size), nil
+}
+
+// jxrReadICCCurve 读取ICC的curveType及parametricCurveType函数0至4
+// 入参: data 指定曲线的完整标签
+// 返回: jxrICCCurve 已校验曲线, error 格式或函数能力错误
+func jxrReadICCCurve(data []byte) (jxrICCCurve, error) {
+	var curve jxrICCCurve
+	size, err := jxrICCCurveSize(data)
+	if err != nil {
+		return curve, err
+	}
+	if pad := len(data) - size; pad > (-size&3) || !jxrICCZero(data[size:]) {
+		return curve, fmt.Errorf("%w: ICC tone curve extent", ErrInvalid)
+	}
+	if string(data[:4]) == "curv" {
+		curve.params[0] = 1
+		switch {
+		case size == 14:
+			curve.params[0] = float64(binary.BigEndian.Uint16(data[12:])) / 256
+		case size == 16 && binary.BigEndian.Uint16(data[12:]) == 0 && binary.BigEndian.Uint16(data[14:]) == 65535:
+		case size > 14:
+			curve.table = data[12:size]
+		}
+		return curve, nil
+	}
+	curve.function = binary.BigEndian.Uint16(data[8:])
+	for i := range (size - 12) / 4 {
+		curve.params[i] = jxrICCFixed(data[12+4*i:])
+	}
+	if err := curve.checkDomain(); err != nil {
+		return jxrICCCurve{}, err
+	}
+	return curve, nil
+}
+
+// jxrICCPowPositive 安全计算参数化曲线非负底数幂函数，防止负底数或零底数负幂产生非有限值
+// 入参: base 幂函数底数, exponent 指数
+// 返回: float64 有限幂值
+func jxrICCPowPositive(base, exponent float64) float64 {
+	if exponent == 0 {
+		return 1
+	}
+	if base <= 0 {
+		return 0
+	}
+	return math.Pow(base, exponent)
+}
+
+// jxrICCFixed 将ICC的s15Fixed16字段转为浮点值
+// 入参: data 起始于字段的大端字节
+// 返回: float64 有符号数值
+func jxrICCFixed(data []byte) float64 {
+	return float64(int32(binary.BigEndian.Uint32(data))) / 65536
+}
+
+// jxrReadICCLUTTarget 读取ICC整数查表模型，支持1或3输出通道、目标空间类别及XYZ输入矩阵
+// 入参: data 完整标签, channels 源设备通道数, outputs 输出通道数, target 输出目标空间类别, xyzInput 输入空间是否为XYZ, maximum 查表工作额度
+// 返回: *jxrICCLUT 已验证查表, error 格式、能力或额度错误
+func jxrReadICCLUTTarget(data []byte, channels, outputs int, target uint8, xyzInput bool, maximum uint64) (*jxrICCLUT, error) {
+	if len(data) < 12 || binary.BigEndian.Uint32(data[4:]) != 0 || int(data[8]) != channels || int(data[9]) != outputs {
+		return nil, fmt.Errorf("%w: ICC lookup header or channels", ErrInvalid)
+	}
+	switch string(data[:4]) {
+	case "mAB ":
+		if maximum < jxrICCMultiLUTWork {
+			return nil, fmt.Errorf("%w: ICC multi-stage lookup storage", ErrLimit)
+		}
+		return jxrReadICCStages(data, channels, outputs, target)
+	case "mft1", "mft2":
+	default:
+		return nil, fmt.Errorf("%w: ICC lookup type", ErrUnsupported)
+	}
+	if maximum < jxrICCLUTWork {
+		return nil, fmt.Errorf("%w: ICC lookup storage", ErrLimit)
+	}
+	return jxrReadICCLegacyLUT(data, channels, outputs, target, xyzInput)
+}
+
+// jxrReadICCLegacyLUT 校验传统输入表、网格和输出表的精度及精确字节范围
+// 入参: data 完整传统标签, channels 源设备通道数, outputs 输出通道数, target 输出目标空间类别, xyzInput 输入空间是否为XYZ
+// 返回: *jxrICCLUT 已验证查表, error 格式错误
+func jxrReadICCLegacyLUT(data []byte, channels, outputs int, target uint8, xyzInput bool) (*jxrICCLUT, error) {
+	header, precision, inputs, outEntries := 48, 1, 256, 256
+	if string(data[:4]) == "mft2" {
+		header, precision = 52, 2
+		if len(data) < header {
+			return nil, fmt.Errorf("%w: ICC 16-bit lookup header", ErrInvalid)
+		}
+		inputs = int(binary.BigEndian.Uint16(data[48:]))
+		outEntries = int(binary.BigEndian.Uint16(data[50:]))
+	}
+	if len(data) < header || data[11] != 0 || inputs < 2 || inputs > 4096 || outEntries < 2 || outEntries > 4096 {
+		return nil, fmt.Errorf("%w: ICC lookup table header", ErrInvalid)
+	}
+	var inputMatrix [9]float64
+	hasMatrix := false
+	if xyzInput {
+		for index := range 9 {
+			raw := binary.BigEndian.Uint32(data[12+4*index:])
+			var expected uint32
+			if index%4 == 0 {
+				expected = 65536
+			}
+			inputMatrix[index] = jxrICCFixed(data[12+4*index:])
+			if raw != expected {
+				hasMatrix = true
+			}
+		}
+	}
+	inputEnd := header + channels*inputs*precision
+	outputLen := outputs * outEntries * precision
+	if inputEnd > len(data) || outputLen > len(data)-inputEnd {
+		return nil, fmt.Errorf("%w: ICC lookup table extent", ErrInvalid)
+	}
+	var points [jxrICCMaxGridAxes]byte
+	for index := range channels {
+		points[index] = data[10]
+	}
+	grid, err := jxrReadICCGrid(data[inputEnd:len(data)-outputLen], points[:channels], outputs, precision)
+	if err != nil {
+		return nil, err
+	}
+	outputStart := inputEnd + len(grid.data)
+	exactEnd := outputStart + outputLen
+	if pad := len(data) - exactEnd; pad > (-exactEnd&3) || !jxrICCZero(data[exactEnd:]) {
+		return nil, fmt.Errorf("%w: ICC lookup grid extent", ErrInvalid)
+	}
+	return &jxrICCLUT{
+		grid: grid, input: data[header:inputEnd], output: data[outputStart:exactEnd],
+		inputMatrix: inputMatrix, hasMatrix: hasMatrix,
+		inputEntries: inputs, outputEntries: outEntries, outputs: outputs,
+		target: target, legacyLab: target == jxrICCTargetLab && precision == 2,
+	}, nil
+}
+
+// jxrReadICCGrid 从最后一轴计算跨度，每次乘法前检查表长
+// 入参: data 可用网格字节, points 各轴的网格点数, outputs 输出通道数, precision 每分量的字节数
+// 返回: jxrICCGrid 已验证网格, error 格式错误
+func jxrReadICCGrid(data []byte, points []byte, outputs, precision int) (jxrICCGrid, error) {
+	grid := jxrICCGrid{precision: precision}
+	copy(grid.points[:], points)
+	stride := outputs * precision
+	for index := len(points) - 1; index >= 0; index-- {
+		count := int(points[index])
+		if count < 2 || stride > len(data)/count {
+			return jxrICCGrid{}, fmt.Errorf("%w: ICC lookup grid dimensions", ErrInvalid)
+		}
+		grid.strides[index] = stride
+		stride *= count
+	}
+	grid.data = data[:stride]
+	return grid, nil
+}
+
+// jxrICCGridSample 读取整数或浮点网格值
+// 入参: data 已校验表值, at 字节位置, precision 样本字节数
+// 返回: float64 网格值
+func jxrICCGridSample(data []byte, at, precision int) float64 {
+	if precision == 4 {
+		return jxrICCFloat32(data[at:])
+	}
+	return jxrICCNormalized(data, at, precision)
+}
+
+// jxrICCNormalized 按标签精度读取一个归一化整数样本
+// 入参: data 已校验表值, at 样本字节位置, precision 每分量的字节数
+// 返回: float64 归一化值
+func jxrICCNormalized(data []byte, at, precision int) float64 {
+	if precision == 1 {
+		return float64(data[at]) / 255
+	}
+	return float64(binary.BigEndian.Uint16(data[at:])) / 65535
+}
+
+// jxrICCTableValue 按相邻均匀样本对传统单通道表进行线性插值
+// 入参: table 依次排列的单通道表, channel 表索引, entries 每表样本数, precision 每样本字节数, value 单位输入值
+// 返回: float64 归一化结果
+func jxrICCTableValue(table []byte, channel, entries, precision int, value float64) float64 {
+	if math.IsNaN(value) {
+		value = 0
+	}
+	last := entries - 1
+	position := float64(colorClamp(value) * float64(last))
+	low := int(position)
+	base := channel * entries
+	a := jxrICCNormalized(table, (base+low)*precision, precision)
+	b := jxrICCNormalized(table, (base+min(low+1, last))*precision, precision)
+	return a + float64((b-a)*(position-float64(low)))
+}
+
+// jxrICCLabXYZ 将实际CIE Lab分量转换为D50 XYZ
+// 入参: l,a,b 实际Lab数值
+// 返回: [3]float64 未量化的D50 XYZ
+func jxrICCLabXYZ(l, a, b float64) [3]float64 {
+	fy := (l + 16) / 116
+	fx := fy + a/500
+	fz := fy - b/200
+	return [3]float64{jxrICCD50White[0] * jxrICCLabInverse(fx), jxrICCD50White[1] * jxrICCLabInverse(fy), jxrICCD50White[2] * jxrICCLabInverse(fz)}
+}
+
+// jxrICCLabInverse 反演CIE Lab分段非线性
+// 入参: value Lab的中间分量
+// 返回: float64 相对白点的线性分量
+func jxrICCLabInverse(value float64) float64 {
+	const delta = 6.0 / 29.0
+	if value > delta {
+		return value * value * value
+	}
+	return 3 * delta * delta * (value - 4.0/29.0)
+}
+
+// jxrReadICCFloatTransformTarget 读取ICC多处理元素浮点管线，支持1或3输出通道及多种目标空间
+// 入参: ctx Context, data 完整mpet标签, channels 设备输入数, outputs 输出通道数, target 输出目标空间类别, maximum 工作额度
+// 返回: *jxrICCFloatTransform 已验证模型, error 结构、能力、资源或取消错误
+func jxrReadICCFloatTransformTarget(ctx context.Context, data []byte, channels, outputs int, target uint8, maximum uint64) (*jxrICCFloatTransform, error) {
+	if len(data) < 16 || string(data[:4]) != "mpet" || binary.BigEndian.Uint32(data[4:]) != 0 ||
+		int(binary.BigEndian.Uint16(data[8:])) != channels || int(binary.BigEndian.Uint16(data[10:])) != outputs {
+		return nil, fmt.Errorf("%w: ICC floating-point transform header", ErrInvalid)
+	}
+	p := jxrParser{ctx: ctx, limit: maximum}
+	if err := p.reserve(jxrICCFloatWork); err != nil {
+		return nil, err
+	}
+	count := uint64(binary.BigEndian.Uint32(data[12:]))
+	positions, err := jxrReadICCPositions(&p, data, 16, count)
+	if err != nil {
+		return nil, err
+	}
+	width := channels
+	for index, position := range positions {
+		if index&1023 == 0 {
+			if err := p.check(); err != nil {
+				return nil, err
+			}
+		}
+		element := data[position.start:position.end]
+		switch string(element[:4]) {
+		case "cvst", "matf", "clut", "bACS", "eACS":
+		default:
+			return nil, fmt.Errorf("%w: ICC floating-point element type", ErrUnsupported)
+		}
+		if binary.BigEndian.Uint32(element[4:]) != 0 || int(binary.BigEndian.Uint16(element[8:])) != width || binary.BigEndian.Uint16(element[10:]) == 0 {
+			return nil, fmt.Errorf("%w: ICC floating-point element channels", ErrInvalid)
+		}
+		width = int(binary.BigEndian.Uint16(element[10:]))
+	}
+	if width != outputs {
+		return nil, fmt.Errorf("%w: ICC floating-point output channels", ErrInvalid)
+	}
+	if err := p.reserve(count * 96); err != nil {
+		return nil, err
+	}
+	stages := make([]jxrICCFloatStage, len(positions))
+	width = channels
+	for index, position := range positions {
+		if index&1023 == 0 {
+			if err := p.check(); err != nil {
+				return nil, err
+			}
+		}
+		if position.shared < index {
+			stages[index] = stages[position.shared]
+		} else {
+			stages[index], err = jxrReadICCFloatStage(&p, data[position.start:position.end])
+			if err != nil {
+				return nil, err
+			}
+		}
+		width = max(width, stages[index].outputs)
+	}
+	p.used -= count * 32
+	if err := p.reserve(uint64(width) * 16); err != nil {
+		return nil, err
+	}
+	return &jxrICCFloatTransform{stages: stages, maxWidth: width, outputs: outputs, target: target}, nil
+}
+
+// jxrReadICCPositions 读取位置表，按物理位置验证重叠后恢复逻辑顺序
+// 入参: p 工作预算, data 含位置表及数据的元素, begin 位置表起始字节, count 元素数
+// 返回: []jxrICCPosition 已验证范围, error 格式、资源或取消错误
+func jxrReadICCPositions(p *jxrParser, data []byte, begin int, count uint64) ([]jxrICCPosition, error) {
+	if count == 0 || count > uint64(len(data)-begin)/8 {
+		return nil, fmt.Errorf("%w: ICC element position count", ErrInvalid)
+	}
+	if count > uint64(^uint(0)>>1)/32 {
+		return nil, fmt.Errorf("%w: ICC element position storage", ErrLimit)
+	}
+	if err := p.reserve(count * 32); err != nil {
+		return nil, err
+	}
+	positions := make([]jxrICCPosition, int(count))
+	first := uint64(begin) + 8*count
+	for index := range positions {
+		if index&1023 == 0 {
+			if err := p.check(); err != nil {
+				return nil, err
+			}
+		}
+		record := data[begin+8*index:]
+		start := uint64(binary.BigEndian.Uint32(record))
+		size := uint64(binary.BigEndian.Uint32(record[4:]))
+		if start < first || start%4 != 0 || start > uint64(len(data)) || size < 12 || size > uint64(len(data))-start {
+			return nil, fmt.Errorf("%w: ICC element position", ErrInvalid)
+		}
+		end := int(start + size)
+		if !jxrICCZero(data[end : end+min(int(-size&3), len(data)-end)]) {
+			return nil, fmt.Errorf("%w: ICC element padding", ErrInvalid)
+		}
+		positions[index] = jxrICCPosition{start: int(start), end: end, index: index, shared: index}
+	}
+	slices.SortFunc(positions, func(a, b jxrICCPosition) int {
+		if a.start == b.start {
+			return cmp.Compare(a.index, b.index)
+		}
+		return cmp.Compare(a.start, b.start)
+	})
+	for index := 1; index < len(positions); index++ {
+		if index&1023 == 0 {
+			if err := p.check(); err != nil {
+				return nil, err
+			}
+		}
+		previous, current := positions[index-1], &positions[index]
+		if current.start == previous.start && current.end == previous.end {
+			current.shared = previous.shared
+		} else if current.start < previous.end {
+			return nil, fmt.Errorf("%w: overlapping ICC elements", ErrInvalid)
+		}
+	}
+	slices.SortFunc(positions, func(a, b jxrICCPosition) int { return cmp.Compare(a.index, b.index) })
+	return positions, p.check()
+}
+
+// jxrReadICCFloatStage 校验一个已知浮点元素的字节范围及系数
+// 入参: p 工作预算, data 单个已定位元素
+// 返回: jxrICCFloatStage 已验证元素, error 格式、能力、资源或取消错误
+func jxrReadICCFloatStage(p *jxrParser, data []byte) (jxrICCFloatStage, error) {
+	inputs := int(binary.BigEndian.Uint16(data[8:]))
+	stage := jxrICCFloatStage{kind: string(data[:4]), outputs: int(binary.BigEndian.Uint16(data[10:]))}
+	switch stage.kind {
+	case "cvst":
+		if inputs != stage.outputs {
+			return stage, fmt.Errorf("%w: ICC curve-set channels", ErrInvalid)
+		}
+		curves, err := jxrReadICCSegmentedCurves(p, data, inputs)
+		stage.curves = curves
+		return stage, err
+	case "matf":
+		if uint64(len(data)-12) != 4*uint64(stage.outputs)*uint64(inputs+1) {
+			return stage, fmt.Errorf("%w: ICC floating-point matrix extent", ErrInvalid)
+		}
+		stage.matrix = data[12:]
+		return stage, jxrCheckICCFloat32(p, stage.matrix)
+	case "clut":
+		if inputs > jxrICCMaxGridAxes || len(data) < 28 || !jxrICCZero(data[12+inputs:28]) {
+			return stage, fmt.Errorf("%w: ICC floating-point grid header", ErrInvalid)
+		}
+		grid, err := jxrReadICCGrid(data[28:], data[12:12+inputs], stage.outputs, 4)
+		if err != nil {
+			return stage, err
+		}
+		if len(grid.data) != len(data)-28 {
+			return stage, fmt.Errorf("%w: ICC floating-point grid extent", ErrInvalid)
+		}
+		if err := jxrCheckICCFloat32(p, grid.data); err != nil {
+			return stage, err
+		}
+		if err := p.reserve(256); err != nil {
+			return stage, err
+		}
+		stage.grid = &grid
+	case "bACS", "eACS":
+		if inputs != stage.outputs || len(data) != 16 {
+			return stage, fmt.Errorf("%w: ICC placeholder element", ErrInvalid)
+		}
+	}
+	return stage, nil
+}
+
+// jxrCheckICCFloat32 校验ICC大端单精度浮点字节并拒绝无穷大和NaN
+// 入参: p 取消状态, data 对齐的IEEE二进制32位数值
+// 返回: error 数值编码或取消错误
+func jxrCheckICCFloat32(p *jxrParser, data []byte) error {
+	for at := 0; at < len(data); at += 4 {
+		if at&16383 == 0 {
+			if err := p.check(); err != nil {
+				return err
+			}
+		}
+		bits := binary.BigEndian.Uint32(data[at:]) & 0x7fffffff
+		if bits >= 0x7f800000 {
+			return fmt.Errorf("%w: ICC float32Number", ErrInvalid)
+		}
+	}
+	return nil
+}
+
+// jxrICCFloat32 解释一个已验证的大端ICC浮点数
+// 入参: data 始于浮点数的可用字节
+// 返回: float64 浮点数值
+func jxrICCFloat32(data []byte) float64 {
+	return float64(math.Float32frombits(binary.BigEndian.Uint32(data)))
+}
+
+// jxrReadICCSegmentedCurves 按曲线集的位置表读取各通道，复用共享曲线
+// 入参: p 工作预算, data 完整cvst元素, count 曲线数
+// 返回: []jxrICCSegmentedCurve 已验证曲线, error 格式、能力、资源或取消错误
+func jxrReadICCSegmentedCurves(p *jxrParser, data []byte, count int) ([]jxrICCSegmentedCurve, error) {
+	positions, err := jxrReadICCPositions(p, data, 12, uint64(count))
+	if err != nil {
+		return nil, err
+	}
+	defer func() { p.used -= uint64(count) * 32 }()
+	if err := p.reserve(uint64(count) * 32); err != nil {
+		return nil, err
+	}
+	curves := make([]jxrICCSegmentedCurve, count)
+	for index, position := range positions {
+		if index&1023 == 0 {
+			if err := p.check(); err != nil {
+				return nil, err
+			}
+		}
+		if position.shared < index {
+			curves[index] = curves[position.shared]
+			continue
+		}
+		curves[index], err = jxrReadICCSegmentedCurve(p, data[position.start:position.end])
+		if err != nil {
+			return nil, err
+		}
+	}
+	return curves, nil
+}
+
+// jxrReadICCSegmentedCurve 读取ICC浮点分段曲线的分段定义及隐含采样端点
+// 入参: p 工作预算, data 完整curf数据
+// 返回: jxrICCSegmentedCurve 已验证曲线, error 格式、能力、资源或取消错误
+func jxrReadICCSegmentedCurve(p *jxrParser, data []byte) (jxrICCSegmentedCurve, error) {
+	var curve jxrICCSegmentedCurve
+	if len(data) < 12 || string(data[:4]) != "curf" || binary.BigEndian.Uint32(data[4:]) != 0 || binary.BigEndian.Uint16(data[10:]) != 0 {
+		return curve, fmt.Errorf("%w: ICC segmented curve header", ErrInvalid)
+	}
+	count := int(binary.BigEndian.Uint16(data[8:]))
+	if count == 0 || count > (len(data)-8)/16 {
+		return curve, fmt.Errorf("%w: ICC curve segment count", ErrInvalid)
+	}
+	header := 8 + 4*count
+	if err := jxrCheckICCFloat32(p, data[12:header]); err != nil {
+		return curve, err
+	}
+	if err := p.reserve(uint64(count) * 64); err != nil {
+		return curve, err
+	}
+	segments := make([]jxrICCFloatSegment, count)
+	lower, at := math.Inf(-1), header
+	for index := range segments {
+		upper := math.Inf(1)
+		if index+1 < count {
+			upper = jxrICCFloat32(data[12+4*index:])
+		}
+		if upper < lower {
+			return curve, fmt.Errorf("%w: ICC curve breakpoint order", ErrInvalid)
+		}
+		segment, size, err := jxrReadICCFloatSegment(p, data[at:], lower, upper)
+		if err != nil {
+			return curve, err
+		}
+		if segment.function == jxrICCSampledSegment {
+			if index == 0 || index+1 == count {
+				return curve, fmt.Errorf("%w: ICC curve requires formula at unbounded endpoint", ErrInvalid)
+			}
+			segment.left = segments[index-1].value(lower)
+			if !(math.Abs(segment.left) <= math.MaxFloat32) {
+				return curve, fmt.Errorf("%w: ICC sampled curve boundary value", ErrInvalid)
+			}
+		}
+		segments[index] = segment
+		lower, at = upper, at+size
+	}
+	if at != len(data) {
+		return curve, fmt.Errorf("%w: ICC segmented curve extent", ErrInvalid)
+	}
+	curve.segments = segments
+	return curve, nil
+}
+
+// jxrReadICCFloatSegment 读取一个公式或采样分段及其实际字节数
+// 入参: p 取消状态, data 当前分段起始的字节, lower,upper 分段边界
+// 返回: jxrICCFloatSegment 分段, int 字节数, error 格式、能力或取消错误
+func jxrReadICCFloatSegment(p *jxrParser, data []byte, lower, upper float64) (jxrICCFloatSegment, int, error) {
+	segment := jxrICCFloatSegment{lower: lower, upper: upper}
+	if len(data) < 12 || binary.BigEndian.Uint32(data[4:]) != 0 {
+		return segment, 0, fmt.Errorf("%w: ICC curve segment header", ErrInvalid)
+	}
+	var count uint64
+	switch string(data[:4]) {
+	case "parf":
+		segment.function = binary.BigEndian.Uint16(data[8:])
+		if binary.BigEndian.Uint16(data[10:]) != 0 {
+			return segment, 0, fmt.Errorf("%w: ICC formula segment reserved field", ErrInvalid)
+		}
+		switch segment.function {
+		case 0:
+			count = 4
+		case 1, 2:
+			count = 5
+		default:
+			return segment, 0, fmt.Errorf("%w: ICC formula segment function", ErrUnsupported)
+		}
+	case "samf":
+		segment.function = jxrICCSampledSegment
+		count = uint64(binary.BigEndian.Uint32(data[8:]))
+	default:
+		return segment, 0, fmt.Errorf("%w: ICC curve segment type", ErrUnsupported)
+	}
+	if count == 0 || count > uint64(len(data)-12)/4 {
+		return segment, 0, fmt.Errorf("%w: ICC curve segment extent", ErrInvalid)
+	}
+	size := 12 + 4*int(count)
+	segment.data = data[12:size]
+	return segment, size, jxrCheckICCFloat32(p, segment.data)
+}
+
+// jxrICCFloatPow 安全计算ICC浮点曲线幂函数，避免零负幂与负底数非整数幂产生NaN或无穷大
+// 入参: base 底数, exp 指数, symmetric 负底数遇正非整数指数时是否按奇函数对称延拓
+// 返回: float64 有限或待钳位的幂函数结果
+func jxrICCFloatPow(base, exp float64, symmetric bool) float64 {
+	switch {
+	case exp == 0:
+		return 1
+	case base == 0:
+		if exp < 0 {
+			return math.MaxFloat32
+		}
+		return 0
+	case base > 0 || math.Trunc(exp) == exp:
+		return math.Pow(base, exp)
+	case symmetric && exp > 0:
+		return -math.Pow(-base, exp)
+	default:
+		return 0
+	}
+}
+
+// jxrICCFloatClamp 将浮点中间结果安全钳位到ICC单精度有限范围，消除NaN与无穷大
+// 入参: value 待保护的浮点值
+// 返回: float64 有限单精度范围内的数值
+func jxrICCFloatClamp(value float64) float64 {
+	if math.IsNaN(value) {
+		return 0
+	}
+	if value > math.MaxFloat32 {
+		return math.MaxFloat32
+	}
+	if value < -math.MaxFloat32 {
+		return -math.MaxFloat32
+	}
+	return value
+}
+
+// jxrReadICCStages 读取mAB的四种合法元素组合，支持1或3输出通道
+// 入参: data 完整mAB标签, channels 源设备分量数, outputs 输出通道数, target 输出目标空间类别
+// 返回: *jxrICCLUT 已校验模型, error 标签格式或曲线能力错误
+func jxrReadICCStages(data []byte, channels, outputs int, target uint8) (*jxrICCLUT, error) {
+	if len(data) < 32 || binary.BigEndian.Uint16(data[10:]) != 0 {
+		return nil, fmt.Errorf("%w: ICC multi-stage lookup header", ErrInvalid)
+	}
+	var offsets [5]int
+	for index := range offsets {
+		offset := binary.BigEndian.Uint32(data[12+4*index:])
+		if offset != 0 && (offset < 32 || offset%4 != 0 || uint64(offset) >= uint64(len(data))) {
+			return nil, fmt.Errorf("%w: ICC lookup element offset", ErrInvalid)
+		}
+		offsets[index] = int(offset)
+	}
+	b, matrix, m, clut, a := offsets[0], offsets[1], offsets[2], offsets[3], offsets[4]
+	if b == 0 || (m == 0) != (matrix == 0) || (clut == 0) != (a == 0) || clut == 0 && channels != outputs || matrix != 0 && outputs != 3 {
+		return nil, fmt.Errorf("%w: ICC lookup element combination", ErrInvalid)
+	}
+	stages := &jxrICCStages{affine: matrix != 0}
+	layout := jxrICCStageLayout{data: data}
+	if err := layout.readCurves(b, stages.b[:outputs]); err != nil {
+		return nil, err
+	}
+	if matrix != 0 {
+		if _, err := layout.add(matrix, 48, false); err != nil {
+			return nil, err
+		}
+		for index := range stages.matrix {
+			stages.matrix[index] = jxrICCFixed(data[matrix+4*index:])
+		}
+		if err := layout.readCurves(m, stages.m[:]); err != nil {
+			return nil, err
+		}
+	}
+	lut := &jxrICCLUT{stages: stages, outputs: outputs, target: target}
+	if clut != 0 {
+		table := data[clut:]
+		if len(table) < 20 || table[16] < 1 || table[16] > 2 || !jxrICCZero(table[channels:16]) || !jxrICCZero(table[17:20]) {
+			return nil, fmt.Errorf("%w: ICC multi-stage grid header", ErrInvalid)
+		}
+		grid, err := jxrReadICCGrid(table[20:], table[:channels], outputs, int(table[16]))
+		if err != nil {
+			return nil, err
+		}
+		if _, err := layout.add(clut, 20+len(grid.data), false); err != nil {
+			return nil, err
+		}
+		if err := layout.readCurves(a, stages.a[:channels]); err != nil {
+			return nil, err
+		}
+		lut.grid = grid
+	}
+	return lut, nil
+}
+
+// jxrICCZero 判断保留字段或对齐填充是否全部为零
+// 入参: data 已限定字节
+// 返回: bool 是否为零
+func jxrICCZero(data []byte) bool {
+	for _, value := range data {
+		if value != 0 {
+			return false
+		}
+	}
+	return true
+}
+
 // convertRowNRGBA8 使用零误差预乘列矩阵或解耦表将整行八位无符号RGB批量转换为八位非预乘NRGBA字节
 // 入参: r0, g0, b0 源三通道行切片, a0 可选八位透明度行切片, step 像素步长, width 行宽, dst 目标八位RGBA字节切片
 // 返回: bool 是否已由八位矩阵曲线快路径完成转换
@@ -707,101 +1857,6 @@ func (transform *jxrICCTransform) convertRowLinear(r0, g0, b0, a0 []uint16, step
 // 返回: bool 为单位区间恒等曲线时为真
 func (curve *jxrICCCurve) isIdentity() bool {
 	return len(curve.table) == 0 && curve.function == 0 && curve.params[0] == 1
-}
-
-// jxrEvalICCTableChunk 对整块双精度浮点缓冲执行传统单通道ICC查找表线性插值
-// 入参: table 依次排列的单通道表, channel 表索引, entries 每表样本数, precision 每样本字节数, buf 待原地变换的分量切片, n 元素数量, needClamp 是否需要NaN保护与单位区间裁剪
-func jxrEvalICCTableChunk(table []byte, channel, entries, precision int, buf []float64, n int, needClamp bool) {
-	last := entries - 1
-	lastF := float64(last)
-	if precision == 1 {
-		base := channel * entries
-		tab := table[base : base+entries]
-		_ = tab[last]
-		if !needClamp {
-			for i := range n {
-				pos := float64(buf[i] * lastF)
-				low := int(pos)
-				hi := low + 1
-				if hi > last {
-					hi = last
-				}
-				a := jxrByteToFloat64[tab[low]]
-				b := jxrByteToFloat64[tab[hi]]
-				buf[i] = a + float64((b-a)*(pos-float64(low)))
-			}
-			return
-		}
-		for i := range n {
-			v := buf[i]
-			if math.IsNaN(v) || v < 0 {
-				v = 0
-			} else if v > 1 {
-				v = 1
-			}
-			pos := float64(v * lastF)
-			low := int(pos)
-			hi := low + 1
-			if hi > last {
-				hi = last
-			}
-			a := jxrByteToFloat64[tab[low]]
-			b := jxrByteToFloat64[tab[hi]]
-			buf[i] = a + float64((b-a)*(pos-float64(low)))
-		}
-		return
-	}
-	base := channel * entries * 2
-	tab := table[base : base+entries*2]
-	_ = tab[entries*2-1]
-	if !needClamp {
-		for i := range n {
-			pos := float64(buf[i] * lastF)
-			low := int(pos)
-			hi := low + 1
-			if hi > last {
-				hi = last
-			}
-			a := float64(binary.BigEndian.Uint16(tab[low*2:])) / 65535
-			b := float64(binary.BigEndian.Uint16(tab[hi*2:])) / 65535
-			buf[i] = a + float64((b-a)*(pos-float64(low)))
-		}
-		return
-	}
-	for i := range n {
-		v := buf[i]
-		if math.IsNaN(v) || v < 0 {
-			v = 0
-		} else if v > 1 {
-			v = 1
-		}
-		pos := float64(v * lastF)
-		low := int(pos)
-		hi := low + 1
-		if hi > last {
-			hi = last
-		}
-		a := float64(binary.BigEndian.Uint16(tab[low*2:])) / 65535
-		b := float64(binary.BigEndian.Uint16(tab[hi*2:])) / 65535
-		buf[i] = a + float64((b-a)*(pos-float64(low)))
-	}
-}
-
-// jxrEvalICCCurveChunk 对整块双精度缓冲原地应用ICC单通道曲线求值，恒等且无需裁剪时直接跳过
-// 入参: curve ICC单通道曲线指针, buf 待原地变换的分量切片, n 元素数量, needClamp 是否可能越界需要裁剪
-func jxrEvalICCCurveChunk(curve *jxrICCCurve, buf []float64, n int, needClamp bool) {
-	if curve.isIdentity() {
-		if !needClamp {
-			return
-		}
-		for i := range n {
-			buf[i] = colorClamp(buf[i])
-		}
-		return
-	}
-	for i := range n {
-		buf[i] = curve.value(buf[i])
-	}
 }
 
 // canFastCLUTRow 判断ICC转换是否支持三维或四维整数CLUT的SIMD整行批处理
@@ -1058,147 +2113,6 @@ func (transform *jxrICCTransform) evalRowCLUTChunk(c0, c1, c2, c3 []uint16, step
 	transform.finishCLUTChunk(out0[:n], out1[:n], out2[:n], n)
 }
 
-// jxrPackICCChunkNRGBA8 将一段已变换的线性scRGB或直出sRGB浮点三通道与可选透明度打包为八位NRGBA字节
-// 入参: out0, out1, out2 三通道浮点切片, a0 可选透明度源切片, step 透明度像素步长, n 元素数量, directOutput 是否直出sRGB值, is8 透明度是否八位无符号, dst 目标八位RGBA切片
-func jxrPackICCChunkNRGBA8(out0, out1, out2 []float64, a0 []uint16, step, n int, directOutput, is8 bool, dst []byte) {
-	if directOutput {
-		if a0 == nil {
-			for i := range n {
-				di := i * 4
-				dst[di], dst[di+1], dst[di+2], dst[di+3] = displayByte(out0[i]), displayByte(out1[i]), displayByte(out2[i]), 0xff
-			}
-			return
-		}
-		if is8 {
-			for i, si := 0, 0; i < n; i, si = i+1, si+step {
-				di := i * 4
-				dst[di], dst[di+1], dst[di+2], dst[di+3] = displayByte(out0[i]), displayByte(out1[i]), displayByte(out2[i]), byte(a0[si])
-			}
-			return
-		}
-		for i, si := 0, 0; i < n; i, si = i+1, si+step {
-			di := i * 4
-			dst[di], dst[di+1], dst[di+2], dst[di+3] = displayByte(out0[i]), displayByte(out1[i]), displayByte(out2[i]), displayByte(float64(a0[si])/65535.0)
-		}
-		return
-	}
-	if a0 == nil {
-		for i := range n {
-			di := i * 4
-			dst[di], dst[di+1], dst[di+2], dst[di+3] = srgbEncodeLinear8(out0[i]), srgbEncodeLinear8(out1[i]), srgbEncodeLinear8(out2[i]), 0xff
-		}
-		return
-	}
-	if is8 {
-		for i, si := 0, 0; i < n; i, si = i+1, si+step {
-			di := i * 4
-			dst[di], dst[di+1], dst[di+2], dst[di+3] = srgbEncodeLinear8(out0[i]), srgbEncodeLinear8(out1[i]), srgbEncodeLinear8(out2[i]), byte(a0[si])
-		}
-		return
-	}
-	for i, si := 0, 0; i < n; i, si = i+1, si+step {
-		di := i * 4
-		dst[di], dst[di+1], dst[di+2], dst[di+3] = srgbEncodeLinear8(out0[i]), srgbEncodeLinear8(out1[i]), srgbEncodeLinear8(out2[i]), displayByte(float64(a0[si])/65535.0)
-	}
-}
-
-// jxrPackICCChunkNRGBA64 将一段已变换的线性scRGB或直出sRGB浮点三通道与可选透明度打包为大端十六位NRGBA64字节
-// 入参: out0, out1, out2 三通道浮点切片, a0 可选透明度源切片, step 透明度像素步长, n 元素数量, directOutput 是否直出sRGB值, is8 透明度是否八位无符号, dst 目标大端十六位RGBA切片
-func jxrPackICCChunkNRGBA64(out0, out1, out2 []float64, a0 []uint16, step, n int, directOutput, is8 bool, dst []byte) {
-	if directOutput {
-		if a0 == nil {
-			for i := range n {
-				rv, gv, bv := uint64(displayWord(out0[i])), uint64(displayWord(out1[i])), uint64(displayWord(out2[i]))
-				binary.BigEndian.PutUint64(dst[i*8:], rv<<48|gv<<32|bv<<16|0xffff)
-			}
-			return
-		}
-		if is8 {
-			for i, si := 0, 0; i < n; i, si = i+1, si+step {
-				rv, gv, bv, av := uint64(displayWord(out0[i])), uint64(displayWord(out1[i])), uint64(displayWord(out2[i])), uint64(byte(a0[si]))*0x0101
-				binary.BigEndian.PutUint64(dst[i*8:], rv<<48|gv<<32|bv<<16|av)
-			}
-			return
-		}
-		for i, si := 0, 0; i < n; i, si = i+1, si+step {
-			rv, gv, bv, av := uint64(displayWord(out0[i])), uint64(displayWord(out1[i])), uint64(displayWord(out2[i])), uint64(a0[si])
-			binary.BigEndian.PutUint64(dst[i*8:], rv<<48|gv<<32|bv<<16|av)
-		}
-		return
-	}
-	if a0 == nil {
-		for i := range n {
-			rv, gv, bv := uint64(displayLinearWord(out0[i])), uint64(displayLinearWord(out1[i])), uint64(displayLinearWord(out2[i]))
-			binary.BigEndian.PutUint64(dst[i*8:], rv<<48|gv<<32|bv<<16|0xffff)
-		}
-		return
-	}
-	if is8 {
-		for i, si := 0, 0; i < n; i, si = i+1, si+step {
-			rv, gv, bv, av := uint64(displayLinearWord(out0[i])), uint64(displayLinearWord(out1[i])), uint64(displayLinearWord(out2[i])), uint64(byte(a0[si]))*0x0101
-			binary.BigEndian.PutUint64(dst[i*8:], rv<<48|gv<<32|bv<<16|av)
-		}
-		return
-	}
-	for i, si := 0, 0; i < n; i, si = i+1, si+step {
-		rv, gv, bv, av := uint64(displayLinearWord(out0[i])), uint64(displayLinearWord(out1[i])), uint64(displayLinearWord(out2[i])), uint64(a0[si])
-		binary.BigEndian.PutUint64(dst[i*8:], rv<<48|gv<<32|bv<<16|av)
-	}
-}
-
-// jxrPackICCChunkLinear 将一段已变换的线性scRGB或直出sRGB浮点三通道与可选透明度写入线性scRGB浮点目标切片
-// 入参: out0, out1, out2 三通道浮点切片, a0 可选透明度源切片, step 透明度像素步长, n 元素数量, directOutput 是否直出sRGB值, is8 透明度是否八位无符号, dst 目标线性浮点切片
-func jxrPackICCChunkLinear(out0, out1, out2 []float64, a0 []uint16, step, n int, directOutput, is8 bool, dst []float64) {
-	if directOutput {
-		if a0 == nil {
-			for i := range n {
-				di := i * 4
-				dst[di] = jxrCICPInverseTransfer(out0[i], 13, true)
-				dst[di+1] = jxrCICPInverseTransfer(out1[i], 13, true)
-				dst[di+2] = jxrCICPInverseTransfer(out2[i], 13, true)
-				dst[di+3] = 1
-			}
-			return
-		}
-		if is8 {
-			for i, si := 0, 0; i < n; i, si = i+1, si+step {
-				di := i * 4
-				dst[di] = jxrCICPInverseTransfer(out0[i], 13, true)
-				dst[di+1] = jxrCICPInverseTransfer(out1[i], 13, true)
-				dst[di+2] = jxrCICPInverseTransfer(out2[i], 13, true)
-				dst[di+3] = jxrByteToFloat64[byte(a0[si])]
-			}
-			return
-		}
-		for i, si := 0, 0; i < n; i, si = i+1, si+step {
-			di := i * 4
-			dst[di] = jxrCICPInverseTransfer(out0[i], 13, true)
-			dst[di+1] = jxrCICPInverseTransfer(out1[i], 13, true)
-			dst[di+2] = jxrCICPInverseTransfer(out2[i], 13, true)
-			dst[di+3] = float64(a0[si]) / 65535.0
-		}
-		return
-	}
-	if a0 == nil {
-		for i := range n {
-			di := i * 4
-			dst[di], dst[di+1], dst[di+2], dst[di+3] = out0[i], out1[i], out2[i], 1
-		}
-		return
-	}
-	if is8 {
-		for i, si := 0, 0; i < n; i, si = i+1, si+step {
-			di := i * 4
-			dst[di], dst[di+1], dst[di+2], dst[di+3] = out0[i], out1[i], out2[i], jxrByteToFloat64[byte(a0[si])]
-		}
-		return
-	}
-	for i, si := 0, 0; i < n; i, si = i+1, si+step {
-		di := i * 4
-		dst[di], dst[di+1], dst[di+2], dst[di+3] = out0[i], out1[i], out2[i], float64(a0[si])/65535.0
-	}
-}
-
 // convertRowCLUTNRGBA8 使用三维或四维CLUT SIMD核将满采样八位或十六位源单行批量转换为八位非预乘NRGBA字节
 // 入参: c0, c1, c2, c3 源三通道或四通道行切片, a0 可选透明度行切片, step 像素步长, width 行宽, is8 是否八位无符号源, dst 目标八位RGBA字节切片
 // 返回: bool 是否已由CLUT行批处理路径完成转换
@@ -1450,227 +2364,6 @@ func (transform *jxrICCTransform) convertRowMatrix16Linear(r0, g0, b0, a0 []uint
 	return true
 }
 
-// jxrICCTargetSpec 按配置类与PCS签名确定输出通道数和目标空间类别
-// 入参: class 配置类签名, pcs 目标连接空间签名
-// 返回: int 输出通道数, uint8 目标空间类别, bool 组合是否受支持
-func jxrICCTargetSpec(class, pcs string) (int, uint8, bool) {
-	switch pcs {
-	case "XYZ ":
-		return 3, jxrICCTargetXYZ, true
-	case "Lab ":
-		return 3, jxrICCTargetLab, true
-	case "RGB ":
-		if class == "link" {
-			return 3, jxrICCTargetRGB, true
-		}
-	case "GRAY":
-		if class == "link" {
-			return 1, jxrICCTargetGray, true
-		}
-	}
-	return 0, 0, false
-}
-
-// jxrICCScaleMatrix 按列缩放三阶输出矩阵，等价于矩阵右乘对角白点缩放阵
-// 入参: matrix 基础三阶输出矩阵, scale 三通道白点比例因子
-// 返回: [3][3]float64 缩放后的三阶矩阵
-func jxrICCScaleMatrix(matrix [3][3]float64, scale [3]float64) [3][3]float64 {
-	var result [3][3]float64
-	for row := range 3 {
-		for col := range 3 {
-			result[row][col] = matrix[row][col] * scale[col]
-		}
-	}
-	return result
-}
-
-// jxrICCIntentTags 按ICC.1规范返回渲染意图对应的D2B与A2B标签签名及回退标签
-// 入参: intent 已校验的渲染意图
-// 返回: uint32 D2B标签, uint32 首选A2B标签, uint32 回退A2B标签，无需回退时为零
-func jxrICCIntentTags(intent RenderingIntent) (uint32, uint32, uint32) {
-	switch intent {
-	case IntentPerceptual:
-		return 0x44324230, 0x41324230, 0
-	case IntentSaturation:
-		return 0x44324232, 0x41324232, 0x41324230
-	default:
-		return 0x44324231, 0x41324231, 0x41324230
-	}
-}
-
-// jxrICCColorants 读取三个PCS XYZ色度矩阵列
-// 入参: profile ICC配置字节, tags 已排序标签目录
-// 返回: [3][3]float64 RGB到PCS XYZ矩阵, error 标签或数值错误
-func jxrICCColorants(profile []byte, tags []jxrICCTag) ([3][3]float64, error) {
-	var colorants [3][3]float64
-	for col, id := range [...]uint32{0x7258595a, 0x6758595a, 0x6258595a} {
-		value, err := jxrICCXYZ(jxrICCData(profile, tags, id))
-		if err != nil {
-			return [3][3]float64{}, err
-		}
-		colorants[col] = value
-	}
-	return colorants, nil
-}
-
-// jxrICCProfileView 校验ICC头并将读取范围限制在配置声明的大小内
-// 入参: profile 原始ICC配置字节
-// 返回: []byte 有效ICC配置切片, error 头部、长度或版本错误
-func jxrICCProfileView(profile []byte) ([]byte, error) {
-	if len(profile) < 132 || string(profile[36:40]) != "acsp" {
-		return nil, fmt.Errorf("%w: ICC profile header", ErrInvalid)
-	}
-	size := uint64(binary.BigEndian.Uint32(profile))
-	if size < 132 || size > uint64(len(profile)) {
-		return nil, fmt.Errorf("%w: ICC profile size", ErrInvalid)
-	}
-	if profile[8] != 2 && profile[8] != 4 {
-		return nil, fmt.Errorf("%w: ICC profile version", ErrUnsupported)
-	}
-	return profile[:size], nil
-}
-
-// jxrICCDeviceChannels 核对已知设备通道顺序及ICC xCLR的声明数量
-// 入参: device ICC设备色彩签名, info 原生分量描述
-// 返回: int 匹配的通道数，零表示无可用解释
-func jxrICCDeviceChannels(device string, info Info) int {
-	count := 0
-	switch device {
-	case "GRAY":
-		if info.ColorSpace == ColorGray || info.ColorSpace == ColorMultiChannel {
-			count = 1
-		}
-	case "RGB ":
-		if info.ColorSpace == ColorRGB || info.ColorSpace == ColorYCC || info.ColorSpace == ColorMultiChannel {
-			count = 3
-		}
-	case "YCbr":
-		if info.ColorSpace == ColorYCC || info.ColorSpace == ColorMultiChannel {
-			count = 3
-		}
-	case "XYZ ", "Lab ":
-		if info.ColorSpace == ColorRGB || info.ColorSpace == ColorMultiChannel {
-			count = 3
-		}
-	case "CMYK":
-		if info.ColorSpace == ColorCMYK || info.ColorSpace == ColorCMYKDirect || info.ColorSpace == ColorMultiChannel {
-			count = 4
-		}
-	default:
-		if info.ColorSpace == ColorMultiChannel && device[1:] == "CLR" {
-			switch prefix := device[0]; {
-			case prefix >= '2' && prefix <= '9':
-				count = int(prefix - '0')
-			case prefix >= 'A' && prefix <= 'F':
-				count = int(prefix - 'A' + 10)
-			}
-		}
-	}
-	if count != info.Channels {
-		return 0
-	}
-	return count
-}
-
-// jxrReadICCDirectory 校验标签边界与重叠，允许多个签名引用同一完整标签
-// 入参: ctx 已规范化Context, profile 已限定的ICC范围, maximum 工作额度
-// 返回: []jxrICCTag 按签名排序的目录, error 格式、资源或取消错误
-func jxrReadICCDirectory(ctx context.Context, profile []byte, maximum uint64) ([]jxrICCTag, error) {
-	count := uint64(binary.BigEndian.Uint32(profile[128:]))
-	size := uint64(len(profile))
-	if count > (size-132)/12 {
-		return nil, fmt.Errorf("%w: ICC tag count", ErrInvalid)
-	}
-	if maximum < jxrICCDisplayWork || count > (maximum-jxrICCDisplayWork)/16 || count > uint64(^uint(0)>>1)/16 {
-		return nil, fmt.Errorf("%w: ICC tag directory storage", ErrLimit)
-	}
-	first := 132 + 12*count
-	tags := make([]jxrICCTag, int(count))
-	for i := range tags {
-		if i&1023 == 0 {
-			if err := ctx.Err(); err != nil {
-				return nil, err
-			}
-		}
-		at := 132 + i*12
-		tag := jxrICCTag{binary.BigEndian.Uint32(profile[at:]), binary.BigEndian.Uint32(profile[at+4:]), binary.BigEndian.Uint32(profile[at+8:])}
-		start, length := uint64(tag.start), uint64(tag.length)
-		if start%4 != 0 || start < first || start > size || length < 8 || length > size-start {
-			return nil, fmt.Errorf("%w: ICC tag extent", ErrInvalid)
-		}
-		tags[i] = tag
-	}
-	slices.SortFunc(tags, func(a, b jxrICCTag) int {
-		return cmp.Compare(a.start, b.start)
-	})
-	for i := 1; i < len(tags); i++ {
-		if i&1023 == 0 {
-			if err := ctx.Err(); err != nil {
-				return nil, err
-			}
-		}
-		a, b := tags[i-1], tags[i]
-		if a.start == b.start && a.length == b.length {
-			continue
-		}
-		if uint64(a.start)+uint64(a.length) > uint64(b.start) {
-			return nil, fmt.Errorf("%w: overlapping ICC tags", ErrInvalid)
-		}
-	}
-	slices.SortFunc(tags, func(a, b jxrICCTag) int {
-		return cmp.Compare(a.signature, b.signature)
-	})
-	for i := 1; i < len(tags); i++ {
-		if tags[i-1].signature == tags[i].signature {
-			return nil, fmt.Errorf("%w: duplicate ICC tag", ErrInvalid)
-		}
-	}
-	return tags, ctx.Err()
-}
-
-// jxrICCData 查找已验证的指定标签，切片引用原始配置
-// 入参: profile ICC数据, tags 已排序目录, signature 标签签名
-// 返回: []byte 原始标签，缺省时为nil
-func jxrICCData(profile []byte, tags []jxrICCTag, signature uint32) []byte {
-	index, found := slices.BinarySearchFunc(tags, signature, func(tag jxrICCTag, value uint32) int {
-		return cmp.Compare(tag.signature, value)
-	})
-	if !found {
-		return nil
-	}
-	tag := tags[index]
-	return profile[tag.start : uint64(tag.start)+uint64(tag.length)]
-}
-
-// jxrICCXYZ 读取一个ICC XYZType三刺激值
-// 入参: data 单一XYZ标签
-// 返回: [3]float64 有符号定点XYZ, error 标签格式错误
-func jxrICCXYZ(data []byte) ([3]float64, error) {
-	var xyz [3]float64
-	if len(data) != 20 || string(data[:4]) != "XYZ " || binary.BigEndian.Uint32(data[4:]) != 0 {
-		return xyz, fmt.Errorf("%w: ICC XYZ tag", ErrInvalid)
-	}
-	for i := range xyz {
-		xyz[i] = jxrICCFixed(data[8+4*i:])
-	}
-	return xyz, nil
-}
-
-// jxrICCMulMatrix 将左乘输出矩阵与按列存放的源色度矩阵相乘
-// 入参: left 左乘三阶输出矩阵, columns 源配置的D50 PCS色度列
-// 返回: [3][3]float64 合并后的三阶线性转换矩阵
-func jxrICCMulMatrix(left, columns [3][3]float64) [3][3]float64 {
-	var result [3][3]float64
-	for row := range 3 {
-		for col := range 3 {
-			for k := range 3 {
-				result[row][col] += left[row][k] * columns[col][k]
-			}
-		}
-	}
-	return result
-}
-
 // evalOutput 执行可选YCC预处理与ICC核心模型，返回PCS或设备链接目标三通道
 // 入参: ctx Context, values 已解除预乘的源通道
 // 返回: [3]float64 管线输出三通道, error 数值或取消错误
@@ -1779,33 +2472,6 @@ func (transform *jxrICCTransform) color(ctx context.Context, values []float64) (
 	return displayLinear(red), displayLinear(green), displayLinear(blue), nil
 }
 
-// jxrBasicRasterDisplay 选择原有的基本显示解释，并对无元数据YCC采用T.832默认sYCC策略
-// 入参: info 原生元数据, peakNits 可选HDR峰值亮度，零值采用标准标称峰值
-// 返回: jxrDisplayMapping 基本显示转换, error 颜色能力错误
-func jxrBasicRasterDisplay(info Info, peakNits float64) (jxrDisplayMapping, error) {
-	if len(info.ICCProfile) != 0 {
-		return jxrDisplayMapping{}, fmt.Errorf("%w: display color interpretation", ErrUnsupported)
-	}
-	if info.ColorEncoding == nil && info.ColorHint != ColorHintUnspecified && info.ColorSpace == ColorYCC {
-		if mapping, supported := jxrCICPDisplay(info, ColorEncoding{Primaries: 1, Transfer: 13, Matrix: 5, FullRange: true}, peakNits); supported {
-			return mapping, nil
-		}
-		return jxrDisplayMapping{}, fmt.Errorf("%w: display color interpretation", ErrUnsupported)
-	}
-	return jxrDisplayColorEncoding(info, peakNits)
-}
-
-// jxrManagedRasterDisplay 启用支持的ICC模型，缺少ICC时沿用基本显示策略
-// 入参: ctx 已规范化Context, info 原生元数据, maximum 色彩转换工作额度, peakNits 可选HDR峰值亮度, intent ICC渲染意图
-// 返回: jxrDisplayMapping 显示转换, error 颜色、格式、资源或取消错误
-func jxrManagedRasterDisplay(ctx context.Context, info Info, maximum uint64, peakNits float64, intent RenderingIntent) (jxrDisplayMapping, error) {
-	if len(info.ICCProfile) == 0 {
-		return jxrBasicRasterDisplay(info, peakNits)
-	}
-	icc, err := jxrReadICCTransform(ctx, info.ICCProfile, info, maximum, intent)
-	return jxrDisplayMapping{icc: icc}, err
-}
-
 // color 在输入设备域解除预乘，再应用ICC或已有基本显示策略
 // 入参: ctx Context, info 原生描述, samples 可复用颜色工作值, alpha 原透明度
 // 返回: float64 非预乘红、绿、蓝sRGB值, error 数值或取消错误
@@ -1899,16 +2565,6 @@ func (mapping *jxrDisplayMapping) colorBytes(ctx context.Context, info Info, sam
 	return displayLinearByte(red), displayLinearByte(green), displayLinearByte(blue), nil
 }
 
-// jxrICCCurveSame 判断两条ICC色调曲线是否具有完全相同的定义，用于多通道共享预建查找表
-// 入参: a, b 待比较曲线指针
-// 返回: bool 定义完全一致时为真
-func jxrICCCurveSame(a, b *jxrICCCurve) bool {
-	if a.function != b.function || a.params != b.params || a.threshold != b.threshold || len(a.table) != len(b.table) {
-		return false
-	}
-	return len(a.table) == 0 || &a.table[0] == &b.table[0]
-}
-
 // buildLUT 在预算允许时为八位、十二位或十六位无符号输入预建一维精确浮点查找表，恒等曲线或预算不足时跳过
 // 入参: precision 无符号输入位深, available 当前剩余可用字节预算
 // 返回: uint64 实际占用的查找表字节数
@@ -1932,68 +2588,6 @@ func (curve *jxrICCCurve) buildLUT(precision uint8, available uint64) uint64 {
 	curve.lut = lut
 	curve.lutScale = scale
 	return need
-}
-
-// jxrICCCurveSize 确定独立或嵌入曲线的有效字节长度
-// 入参: data 曲线起始位置的可用字节
-// 返回: int 曲线长度, error 格式或函数能力错误
-func jxrICCCurveSize(data []byte) (int, error) {
-	if len(data) < 12 || binary.BigEndian.Uint32(data[4:]) != 0 {
-		return 0, fmt.Errorf("%w: ICC tone curve header", ErrInvalid)
-	}
-	var size uint64
-	switch string(data[:4]) {
-	case "curv":
-		size = 12 + 2*uint64(binary.BigEndian.Uint32(data[8:]))
-	case "para":
-		function := binary.BigEndian.Uint16(data[8:])
-		if binary.BigEndian.Uint16(data[10:]) != 0 {
-			return 0, fmt.Errorf("%w: ICC parametric curve reserved field", ErrInvalid)
-		}
-		if function > 4 {
-			return 0, fmt.Errorf("%w: ICC parametric curve function", ErrUnsupported)
-		}
-		size = uint64(12 + 4*[...]int{1, 3, 4, 5, 7}[function])
-	default:
-		return 0, fmt.Errorf("%w: ICC tone curve type", ErrUnsupported)
-	}
-	if size > uint64(len(data)) {
-		return 0, fmt.Errorf("%w: ICC tone curve extent", ErrInvalid)
-	}
-	return int(size), nil
-}
-
-// jxrReadICCCurve 读取ICC的curveType及parametricCurveType函数0至4
-// 入参: data 指定曲线的完整标签
-// 返回: jxrICCCurve 已校验曲线, error 格式或函数能力错误
-func jxrReadICCCurve(data []byte) (jxrICCCurve, error) {
-	var curve jxrICCCurve
-	size, err := jxrICCCurveSize(data)
-	if err != nil {
-		return curve, err
-	}
-	if pad := len(data) - size; pad > (-size&3) || !jxrICCZero(data[size:]) {
-		return curve, fmt.Errorf("%w: ICC tone curve extent", ErrInvalid)
-	}
-	if string(data[:4]) == "curv" {
-		curve.params[0] = 1
-		switch {
-		case size == 14:
-			curve.params[0] = float64(binary.BigEndian.Uint16(data[12:])) / 256
-		case size == 16 && binary.BigEndian.Uint16(data[12:]) == 0 && binary.BigEndian.Uint16(data[14:]) == 65535:
-		case size > 14:
-			curve.table = data[12:size]
-		}
-		return curve, nil
-	}
-	curve.function = binary.BigEndian.Uint16(data[8:])
-	for i := range (size - 12) / 4 {
-		curve.params[i] = jxrICCFixed(data[12+4*i:])
-	}
-	if err := curve.checkDomain(); err != nil {
-		return jxrICCCurve{}, err
-	}
-	return curve, nil
 }
 
 // checkDomain 验证参数化曲线幂函数在实际输入区间中有定义
@@ -2084,19 +2678,6 @@ func (curve *jxrICCCurve) eval(input float64, extended bool) float64 {
 	return y
 }
 
-// jxrICCPowPositive 安全计算参数化曲线非负底数幂函数，防止负底数或零底数负幂产生非有限值
-// 入参: base 幂函数底数, exponent 指数
-// 返回: float64 有限幂值
-func jxrICCPowPositive(base, exponent float64) float64 {
-	if exponent == 0 {
-		return 1
-	}
-	if base <= 0 {
-		return 0
-	}
-	return math.Pow(base, exponent)
-}
-
 // value 按已校验的ICC函数、预建无符号查找表或一维查表解释归一化设备值
 // 入参: input 已解除预乘的设备分量
 // 返回: float64 裁剪到单位区间的曲线结果
@@ -2145,112 +2726,6 @@ func (curve *jxrICCCurve) value(input float64) float64 {
 		y += p[5]
 	}
 	return colorClamp(y)
-}
-
-// jxrICCFixed 将ICC的s15Fixed16字段转为浮点值
-// 入参: data 起始于字段的大端字节
-// 返回: float64 有符号数值
-func jxrICCFixed(data []byte) float64 {
-	return float64(int32(binary.BigEndian.Uint32(data))) / 65536
-}
-
-// jxrReadICCLUTTarget 读取ICC整数查表模型，支持1或3输出通道、目标空间类别及XYZ输入矩阵
-// 入参: data 完整标签, channels 源设备通道数, outputs 输出通道数, target 输出目标空间类别, xyzInput 输入空间是否为XYZ, maximum 查表工作额度
-// 返回: *jxrICCLUT 已验证查表, error 格式、能力或额度错误
-func jxrReadICCLUTTarget(data []byte, channels, outputs int, target uint8, xyzInput bool, maximum uint64) (*jxrICCLUT, error) {
-	if len(data) < 12 || binary.BigEndian.Uint32(data[4:]) != 0 || int(data[8]) != channels || int(data[9]) != outputs {
-		return nil, fmt.Errorf("%w: ICC lookup header or channels", ErrInvalid)
-	}
-	switch string(data[:4]) {
-	case "mAB ":
-		if maximum < jxrICCMultiLUTWork {
-			return nil, fmt.Errorf("%w: ICC multi-stage lookup storage", ErrLimit)
-		}
-		return jxrReadICCStages(data, channels, outputs, target)
-	case "mft1", "mft2":
-	default:
-		return nil, fmt.Errorf("%w: ICC lookup type", ErrUnsupported)
-	}
-	if maximum < jxrICCLUTWork {
-		return nil, fmt.Errorf("%w: ICC lookup storage", ErrLimit)
-	}
-	return jxrReadICCLegacyLUT(data, channels, outputs, target, xyzInput)
-}
-
-// jxrReadICCLegacyLUT 校验传统输入表、网格和输出表的精度及精确字节范围
-// 入参: data 完整传统标签, channels 源设备通道数, outputs 输出通道数, target 输出目标空间类别, xyzInput 输入空间是否为XYZ
-// 返回: *jxrICCLUT 已验证查表, error 格式错误
-func jxrReadICCLegacyLUT(data []byte, channels, outputs int, target uint8, xyzInput bool) (*jxrICCLUT, error) {
-	header, precision, inputs, outEntries := 48, 1, 256, 256
-	if string(data[:4]) == "mft2" {
-		header, precision = 52, 2
-		if len(data) < header {
-			return nil, fmt.Errorf("%w: ICC 16-bit lookup header", ErrInvalid)
-		}
-		inputs = int(binary.BigEndian.Uint16(data[48:]))
-		outEntries = int(binary.BigEndian.Uint16(data[50:]))
-	}
-	if len(data) < header || data[11] != 0 || inputs < 2 || inputs > 4096 || outEntries < 2 || outEntries > 4096 {
-		return nil, fmt.Errorf("%w: ICC lookup table header", ErrInvalid)
-	}
-	var inputMatrix [9]float64
-	hasMatrix := false
-	if xyzInput {
-		for index := range 9 {
-			raw := binary.BigEndian.Uint32(data[12+4*index:])
-			var expected uint32
-			if index%4 == 0 {
-				expected = 65536
-			}
-			inputMatrix[index] = jxrICCFixed(data[12+4*index:])
-			if raw != expected {
-				hasMatrix = true
-			}
-		}
-	}
-	inputEnd := header + channels*inputs*precision
-	outputLen := outputs * outEntries * precision
-	if inputEnd > len(data) || outputLen > len(data)-inputEnd {
-		return nil, fmt.Errorf("%w: ICC lookup table extent", ErrInvalid)
-	}
-	var points [jxrICCMaxGridAxes]byte
-	for index := range channels {
-		points[index] = data[10]
-	}
-	grid, err := jxrReadICCGrid(data[inputEnd:len(data)-outputLen], points[:channels], outputs, precision)
-	if err != nil {
-		return nil, err
-	}
-	outputStart := inputEnd + len(grid.data)
-	exactEnd := outputStart + outputLen
-	if pad := len(data) - exactEnd; pad > (-exactEnd&3) || !jxrICCZero(data[exactEnd:]) {
-		return nil, fmt.Errorf("%w: ICC lookup grid extent", ErrInvalid)
-	}
-	return &jxrICCLUT{
-		grid: grid, input: data[header:inputEnd], output: data[outputStart:exactEnd],
-		inputMatrix: inputMatrix, hasMatrix: hasMatrix,
-		inputEntries: inputs, outputEntries: outEntries, outputs: outputs,
-		target: target, legacyLab: target == jxrICCTargetLab && precision == 2,
-	}, nil
-}
-
-// jxrReadICCGrid 从最后一轴计算跨度，每次乘法前检查表长
-// 入参: data 可用网格字节, points 各轴的网格点数, outputs 输出通道数, precision 每分量的字节数
-// 返回: jxrICCGrid 已验证网格, error 格式错误
-func jxrReadICCGrid(data []byte, points []byte, outputs, precision int) (jxrICCGrid, error) {
-	grid := jxrICCGrid{precision: precision}
-	copy(grid.points[:], points)
-	stride := outputs * precision
-	for index := len(points) - 1; index >= 0; index-- {
-		count := int(points[index])
-		if count < 2 || stride > len(data)/count {
-			return jxrICCGrid{}, fmt.Errorf("%w: ICC lookup grid dimensions", ErrInvalid)
-		}
-		grid.strides[index] = stride
-		stride *= count
-	}
-	grid.data = data[:stride]
-	return grid, nil
 }
 
 // value 对多维网格执行分轴线性与单纯形插值并写入输出工作区
@@ -2336,42 +2811,6 @@ func (grid *jxrICCGrid) addVertex(result []float64, at int, weight float64) {
 	}
 }
 
-// jxrICCGridSample 读取整数或浮点网格值
-// 入参: data 已校验表值, at 字节位置, precision 样本字节数
-// 返回: float64 网格值
-func jxrICCGridSample(data []byte, at, precision int) float64 {
-	if precision == 4 {
-		return jxrICCFloat32(data[at:])
-	}
-	return jxrICCNormalized(data, at, precision)
-}
-
-// jxrICCNormalized 按标签精度读取一个归一化整数样本
-// 入参: data 已校验表值, at 样本字节位置, precision 每分量的字节数
-// 返回: float64 归一化值
-func jxrICCNormalized(data []byte, at, precision int) float64 {
-	if precision == 1 {
-		return float64(data[at]) / 255
-	}
-	return float64(binary.BigEndian.Uint16(data[at:])) / 65535
-}
-
-// jxrICCTableValue 按相邻均匀样本对传统单通道表进行线性插值
-// 入参: table 依次排列的单通道表, channel 表索引, entries 每表样本数, precision 每样本字节数, value 单位输入值
-// 返回: float64 归一化结果
-func jxrICCTableValue(table []byte, channel, entries, precision int, value float64) float64 {
-	if math.IsNaN(value) {
-		value = 0
-	}
-	last := entries - 1
-	position := float64(colorClamp(value) * float64(last))
-	low := int(position)
-	base := channel * entries
-	a := jxrICCNormalized(table, (base+low)*precision, precision)
-	b := jxrICCNormalized(table, (base+min(low+1, last))*precision, precision)
-	return a + float64((b-a)*(position-float64(low)))
-}
-
 // xyz 解释查表输出的PCS或设备目标编码，PCS转为D50 XYZ，目标RGB/灰度保持归一化设备值
 // 入参: values 已解除预乘的源通道
 // 返回: [3]float64 未量化的D50 XYZ或目标设备三通道
@@ -2424,220 +2863,6 @@ func (lut *jxrICCLUT) xyz(values []float64) [3]float64 {
 		}
 		return jxrICCLabXYZ(100*pcs[0], float64(255*pcs[1])-128, float64(255*pcs[2])-128)
 	}
-}
-
-// jxrICCLabXYZ 将实际CIE Lab分量转换为D50 XYZ
-// 入参: l,a,b 实际Lab数值
-// 返回: [3]float64 未量化的D50 XYZ
-func jxrICCLabXYZ(l, a, b float64) [3]float64 {
-	fy := (l + 16) / 116
-	fx := fy + a/500
-	fz := fy - b/200
-	return [3]float64{jxrICCD50White[0] * jxrICCLabInverse(fx), jxrICCD50White[1] * jxrICCLabInverse(fy), jxrICCD50White[2] * jxrICCLabInverse(fz)}
-}
-
-// jxrICCLabInverse 反演CIE Lab分段非线性
-// 入参: value Lab的中间分量
-// 返回: float64 相对白点的线性分量
-func jxrICCLabInverse(value float64) float64 {
-	const delta = 6.0 / 29.0
-	if value > delta {
-		return value * value * value
-	}
-	return 3 * delta * delta * (value - 4.0/29.0)
-}
-
-// jxrReadICCFloatTransformTarget 读取ICC多处理元素浮点管线，支持1或3输出通道及多种目标空间
-// 入参: ctx Context, data 完整mpet标签, channels 设备输入数, outputs 输出通道数, target 输出目标空间类别, maximum 工作额度
-// 返回: *jxrICCFloatTransform 已验证模型, error 结构、能力、资源或取消错误
-func jxrReadICCFloatTransformTarget(ctx context.Context, data []byte, channels, outputs int, target uint8, maximum uint64) (*jxrICCFloatTransform, error) {
-	if len(data) < 16 || string(data[:4]) != "mpet" || binary.BigEndian.Uint32(data[4:]) != 0 ||
-		int(binary.BigEndian.Uint16(data[8:])) != channels || int(binary.BigEndian.Uint16(data[10:])) != outputs {
-		return nil, fmt.Errorf("%w: ICC floating-point transform header", ErrInvalid)
-	}
-	p := jxrParser{ctx: ctx, limit: maximum}
-	if err := p.reserve(jxrICCFloatWork); err != nil {
-		return nil, err
-	}
-	count := uint64(binary.BigEndian.Uint32(data[12:]))
-	positions, err := jxrReadICCPositions(&p, data, 16, count)
-	if err != nil {
-		return nil, err
-	}
-	width := channels
-	for index, position := range positions {
-		if index&1023 == 0 {
-			if err := p.check(); err != nil {
-				return nil, err
-			}
-		}
-		element := data[position.start:position.end]
-		switch string(element[:4]) {
-		case "cvst", "matf", "clut", "bACS", "eACS":
-		default:
-			return nil, fmt.Errorf("%w: ICC floating-point element type", ErrUnsupported)
-		}
-		if binary.BigEndian.Uint32(element[4:]) != 0 || int(binary.BigEndian.Uint16(element[8:])) != width || binary.BigEndian.Uint16(element[10:]) == 0 {
-			return nil, fmt.Errorf("%w: ICC floating-point element channels", ErrInvalid)
-		}
-		width = int(binary.BigEndian.Uint16(element[10:]))
-	}
-	if width != outputs {
-		return nil, fmt.Errorf("%w: ICC floating-point output channels", ErrInvalid)
-	}
-	if err := p.reserve(count * 96); err != nil {
-		return nil, err
-	}
-	stages := make([]jxrICCFloatStage, len(positions))
-	width = channels
-	for index, position := range positions {
-		if index&1023 == 0 {
-			if err := p.check(); err != nil {
-				return nil, err
-			}
-		}
-		if position.shared < index {
-			stages[index] = stages[position.shared]
-		} else {
-			stages[index], err = jxrReadICCFloatStage(&p, data[position.start:position.end])
-			if err != nil {
-				return nil, err
-			}
-		}
-		width = max(width, stages[index].outputs)
-	}
-	p.used -= count * 32
-	if err := p.reserve(uint64(width) * 16); err != nil {
-		return nil, err
-	}
-	return &jxrICCFloatTransform{stages: stages, maxWidth: width, outputs: outputs, target: target}, nil
-}
-
-// jxrReadICCPositions 读取位置表，按物理位置验证重叠后恢复逻辑顺序
-// 入参: p 工作预算, data 含位置表及数据的元素, begin 位置表起始字节, count 元素数
-// 返回: []jxrICCPosition 已验证范围, error 格式、资源或取消错误
-func jxrReadICCPositions(p *jxrParser, data []byte, begin int, count uint64) ([]jxrICCPosition, error) {
-	if count == 0 || count > uint64(len(data)-begin)/8 {
-		return nil, fmt.Errorf("%w: ICC element position count", ErrInvalid)
-	}
-	if count > uint64(^uint(0)>>1)/32 {
-		return nil, fmt.Errorf("%w: ICC element position storage", ErrLimit)
-	}
-	if err := p.reserve(count * 32); err != nil {
-		return nil, err
-	}
-	positions := make([]jxrICCPosition, int(count))
-	first := uint64(begin) + 8*count
-	for index := range positions {
-		if index&1023 == 0 {
-			if err := p.check(); err != nil {
-				return nil, err
-			}
-		}
-		record := data[begin+8*index:]
-		start := uint64(binary.BigEndian.Uint32(record))
-		size := uint64(binary.BigEndian.Uint32(record[4:]))
-		if start < first || start%4 != 0 || start > uint64(len(data)) || size < 12 || size > uint64(len(data))-start {
-			return nil, fmt.Errorf("%w: ICC element position", ErrInvalid)
-		}
-		end := int(start + size)
-		if !jxrICCZero(data[end : end+min(int(-size&3), len(data)-end)]) {
-			return nil, fmt.Errorf("%w: ICC element padding", ErrInvalid)
-		}
-		positions[index] = jxrICCPosition{start: int(start), end: end, index: index, shared: index}
-	}
-	slices.SortFunc(positions, func(a, b jxrICCPosition) int {
-		if a.start == b.start {
-			return cmp.Compare(a.index, b.index)
-		}
-		return cmp.Compare(a.start, b.start)
-	})
-	for index := 1; index < len(positions); index++ {
-		if index&1023 == 0 {
-			if err := p.check(); err != nil {
-				return nil, err
-			}
-		}
-		previous, current := positions[index-1], &positions[index]
-		if current.start == previous.start && current.end == previous.end {
-			current.shared = previous.shared
-		} else if current.start < previous.end {
-			return nil, fmt.Errorf("%w: overlapping ICC elements", ErrInvalid)
-		}
-	}
-	slices.SortFunc(positions, func(a, b jxrICCPosition) int { return cmp.Compare(a.index, b.index) })
-	return positions, p.check()
-}
-
-// jxrReadICCFloatStage 校验一个已知浮点元素的字节范围及系数
-// 入参: p 工作预算, data 单个已定位元素
-// 返回: jxrICCFloatStage 已验证元素, error 格式、能力、资源或取消错误
-func jxrReadICCFloatStage(p *jxrParser, data []byte) (jxrICCFloatStage, error) {
-	inputs := int(binary.BigEndian.Uint16(data[8:]))
-	stage := jxrICCFloatStage{kind: string(data[:4]), outputs: int(binary.BigEndian.Uint16(data[10:]))}
-	switch stage.kind {
-	case "cvst":
-		if inputs != stage.outputs {
-			return stage, fmt.Errorf("%w: ICC curve-set channels", ErrInvalid)
-		}
-		curves, err := jxrReadICCSegmentedCurves(p, data, inputs)
-		stage.curves = curves
-		return stage, err
-	case "matf":
-		if uint64(len(data)-12) != 4*uint64(stage.outputs)*uint64(inputs+1) {
-			return stage, fmt.Errorf("%w: ICC floating-point matrix extent", ErrInvalid)
-		}
-		stage.matrix = data[12:]
-		return stage, jxrCheckICCFloat32(p, stage.matrix)
-	case "clut":
-		if inputs > jxrICCMaxGridAxes || len(data) < 28 || !jxrICCZero(data[12+inputs:28]) {
-			return stage, fmt.Errorf("%w: ICC floating-point grid header", ErrInvalid)
-		}
-		grid, err := jxrReadICCGrid(data[28:], data[12:12+inputs], stage.outputs, 4)
-		if err != nil {
-			return stage, err
-		}
-		if len(grid.data) != len(data)-28 {
-			return stage, fmt.Errorf("%w: ICC floating-point grid extent", ErrInvalid)
-		}
-		if err := jxrCheckICCFloat32(p, grid.data); err != nil {
-			return stage, err
-		}
-		if err := p.reserve(256); err != nil {
-			return stage, err
-		}
-		stage.grid = &grid
-	case "bACS", "eACS":
-		if inputs != stage.outputs || len(data) != 16 {
-			return stage, fmt.Errorf("%w: ICC placeholder element", ErrInvalid)
-		}
-	}
-	return stage, nil
-}
-
-// jxrCheckICCFloat32 校验ICC大端单精度浮点字节并拒绝无穷大和NaN
-// 入参: p 取消状态, data 对齐的IEEE二进制32位数值
-// 返回: error 数值编码或取消错误
-func jxrCheckICCFloat32(p *jxrParser, data []byte) error {
-	for at := 0; at < len(data); at += 4 {
-		if at&16383 == 0 {
-			if err := p.check(); err != nil {
-				return err
-			}
-		}
-		bits := binary.BigEndian.Uint32(data[at:]) & 0x7fffffff
-		if bits >= 0x7f800000 {
-			return fmt.Errorf("%w: ICC float32Number", ErrInvalid)
-		}
-	}
-	return nil
-}
-
-// jxrICCFloat32 解释一个已验证的大端ICC浮点数
-// 入参: data 始于浮点数的可用字节
-// 返回: float64 浮点数值
-func jxrICCFloat32(data []byte) float64 {
-	return float64(math.Float32frombits(binary.BigEndian.Uint32(data)))
 }
 
 // xyz 执行浮点元素并解释PCS或设备目标编码，PCS转为D50 XYZ，目标RGB/灰度保持归一化设备值
@@ -2712,126 +2937,6 @@ func (transform *jxrICCFloatTransform) xyz(ctx context.Context, input []float64)
 	return xyz, nil
 }
 
-// jxrReadICCSegmentedCurves 按曲线集的位置表读取各通道，复用共享曲线
-// 入参: p 工作预算, data 完整cvst元素, count 曲线数
-// 返回: []jxrICCSegmentedCurve 已验证曲线, error 格式、能力、资源或取消错误
-func jxrReadICCSegmentedCurves(p *jxrParser, data []byte, count int) ([]jxrICCSegmentedCurve, error) {
-	positions, err := jxrReadICCPositions(p, data, 12, uint64(count))
-	if err != nil {
-		return nil, err
-	}
-	defer func() { p.used -= uint64(count) * 32 }()
-	if err := p.reserve(uint64(count) * 32); err != nil {
-		return nil, err
-	}
-	curves := make([]jxrICCSegmentedCurve, count)
-	for index, position := range positions {
-		if index&1023 == 0 {
-			if err := p.check(); err != nil {
-				return nil, err
-			}
-		}
-		if position.shared < index {
-			curves[index] = curves[position.shared]
-			continue
-		}
-		curves[index], err = jxrReadICCSegmentedCurve(p, data[position.start:position.end])
-		if err != nil {
-			return nil, err
-		}
-	}
-	return curves, nil
-}
-
-// jxrReadICCSegmentedCurve 读取ICC浮点分段曲线的分段定义及隐含采样端点
-// 入参: p 工作预算, data 完整curf数据
-// 返回: jxrICCSegmentedCurve 已验证曲线, error 格式、能力、资源或取消错误
-func jxrReadICCSegmentedCurve(p *jxrParser, data []byte) (jxrICCSegmentedCurve, error) {
-	var curve jxrICCSegmentedCurve
-	if len(data) < 12 || string(data[:4]) != "curf" || binary.BigEndian.Uint32(data[4:]) != 0 || binary.BigEndian.Uint16(data[10:]) != 0 {
-		return curve, fmt.Errorf("%w: ICC segmented curve header", ErrInvalid)
-	}
-	count := int(binary.BigEndian.Uint16(data[8:]))
-	if count == 0 || count > (len(data)-8)/16 {
-		return curve, fmt.Errorf("%w: ICC curve segment count", ErrInvalid)
-	}
-	header := 8 + 4*count
-	if err := jxrCheckICCFloat32(p, data[12:header]); err != nil {
-		return curve, err
-	}
-	if err := p.reserve(uint64(count) * 64); err != nil {
-		return curve, err
-	}
-	segments := make([]jxrICCFloatSegment, count)
-	lower, at := math.Inf(-1), header
-	for index := range segments {
-		upper := math.Inf(1)
-		if index+1 < count {
-			upper = jxrICCFloat32(data[12+4*index:])
-		}
-		if upper < lower {
-			return curve, fmt.Errorf("%w: ICC curve breakpoint order", ErrInvalid)
-		}
-		segment, size, err := jxrReadICCFloatSegment(p, data[at:], lower, upper)
-		if err != nil {
-			return curve, err
-		}
-		if segment.function == jxrICCSampledSegment {
-			if index == 0 || index+1 == count {
-				return curve, fmt.Errorf("%w: ICC curve requires formula at unbounded endpoint", ErrInvalid)
-			}
-			segment.left = segments[index-1].value(lower)
-			if !(math.Abs(segment.left) <= math.MaxFloat32) {
-				return curve, fmt.Errorf("%w: ICC sampled curve boundary value", ErrInvalid)
-			}
-		}
-		segments[index] = segment
-		lower, at = upper, at+size
-	}
-	if at != len(data) {
-		return curve, fmt.Errorf("%w: ICC segmented curve extent", ErrInvalid)
-	}
-	curve.segments = segments
-	return curve, nil
-}
-
-// jxrReadICCFloatSegment 读取一个公式或采样分段及其实际字节数
-// 入参: p 取消状态, data 当前分段起始的字节, lower,upper 分段边界
-// 返回: jxrICCFloatSegment 分段, int 字节数, error 格式、能力或取消错误
-func jxrReadICCFloatSegment(p *jxrParser, data []byte, lower, upper float64) (jxrICCFloatSegment, int, error) {
-	segment := jxrICCFloatSegment{lower: lower, upper: upper}
-	if len(data) < 12 || binary.BigEndian.Uint32(data[4:]) != 0 {
-		return segment, 0, fmt.Errorf("%w: ICC curve segment header", ErrInvalid)
-	}
-	var count uint64
-	switch string(data[:4]) {
-	case "parf":
-		segment.function = binary.BigEndian.Uint16(data[8:])
-		if binary.BigEndian.Uint16(data[10:]) != 0 {
-			return segment, 0, fmt.Errorf("%w: ICC formula segment reserved field", ErrInvalid)
-		}
-		switch segment.function {
-		case 0:
-			count = 4
-		case 1, 2:
-			count = 5
-		default:
-			return segment, 0, fmt.Errorf("%w: ICC formula segment function", ErrUnsupported)
-		}
-	case "samf":
-		segment.function = jxrICCSampledSegment
-		count = uint64(binary.BigEndian.Uint32(data[8:]))
-	default:
-		return segment, 0, fmt.Errorf("%w: ICC curve segment type", ErrUnsupported)
-	}
-	if count == 0 || count > uint64(len(data)-12)/4 {
-		return segment, 0, fmt.Errorf("%w: ICC curve segment extent", ErrInvalid)
-	}
-	size := 12 + 4*int(count)
-	segment.data = data[12:size]
-	return segment, size, jxrCheckICCFloat32(p, segment.data)
-}
-
 // value 查找包含输入的首个曲线分段，分段上界归前段
 // 入参: input 有限输入通道
 // 返回: float64 未裁剪曲线结果
@@ -2883,99 +2988,6 @@ func (segment jxrICCFloatSegment) value(input float64) float64 {
 	}
 }
 
-// jxrICCFloatPow 安全计算ICC浮点曲线幂函数，避免零负幂与负底数非整数幂产生NaN或无穷大
-// 入参: base 底数, exp 指数, symmetric 负底数遇正非整数指数时是否按奇函数对称延拓
-// 返回: float64 有限或待钳位的幂函数结果
-func jxrICCFloatPow(base, exp float64, symmetric bool) float64 {
-	switch {
-	case exp == 0:
-		return 1
-	case base == 0:
-		if exp < 0 {
-			return math.MaxFloat32
-		}
-		return 0
-	case base > 0 || math.Trunc(exp) == exp:
-		return math.Pow(base, exp)
-	case symmetric && exp > 0:
-		return -math.Pow(-base, exp)
-	default:
-		return 0
-	}
-}
-
-// jxrICCFloatClamp 将浮点中间结果安全钳位到ICC单精度有限范围，消除NaN与无穷大
-// 入参: value 待保护的浮点值
-// 返回: float64 有限单精度范围内的数值
-func jxrICCFloatClamp(value float64) float64 {
-	if math.IsNaN(value) {
-		return 0
-	}
-	if value > math.MaxFloat32 {
-		return math.MaxFloat32
-	}
-	if value < -math.MaxFloat32 {
-		return -math.MaxFloat32
-	}
-	return value
-}
-
-// jxrReadICCStages 读取mAB的四种合法元素组合，支持1或3输出通道
-// 入参: data 完整mAB标签, channels 源设备分量数, outputs 输出通道数, target 输出目标空间类别
-// 返回: *jxrICCLUT 已校验模型, error 标签格式或曲线能力错误
-func jxrReadICCStages(data []byte, channels, outputs int, target uint8) (*jxrICCLUT, error) {
-	if len(data) < 32 || binary.BigEndian.Uint16(data[10:]) != 0 {
-		return nil, fmt.Errorf("%w: ICC multi-stage lookup header", ErrInvalid)
-	}
-	var offsets [5]int
-	for index := range offsets {
-		offset := binary.BigEndian.Uint32(data[12+4*index:])
-		if offset != 0 && (offset < 32 || offset%4 != 0 || uint64(offset) >= uint64(len(data))) {
-			return nil, fmt.Errorf("%w: ICC lookup element offset", ErrInvalid)
-		}
-		offsets[index] = int(offset)
-	}
-	b, matrix, m, clut, a := offsets[0], offsets[1], offsets[2], offsets[3], offsets[4]
-	if b == 0 || (m == 0) != (matrix == 0) || (clut == 0) != (a == 0) || clut == 0 && channels != outputs || matrix != 0 && outputs != 3 {
-		return nil, fmt.Errorf("%w: ICC lookup element combination", ErrInvalid)
-	}
-	stages := &jxrICCStages{affine: matrix != 0}
-	layout := jxrICCStageLayout{data: data}
-	if err := layout.readCurves(b, stages.b[:outputs]); err != nil {
-		return nil, err
-	}
-	if matrix != 0 {
-		if _, err := layout.add(matrix, 48, false); err != nil {
-			return nil, err
-		}
-		for index := range stages.matrix {
-			stages.matrix[index] = jxrICCFixed(data[matrix+4*index:])
-		}
-		if err := layout.readCurves(m, stages.m[:]); err != nil {
-			return nil, err
-		}
-	}
-	lut := &jxrICCLUT{stages: stages, outputs: outputs, target: target}
-	if clut != 0 {
-		table := data[clut:]
-		if len(table) < 20 || table[16] < 1 || table[16] > 2 || !jxrICCZero(table[channels:16]) || !jxrICCZero(table[17:20]) {
-			return nil, fmt.Errorf("%w: ICC multi-stage grid header", ErrInvalid)
-		}
-		grid, err := jxrReadICCGrid(table[20:], table[:channels], outputs, int(table[16]))
-		if err != nil {
-			return nil, err
-		}
-		if _, err := layout.add(clut, 20+len(grid.data), false); err != nil {
-			return nil, err
-		}
-		if err := layout.readCurves(a, stages.a[:channels]); err != nil {
-			return nil, err
-		}
-		lut.grid = grid
-	}
-	return lut, nil
-}
-
 // add 校验元素边界和零填充，并拒绝除完整曲线共享以外的重叠
 // 入参: start 元素偏移, size 实际字节数, curve 元素是否为曲线
 // 返回: int 对齐后的下一元素位置, error 标签范围错误
@@ -3022,18 +3034,6 @@ func (layout *jxrICCStageLayout) readCurves(start int, curves []jxrICCCurve) err
 		}
 	}
 	return nil
-}
-
-// jxrICCZero 判断保留字段或对齐填充是否全部为零
-// 入参: data 已限定字节
-// 返回: bool 是否为零
-func jxrICCZero(data []byte) bool {
-	for _, value := range data {
-		if value != 0 {
-			return false
-		}
-	}
-	return true
 }
 
 // value 按A曲线、网格、M曲线、仿射矩阵、B曲线的顺序计算

@@ -173,12 +173,6 @@ type jxrBytesSink struct {
 	data []byte
 }
 
-// separateAlpha 判断目录是否声明独立透明度，兼容切片和随机码流视图
-// 返回: bool 是否存在独立透明度码流
-func (c *jxrContainer) separateAlpha() bool {
-	return c.alpha != nil || c.alphaInput != nil
-}
-
 // readJXRDirectory 读取小端JPEG XR目录，检查顺序并忽略后续图像目录
 // 入参: data 完整文件字节
 // 返回: *jxrDirectory 只读图像目录, error 目录或资源错误
@@ -234,334 +228,6 @@ func validateJXRDirectoryEntries(entries []byte, next uint32) error {
 		return fmt.Errorf("%w: JPEG XR next directory alignment", ErrInvalid)
 	}
 	return nil
-}
-
-// jxrField 按标签允许的类型及数量取得数据，未知组合按JPEG XR要求忽略
-// 入参: tag 字段标识, count 所需数量，零表示任意数量, limit 字节上限, types 允许的字段类型
-// 返回: []byte 字段视图，缺省或组合未知时为nil, error 偏移或资源错误
-func (d *jxrDirectory) jxrField(tag uint16, count uint32, limit uint64, types ...uint16) ([]byte, error) {
-	entry := d.entryFor(tag)
-	if entry == nil {
-		return nil, nil
-	}
-	typ := d.order.Uint16(entry[2:])
-	allowed := false
-	for _, candidate := range types {
-		allowed = allowed || typ == candidate
-	}
-	if !allowed || typ > 12 || typ == 0 {
-		return nil, nil
-	}
-	n := d.order.Uint32(entry[4:])
-	if count != 0 && n != count {
-		return nil, nil
-	}
-	width := jxrTIFFTypeWidth[typ]
-	size := uint64(n) * width
-	if size > limit {
-		return nil, &LimitError{Resource: fmt.Sprintf("JPEG XR field %x budget", tag), Limit: limit, Required: size}
-	}
-	if size <= 4 {
-		return entry[8 : 8+size], nil
-	}
-	offset := uint64(d.order.Uint32(entry[8:]))
-	if offset&1 != 0 || offset > d.dataSize() || size > d.dataSize()-offset {
-		return nil, fmt.Errorf("%w: JPEG XR field %x offset", ErrInvalid, tag)
-	}
-	if d.input != nil {
-		if size > uint64(^uint(0)>>1) {
-			return nil, fmt.Errorf("%w: JPEG XR field %x address capacity", ErrLimit, tag)
-		}
-		if err := d.parser.reserve(size); err != nil {
-			return nil, err
-		}
-		data := make([]byte, int(size))
-		if err := d.input.copy(offset, data); err != nil {
-			return nil, err
-		}
-		return data, nil
-	}
-	return d.data[offset : offset+size], nil
-}
-
-// jxrNumber 读取允许为BYTE、USHORT或ULONG的标量字段，不采用错误组合中的数值
-// 入参: tag 字段标识, required 是否为必要字段, fallback 缺省值
-// 返回: uint32 无符号值, error 字段错误
-func (d *jxrDirectory) jxrNumber(tag uint16, required bool, fallback uint32) (uint32, error) {
-	data, err := d.jxrField(tag, 1, 4, 1, 3, 4)
-	if err != nil {
-		return 0, err
-	}
-	if data == nil {
-		if required {
-			return 0, fmt.Errorf("%w: missing JPEG XR field %x", ErrInvalid, tag)
-		}
-		return fallback, nil
-	}
-	switch len(data) {
-	case 1:
-		return uint32(data[0]), nil
-	case 2:
-		return uint32(d.order.Uint16(data)), nil
-	default:
-		return d.order.Uint32(data), nil
-	}
-}
-
-// jxrStreamRangeMin 按给定最小长度校验完整文件中的码流或无压缩数据范围
-// 入参: offsetTag 偏移标签, countTag 长度标签, remainder 是否允许零长度延伸, minSize 最小字节数
-// 返回: uint64 全文件偏移, uint64 数据长度, bool 是否零长度延伸, error 范围或资源错误
-func (d *jxrDirectory) jxrStreamRangeMin(offsetTag, countTag uint16, remainder bool, minSize uint64) (uint64, uint64, bool, error) {
-	offset, err := d.jxrNumber(offsetTag, true, 0)
-	if err != nil {
-		return 0, 0, false, err
-	}
-	count, err := d.jxrNumber(countTag, true, 0)
-	if err != nil {
-		return 0, 0, false, err
-	}
-	if uint64(offset) > d.dataSize() {
-		return 0, 0, false, fmt.Errorf("%w: JPEG XR codestream offset", ErrInvalid)
-	}
-	available := d.dataSize() - uint64(offset)
-	size, usedRemainder := uint64(count), false
-	if count == 0 && remainder {
-		size, usedRemainder = available, true
-	}
-	if size > available && available >= minSize && d.parser.canRecover() {
-		diagOffset := uint64(offset)
-		if d.input != nil {
-			diagOffset += d.input.base
-		}
-		d.parser.addWarning(int64(diagOffset), fmt.Sprintf("JPEG XR container tag 0x%04X byte count %d exceeds available %d, truncated", countTag, size, available))
-		size = available
-	}
-	if size < minSize || size > available {
-		return 0, 0, false, fmt.Errorf("%w: JPEG XR codestream size", ErrInvalid)
-	}
-	return uint64(offset), size, usedRemainder, nil
-}
-
-// jxrStreamViewMin 取得零复制切片或独立有界随机视图，分配固定窗前检查共用预算
-// 入参: offsetTag 偏移标签, countTag 长度标签, remainder 是否允许延伸至文件末尾, minSize 最小字节数
-// 返回: []byte 可选切片, *jxrReaderAt 可选随机视图, uint64 全文件偏移, bool 是否零长度延伸, error 范围、资源或读取错误
-func (d *jxrDirectory) jxrStreamViewMin(offsetTag, countTag uint16, remainder bool, minSize uint64) ([]byte, *jxrReaderAt, uint64, bool, error) {
-	offset, size, usedRemainder, err := d.jxrStreamRangeMin(offsetTag, countTag, remainder, minSize)
-	if err != nil {
-		return nil, nil, 0, false, err
-	}
-	if d.input == nil {
-		return d.data[offset : offset+size], nil, offset, usedRemainder, nil
-	}
-	if err := d.parser.reserve(jxrReaderAtWork); err != nil {
-		return nil, nil, 0, false, err
-	}
-	return nil, &jxrReaderAt{source: d.input.source, ctx: d.input.ctx, base: d.input.base + offset, size: size}, d.input.base + offset, usedRemainder, nil
-}
-
-// container 在共享解析预算内读取首个图像的元数据及码流范围，常规切片输入下不复制码流字节，Sub-IFD与描述标签独立解析
-// 入参: data 完整文件字节, maxPixels 剩余像素预算
-// 返回: jxrContainer 图像容器, error 数据、能力或资源错误
-func (parser *jxrParser) container(data []byte, maxPixels uint64) (jxrContainer, error) {
-	d, err := readJXRDirectory(data)
-	if err != nil {
-		return jxrContainer{}, err
-	}
-	return parser.directoryContainer(d, maxPixels)
-}
-
-// directoryContainer 在共享预算内读取已定位目录，所有资源偏移仍相对于完整文件
-// 入参: d 已校验的原始目录视图, maxPixels 图像像素上限
-// 返回: jxrContainer 当前图像容器, error 元数据、数据或资源错误
-func (parser *jxrParser) directoryContainer(d *jxrDirectory, maxPixels uint64) (jxrContainer, error) {
-	c := jxrContainer{dpi: Resolution{96, 96}, missingBandTags: jxrMissingImageBandTag | jxrMissingAlphaBandTag}
-	d.parser = parser
-	parser.imageOffset, parser.alphaOffset = 0, 0
-	if err := parser.reserve(512); err != nil {
-		return c, err
-	}
-	pixelFormat, err := d.jxrField(0xbc01, 16, 16, 1)
-	if err != nil {
-		return c, err
-	}
-	if pixelFormat == nil {
-		return c, fmt.Errorf("%w: missing JPEG XR pixel format", ErrInvalid)
-	}
-	c.format, err = readJXRPixelFormat(pixelFormat)
-	if err != nil {
-		return c, err
-	}
-	copy(c.pixelFormat[:], pixelFormat)
-	width, err := d.jxrNumber(0xbc80, true, 0)
-	if err != nil {
-		return c, err
-	}
-	height, err := d.jxrNumber(0xbc81, true, 0)
-	if err != nil {
-		return c, err
-	}
-	c.width, c.height = uint64(width), uint64(height)
-	if err := checkJXRDimensions(c.width, c.height, maxPixels); err != nil {
-		return c, err
-	}
-	for i, tag := range []uint16{0xbc82, 0xbc83} {
-		field, e := d.jxrField(tag, 1, 4, 11)
-		if e != nil {
-			return c, e
-		}
-		if field != nil {
-			value := float64(math.Float32frombits(d.order.Uint32(field)))
-			if value > 0 && geometryFinite(value) {
-				if i == 0 {
-					c.dpi.X = value
-				} else {
-					c.dpi.Y = value
-				}
-			}
-		}
-	}
-	c.transform, err = d.jxrNumber(0xbc02, false, 0)
-	if err != nil {
-		return c, err
-	}
-	if c.transform > 7 {
-		c.transform = 0
-	}
-	c.orientation = Orientation(c.transform)
-	uncompressed, err := d.jxrNumber(0xbc03, false, 0)
-	if err != nil {
-		return c, err
-	}
-	if uncompressed > 1 {
-		return c, fmt.Errorf("%w: JPEG XR uncompressed mode value", ErrInvalid)
-	}
-	c.uncompressed = uncompressed == 1
-	imageType, err := d.jxrField(0xbc04, 1, 4, 4)
-	if err != nil {
-		return c, err
-	}
-	if imageType != nil {
-		c.imageType = ImageType(d.order.Uint32(imageType) & 3)
-	}
-	minStreamSize := uint64(8)
-	if c.uncompressed {
-		minStreamSize = 1
-	}
-	c.image, c.imageInput, parser.imageOffset, c.imageRemainder, err = d.jxrStreamViewMin(0xbcc0, 0xbcc1, true, minStreamSize)
-	if err != nil {
-		return c, err
-	}
-	alphaOffset, err := d.jxrField(0xbcc2, 1, 4, 1, 3, 4)
-	if err != nil {
-		return c, err
-	}
-	alphaCount, err := d.jxrField(0xbcc3, 1, 4, 1, 3, 4)
-	if err != nil {
-		return c, err
-	}
-	if (alphaOffset != nil) != (alphaCount != nil) || alphaOffset != nil && !c.format.alpha {
-		return c, fmt.Errorf("%w: JPEG XR separate alpha fields", ErrInvalid)
-	}
-	if alphaOffset != nil {
-		c.alpha, c.alphaInput, parser.alphaOffset, _, err = d.jxrStreamViewMin(0xbcc2, 0xbcc3, false, minStreamSize)
-		if err != nil {
-			return c, err
-		}
-	}
-	for i, tag := range []uint16{0xbcc4, 0xbcc5} {
-		field, e := d.jxrField(tag, 1, 1, 1)
-		if e != nil {
-			return c, e
-		}
-		if field != nil {
-			if c.uncompressed || field[0] > 3 || i == 1 && !c.separateAlpha() {
-				return c, fmt.Errorf("%w: JPEG XR band presence", ErrInvalid)
-			}
-			if i == 0 {
-				c.imageBands = uint32(field[0])
-				c.missingBandTags &^= jxrMissingImageBandTag
-			} else {
-				c.alphaBands = uint32(field[0])
-				c.missingBandTags &^= jxrMissingAlphaBandTag
-			}
-		}
-	}
-	c.description, err = jxrReadDescription(d, parser)
-	if err != nil {
-		return c, err
-	}
-	c.xmp, err = jxrReadContainerBlob(d, parser, 0x02bc, 1, 7)
-	if err != nil {
-		return c, err
-	}
-	c.iptc, err = jxrReadContainerBlob(d, parser, 0x83bb, 1, 7, 4)
-	if err != nil {
-		return c, err
-	}
-	if entry := d.entryFor(0x8769); entry != nil {
-		typ, count := d.order.Uint16(entry[2:]), d.order.Uint32(entry[4:])
-		if typ == 4 && count == 1 {
-			c.exif, err = jxrReadSubIFD(d, parser, uint64(d.order.Uint32(entry[8:])), true)
-			if err != nil {
-				return c, err
-			}
-		}
-	}
-	if entry := d.entryFor(0x8825); entry != nil {
-		typ, count := d.order.Uint16(entry[2:]), d.order.Uint32(entry[4:])
-		if typ == 4 && count == 1 {
-			c.gps, err = jxrReadSubIFD(d, parser, uint64(d.order.Uint32(entry[8:])), false)
-			if err != nil {
-				return c, err
-			}
-		}
-	}
-	c.profile, err = jxrReadContainerBlob(d, parser, 0x8773, 7)
-	if err != nil {
-		return c, err
-	}
-	colorSpace, err := d.jxrField(0xa001, 1, 2, 3)
-	if err != nil {
-		return c, err
-	}
-	if colorSpace != nil {
-		switch d.order.Uint16(colorSpace) {
-		case uint16(ColorHintSRGB):
-			c.colorHint = ColorHintSRGB
-		case uint16(ColorHintUnspecified):
-			c.colorHint = ColorHintUnspecified
-		default:
-			c.colorHint = ColorHintNone
-		}
-	}
-	encoding, err := d.jxrField(0xbc05, 4, 4, 1)
-	if err != nil {
-		return c, err
-	}
-	if encoding != nil {
-		if err := parser.reserve(4); err != nil {
-			return c, err
-		}
-		c.encoding = &ColorEncoding{Primaries: encoding[0], Transfer: encoding[1], Matrix: encoding[2], FullRange: encoding[3]&1 != 0}
-	}
-	if err := checkJXRColorMetadata(c.format, c.colorHint, c.encoding); err != nil {
-		return c, err
-	}
-	declarations, err := d.jxrField(0xbc06, 0, math.MaxUint32, 1)
-	if err != nil {
-		return c, err
-	}
-	if declarations != nil {
-		if c.uncompressed {
-			return c, fmt.Errorf("%w: JPEG XR profile declarations in uncompressed mode", ErrInvalid)
-		}
-		b := jxrBits{data: declarations, parser: parser}
-		c.profiles, err = parser.profiles(&b, uint64(len(declarations)))
-		if err != nil {
-			return c, err
-		}
-	}
-	return c, nil
 }
 
 // jxrReadContainerBlob 读取可选可变长容器元数据并在随机输入内联值时独立计费拷贝
@@ -695,244 +361,6 @@ func jxrParseSubIFDBytes(parser *jxrParser, raw []byte, allowInterop bool) (*jxr
 		}
 	}()
 	return state.scan(rootOffset, 0)
-}
-
-// scan 递归扫描单个Sub-IFD及其所有外部值和嵌套子目录，执行边界、环路、深度与总容量检查
-// 入参: offset 当前Sub-IFD相对源起点的偏移, depth 当前递归深度
-// 返回: *jxrSubIFDNode 已校验子目录节点, error 偏移、类型、环路、读取或资源错误
-func (s *jxrSubIFDScan) scan(offset uint64, depth int) (*jxrSubIFDNode, error) {
-	if err := s.parser.check(); err != nil {
-		return nil, err
-	}
-	if depth > jxrMaxSubIFDDepth {
-		return nil, fmt.Errorf("%w: JPEG XR Sub-IFD nesting depth", ErrLimit)
-	}
-	if s.nodes >= jxrMaxSubIFDNodes {
-		return nil, fmt.Errorf("%w: JPEG XR Sub-IFD node count", ErrLimit)
-	}
-	if offset < s.minOffset || offset&1 != 0 || offset > s.size || s.size-offset < 2 {
-		return nil, fmt.Errorf("%w: JPEG XR Sub-IFD offset", ErrInvalid)
-	}
-	if slices.Contains(s.ancestors, offset) {
-		return nil, fmt.Errorf("%w: JPEG XR Sub-IFD cycle", ErrInvalid)
-	}
-	swap := s.order == binary.BigEndian
-	s.nodes++
-	s.ancestors = append(s.ancestors, offset)
-	defer func() { s.ancestors = s.ancestors[:len(s.ancestors)-1] }()
-	var countBytes [2]byte
-	if err := s.readBytes(offset, countBytes[:]); err != nil {
-		return nil, err
-	}
-	count := uint64(s.order.Uint16(countBytes[:]))
-	tableLen := count*12 + 6
-	if count == 0 || tableLen > s.size-offset {
-		return nil, fmt.Errorf("%w: JPEG XR Sub-IFD size", ErrInvalid)
-	}
-	table, err := s.sliceBytes(offset, tableLen)
-	if err != nil {
-		return nil, err
-	}
-	if s.strictNext && s.order.Uint32(table[2+count*12:]) != 0 {
-		return nil, fmt.Errorf("%w: JPEG XR Sub-IFD next offset", ErrInvalid)
-	}
-	if err := s.addTotal(tableLen); err != nil {
-		return nil, err
-	}
-	outTable := table
-	if swap {
-		if err := s.reserveTemp(tableLen); err != nil {
-			return nil, err
-		}
-		outTable = make([]byte, len(table))
-		binary.LittleEndian.PutUint16(outTable[0:2], uint16(count))
-	}
-	node := &jxrSubIFDNode{table: outTable, count: count, totalBytes: tableLen}
-	prevTag, ordered := -1, true
-	for i := range count {
-		if err := s.parser.check(); err != nil {
-			return nil, err
-		}
-		entry := table[2+i*12 : 2+(i+1)*12]
-		tag, typ, n := s.order.Uint16(entry), s.order.Uint16(entry[2:]), uint64(s.order.Uint32(entry[4:]))
-		if int(tag) <= prevTag {
-			ordered = false
-		}
-		prevTag = int(tag)
-		width := jxrExifTypeWidth(typ)
-		if width == 0 {
-			return nil, fmt.Errorf("%w: JPEG XR Sub-IFD field type", ErrInvalid)
-		}
-		if n > math.MaxUint32/width {
-			return nil, fmt.Errorf("%w: JPEG XR Sub-IFD field length", ErrInvalid)
-		}
-		fieldBytes := n * width
-		nested := jxrIsNestedSubIFD(tag, typ, n, s.allowInterop)
-		if swap {
-			outEntry := outTable[2+i*12 : 2+(i+1)*12]
-			binary.LittleEndian.PutUint16(outEntry[0:2], tag)
-			binary.LittleEndian.PutUint16(outEntry[2:4], typ)
-			binary.LittleEndian.PutUint32(outEntry[4:8], uint32(n))
-			if !nested && fieldBytes <= 4 {
-				copy(outEntry[8:8+fieldBytes], entry[8:8+fieldBytes])
-				jxrSwapTIFFEndian(outEntry[8:8+fieldBytes], typ)
-			}
-		}
-		if nested {
-			if n == 1 {
-				childOffset := uint64(s.order.Uint32(entry[8:]))
-				child, err := s.scan(childOffset, depth+1)
-				if err != nil {
-					return nil, err
-				}
-				node.totalBytes += child.totalBytes
-				node.entries = append(node.entries, jxrSubIFDEntry{index: int(i), subIFD: true, children: []*jxrSubIFDNode{child}})
-			} else {
-				if n > uint64(jxrMaxSubIFDNodes-s.nodes) {
-					return nil, fmt.Errorf("%w: JPEG XR Sub-IFD node count", ErrLimit)
-				}
-				arrayOffset := uint64(s.order.Uint32(entry[8:]))
-				if arrayOffset < s.minOffset || arrayOffset > s.size || fieldBytes > s.size-arrayOffset {
-					return nil, fmt.Errorf("%w: JPEG XR Sub-IFD pointer array offset", ErrInvalid)
-				}
-				if err := s.addTotal(fieldBytes); err != nil {
-					return nil, err
-				}
-				node.totalBytes += fieldBytes
-				rawOffsets, err := s.sliceBytes(arrayOffset, fieldBytes)
-				if err != nil {
-					return nil, err
-				}
-				children := make([]*jxrSubIFDNode, int(n))
-				for ci := range int(n) {
-					childOffset := uint64(s.order.Uint32(rawOffsets[ci*4:]))
-					child, err := s.scan(childOffset, depth+1)
-					if err != nil {
-						return nil, err
-					}
-					node.totalBytes += child.totalBytes
-					children[ci] = child
-				}
-				node.entries = append(node.entries, jxrSubIFDEntry{index: int(i), subIFD: true, children: children})
-			}
-		} else if fieldBytes > 4 {
-			fieldOffset := uint64(s.order.Uint32(entry[8:]))
-			if fieldOffset < s.minOffset || fieldOffset > s.size || fieldBytes > s.size-fieldOffset {
-				return nil, fmt.Errorf("%w: JPEG XR Sub-IFD field offset", ErrInvalid)
-			}
-			padded := (fieldBytes + 1) &^ 1
-			if err := s.addTotal(padded); err != nil {
-				return nil, err
-			}
-			node.totalBytes += padded
-			node.entries = append(node.entries, jxrSubIFDEntry{index: int(i), typ: typ, srcOffset: fieldOffset, size: fieldBytes, swapEndian: swap})
-		}
-	}
-	if !ordered {
-		if err := s.reserveTemp(count*24 + tableLen); err != nil {
-			return nil, err
-		}
-		orderList := make([]jxrSubIFDOrder, int(count))
-		for i := range int(count) {
-			if i&1023 == 0 {
-				if err := s.parser.check(); err != nil {
-					return nil, err
-				}
-			}
-			orderList[i] = jxrSubIFDOrder{tag: binary.LittleEndian.Uint16(outTable[2+i*12:]), index: i}
-		}
-		slices.SortFunc(orderList, func(a, b jxrSubIFDOrder) int {
-			return cmp.Compare(a.tag, b.tag)
-		})
-		for i := 1; i < len(orderList); i++ {
-			if i&1023 == 0 {
-				if err := s.parser.check(); err != nil {
-					return nil, err
-				}
-			}
-			if orderList[i].tag == orderList[i-1].tag {
-				return nil, fmt.Errorf("%w: JPEG XR Sub-IFD duplicate tag", ErrInvalid)
-			}
-		}
-		newIndex := make([]int, int(count))
-		sortedTable := make([]byte, len(outTable))
-		binary.LittleEndian.PutUint16(sortedTable[0:2], uint16(count))
-		for newPos, item := range orderList {
-			if newPos&1023 == 0 {
-				if err := s.parser.check(); err != nil {
-					return nil, err
-				}
-			}
-			newIndex[item.index] = newPos
-			copy(sortedTable[2+newPos*12:2+(newPos+1)*12], outTable[2+item.index*12:2+(item.index+1)*12])
-		}
-		for ei := range node.entries {
-			node.entries[ei].index = newIndex[node.entries[ei].index]
-		}
-		slices.SortFunc(node.entries, func(a, b jxrSubIFDEntry) int {
-			return cmp.Compare(a.index, b.index)
-		})
-		node.table = sortedTable
-	}
-	return node, nil
-}
-
-// sliceBytes 按指定偏移与长度取得当前数据源的字节视图，随机输入按临时预算分配读取
-// 入参: offset 相对源起点的偏移, length 需读取的字节长度
-// 返回: []byte 数据视图或临时拷贝, error 预算、读取或取消错误
-func (s *jxrSubIFDScan) sliceBytes(offset, length uint64) ([]byte, error) {
-	if s.d != nil && s.d.input != nil {
-		if err := s.reserveTemp(length); err != nil {
-			return nil, err
-		}
-		buf := make([]byte, int(length))
-		if err := s.readBytes(offset, buf); err != nil {
-			return nil, err
-		}
-		return buf, nil
-	}
-	if s.d != nil {
-		return s.d.data[offset : offset+length], nil
-	}
-	return s.raw[offset : offset+length], nil
-}
-
-// readBytes 从当前数据源的指定偏移读取字节到目标切片
-// 入参: offset 相对源起点的偏移, dst 目标切片
-// 返回: error 范围、读取或取消错误
-func (s *jxrSubIFDScan) readBytes(offset uint64, dst []byte) error {
-	if s.d != nil && s.d.input != nil {
-		s.d.input.ctx = s.parser.ctx
-		return s.d.input.copy(offset, dst)
-	}
-	if s.d != nil {
-		copy(dst, s.d.data[offset:offset+uint64(len(dst))])
-		return nil
-	}
-	copy(dst, s.raw[offset:offset+uint64(len(dst))])
-	return nil
-}
-
-// reserveTemp 为扫描期临时切片预留解析内存并记录以便结束后归还
-// 入参: amount 新增字节数
-// 返回: error 资源限制错误
-func (s *jxrSubIFDScan) reserveTemp(amount uint64) error {
-	if err := s.parser.reserve(amount); err != nil {
-		return err
-	}
-	s.tempWork += amount
-	return nil
-}
-
-// addTotal 累加整棵子目录树重定位后的总字节数并检查32位偏移容量上限
-// 入参: amount 新增字节数
-// 返回: error 超出容量上限时返回资源错误
-func (s *jxrSubIFDScan) addTotal(amount uint64) error {
-	if amount > math.MaxUint32 || s.totalBytes > math.MaxUint32-amount {
-		return fmt.Errorf("%w: JPEG XR Sub-IFD payload capacity", ErrLimit)
-	}
-	s.totalBytes += amount
-	return nil
 }
 
 // jxrEmitSubIFD 将已校验的Sub-IFD树序列化至目标缓冲的start位置并重定位所有外部与嵌套偏移
@@ -1191,62 +619,6 @@ func jxrUTF8Bytes(value string) []byte {
 	out := make([]byte, len(value)+1)
 	copy(out, value)
 	return out
-}
-
-// dataSize 返回目录所在完整文件的逻辑长度，不将随机输入误当成目录局部字节
-// 返回: uint64 全文件范围
-func (d *jxrDirectory) dataSize() uint64 {
-	if d.input != nil {
-		return d.input.size
-	}
-	return uint64(len(d.data))
-}
-
-// storageWork 返回随机目录的独立临时容量，普通目录只引用已计入预算的完整切片
-// 返回: uint64 目录工作容量
-func (d *jxrDirectory) storageWork() uint64 {
-	if d.input != nil {
-		return uint64(134 + len(d.entries))
-	}
-	return 0
-}
-
-// entryFor 在已校验的有序目录原始字节中二分定位字段，不为标签建立额外索引
-// 入参: tag 字段标识
-// 返回: []byte 十二字节目录项，不存在时返回nil
-func (d *jxrDirectory) entryFor(tag uint16) []byte {
-	index := sort.Search(len(d.entries)/12, func(n int) bool { return d.order.Uint16(d.entries[n*12:]) >= tag })
-	if index == len(d.entries)/12 || d.order.Uint16(d.entries[index*12:]) != tag {
-		return nil
-	}
-	return d.entries[index*12 : (index+1)*12]
-}
-
-// setInfoMetadata 将图像信息中的分辨率、颜色声明及可选文件元数据复制到容器结构，并按方向变换调整分辨率轴向
-// 入参: info 已合并选项覆盖的图像信息
-func (c *jxrContainer) setInfoMetadata(info Info) {
-	c.dpi, c.colorHint, c.encoding, c.imageType = info.Resolution, info.ColorHint, info.ColorEncoding, info.ImageType
-	if c.transform&4 != 0 {
-		c.dpi.X, c.dpi.Y = c.dpi.Y, c.dpi.X
-	}
-	if len(info.ICCProfile) != 0 {
-		c.profile = info.ICCProfile
-	}
-	if len(info.EXIF) != 0 {
-		c.exif = info.EXIF
-	}
-	if len(info.GPS) != 0 {
-		c.gps = info.GPS
-	}
-	if len(info.XMP) != 0 {
-		c.xmp = info.XMP
-	}
-	if len(info.IPTC) != 0 {
-		c.iptc = info.IPTC
-	}
-	if !jxrDescriptionEmpty(info.Description) {
-		c.description = info.Description
-	}
 }
 
 // writeJXRContainer 写入单图像标准目录及主图、透明度和明确提供的元数据，不附加应用信息
@@ -1761,6 +1133,769 @@ func newDecoderAt(ctx context.Context, r io.ReaderAt, size int64, opts *DecodeOp
 	return decoder, nil
 }
 
+// jxrBytesReaderSlice 识别*bytes.Reader并在不修改原读取器游标的前提下零拷贝取得[0,size)底层只读切片
+// 入参: r 随机输入接口, size 声明读取字节长度
+// 返回: []byte 底层只读切片, bool 是否满足零拷贝直读条件
+func jxrBytesReaderSlice(r io.ReaderAt, size int64) ([]byte, bool) {
+	br, ok := r.(*bytes.Reader)
+	if !ok || br == nil || size < 0 || size > br.Size() || uint64(size) > uint64(^uint(0)>>1) {
+		return nil, false
+	}
+	clone := *br
+	if _, err := clone.Seek(0, io.SeekStart); err != nil {
+		return nil, false
+	}
+	var sink jxrBytesSink
+	if _, err := clone.WriteTo(&sink); err != nil || int64(len(sink.data)) < size {
+		return nil, false
+	}
+	return sink.data[:int(size):int(size)], true
+}
+
+// fileDecoderAt 解析容器首目录及双流有界视图，不持有目录临时缓冲或完整压缩文件
+// 入参: ctx Context, input 已预留固定窗的完整文件视图, parser 共享解析预算, limits 解码上限, keepOrientation 是否保留原始编码方向
+// 返回: *Decoder 独立元数据及随机源, error 容器、码流、读取或资源错误
+func fileDecoderAt(ctx context.Context, input *jxrReaderAt, parser *jxrParser, limits Limits, keepOrientation bool) (*Decoder, error) {
+	if input.size > math.MaxUint32 {
+		return nil, fmt.Errorf("%w: JPEG XR file size", ErrLimit)
+	}
+	field, err := input.bytes(4, 4)
+	if err != nil {
+		return nil, err
+	}
+	var header [8]byte
+	copy(header[:4], "II\xbc\x01")
+	copy(header[4:], field)
+	directory, err := parser.directoryAt(input, uint64(binary.LittleEndian.Uint32(header[4:])))
+	if err != nil {
+		return nil, err
+	}
+	container, err := parser.directoryContainer(&directory, limits.MaxPixels)
+	if err != nil {
+		return nil, err
+	}
+	source, err := parser.containerSource(&container, limits.MaxPixels)
+	if err != nil {
+		return nil, err
+	}
+	if keepOrientation {
+		source.container.transform = 0
+	}
+	info, err := parser.info(&source)
+	if err != nil {
+		return nil, err
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	extra := uint64(cap(container.profile)) + uint64(cap(container.exif)) + uint64(cap(container.gps)) + uint64(cap(container.xmp)) + uint64(cap(container.iptc))
+	decoder := &Decoder{data: header[:], source: source, info: info, limits: limits, fileInput: input, inputExtra: extra, legacyHighpassPrediction: parser.legacyHighpassPrediction, keepOrientation: keepOrientation, warning: parser.warning, diagnostics: parser.diagnostics}
+	decoder.bindInputContext(nil)
+	if err := decoder.checkInfoCopy(); err != nil {
+		return nil, err
+	}
+	parser.emitWarnings()
+	return decoder, nil
+}
+
+// jxrCodedSource 根据已校验的独立码流生成原生源，随机输入不需要完整码流切片
+// 入参: s 已校验独立码流, data 可选完整输入切片
+// 返回: jxrRasterSource 原生图像源
+func jxrCodedSource(s jxrStream, data []byte) jxrRasterSource {
+	f := jxrCodedFormat(&s)
+	f.name = codedPixelFormatName(f)
+	h := &s.header
+	return jxrRasterSource{format: FormatCodestream, primary: s, container: jxrContainer{width: h.width, height: h.height, format: f, transform: uint32(h.transform), orientation: Orientation(h.transform), image: data, imageBands: uint32(s.primary.bands)}}
+}
+
+// jxrCodedFormat 根据独立码流的输出语法确定颜色及数值格式
+// 入参: s 已解析码流
+// 返回: jxrPixelFormat 输出格式
+func jxrCodedFormat(s *jxrStream) jxrPixelFormat {
+	h := &s.header
+	channels := s.primary.channels
+	switch h.color {
+	case 0:
+		channels = 1
+	case 1, 2, 3, 7, 8:
+		channels = 3
+	case 4, 5:
+		channels = 4
+	}
+	number := uint8(jxrUnsigned)
+	switch h.depth {
+	case 3:
+		number = jxrFixed16
+	case 4:
+		number = jxrHalf
+	case 6:
+		number = jxrFixed32
+	case 7:
+		number = jxrFloat
+	}
+	if h.color == 8 {
+		number = jxrRGBE
+	}
+	return jxrPixelFormat{channels: channels, color: h.color, depth: h.depth, number: number, alpha: h.alpha, premultiply: h.alpha && h.premultiply}
+}
+
+// codedPixelFormatName 生成独立码流的标准颜色及位深名称，不包含文件GUID元数据
+// 入参: format 标准输出格式
+// 返回: string 原生格式名称
+func codedPixelFormatName(format jxrPixelFormat) string {
+	colors := [...]string{"Gray", "YCC420", "YCC422", "YCC444", "CMYK", "CMYKDIRECT", "NComponent", "RGB", "RGBE"}
+	depths := [...]string{"1", "8", "16", "Fixed16", "Half", "", "Fixed32", "Float", "5", "10", "565", "", "", "", "", "1"}
+	return fmt.Sprintf("%s/%s", colors[format.color], depths[format.depth])
+}
+
+// jxrWritableProfileLevel 检查档位与级别组合是否允许编码输出，拒绝保留值
+// 入参: declaration 待输出声明
+// 返回: bool 是否为已定义且保留位全零的输出组合
+func jxrWritableProfileLevel(declaration jxrProfileLevel) bool {
+	if declaration.reserved != 0 {
+		return false
+	}
+	switch declaration.profile {
+	case 44, 55, 66, jxrDefaultProfile:
+	default:
+		return false
+	}
+	switch declaration.level {
+	case 4, 8, 16, 32, 64, 128, jxrDefaultLevel:
+		return true
+	default:
+		return false
+	}
+}
+
+// separateAlpha 判断目录是否声明独立透明度，兼容切片和随机码流视图
+// 返回: bool 是否存在独立透明度码流
+func (c *jxrContainer) separateAlpha() bool {
+	return c.alpha != nil || c.alphaInput != nil
+}
+
+// jxrField 按标签允许的类型及数量取得数据，未知组合按JPEG XR要求忽略
+// 入参: tag 字段标识, count 所需数量，零表示任意数量, limit 字节上限, types 允许的字段类型
+// 返回: []byte 字段视图，缺省或组合未知时为nil, error 偏移或资源错误
+func (d *jxrDirectory) jxrField(tag uint16, count uint32, limit uint64, types ...uint16) ([]byte, error) {
+	entry := d.entryFor(tag)
+	if entry == nil {
+		return nil, nil
+	}
+	typ := d.order.Uint16(entry[2:])
+	allowed := false
+	for _, candidate := range types {
+		allowed = allowed || typ == candidate
+	}
+	if !allowed || typ > 12 || typ == 0 {
+		return nil, nil
+	}
+	n := d.order.Uint32(entry[4:])
+	if count != 0 && n != count {
+		return nil, nil
+	}
+	width := jxrTIFFTypeWidth[typ]
+	size := uint64(n) * width
+	if size > limit {
+		return nil, &LimitError{Resource: fmt.Sprintf("JPEG XR field %x budget", tag), Limit: limit, Required: size}
+	}
+	if size <= 4 {
+		return entry[8 : 8+size], nil
+	}
+	offset := uint64(d.order.Uint32(entry[8:]))
+	if offset&1 != 0 || offset > d.dataSize() || size > d.dataSize()-offset {
+		return nil, fmt.Errorf("%w: JPEG XR field %x offset", ErrInvalid, tag)
+	}
+	if d.input != nil {
+		if size > uint64(^uint(0)>>1) {
+			return nil, fmt.Errorf("%w: JPEG XR field %x address capacity", ErrLimit, tag)
+		}
+		if err := d.parser.reserve(size); err != nil {
+			return nil, err
+		}
+		data := make([]byte, int(size))
+		if err := d.input.copy(offset, data); err != nil {
+			return nil, err
+		}
+		return data, nil
+	}
+	return d.data[offset : offset+size], nil
+}
+
+// jxrNumber 读取允许为BYTE、USHORT或ULONG的标量字段，不采用错误组合中的数值
+// 入参: tag 字段标识, required 是否为必要字段, fallback 缺省值
+// 返回: uint32 无符号值, error 字段错误
+func (d *jxrDirectory) jxrNumber(tag uint16, required bool, fallback uint32) (uint32, error) {
+	data, err := d.jxrField(tag, 1, 4, 1, 3, 4)
+	if err != nil {
+		return 0, err
+	}
+	if data == nil {
+		if required {
+			return 0, fmt.Errorf("%w: missing JPEG XR field %x", ErrInvalid, tag)
+		}
+		return fallback, nil
+	}
+	switch len(data) {
+	case 1:
+		return uint32(data[0]), nil
+	case 2:
+		return uint32(d.order.Uint16(data)), nil
+	default:
+		return d.order.Uint32(data), nil
+	}
+}
+
+// jxrStreamRangeMin 按给定最小长度校验完整文件中的码流或无压缩数据范围
+// 入参: offsetTag 偏移标签, countTag 长度标签, remainder 是否允许零长度延伸, minSize 最小字节数
+// 返回: uint64 全文件偏移, uint64 数据长度, bool 是否零长度延伸, error 范围或资源错误
+func (d *jxrDirectory) jxrStreamRangeMin(offsetTag, countTag uint16, remainder bool, minSize uint64) (uint64, uint64, bool, error) {
+	offset, err := d.jxrNumber(offsetTag, true, 0)
+	if err != nil {
+		return 0, 0, false, err
+	}
+	count, err := d.jxrNumber(countTag, true, 0)
+	if err != nil {
+		return 0, 0, false, err
+	}
+	if uint64(offset) > d.dataSize() {
+		return 0, 0, false, fmt.Errorf("%w: JPEG XR codestream offset", ErrInvalid)
+	}
+	available := d.dataSize() - uint64(offset)
+	size, usedRemainder := uint64(count), false
+	if count == 0 && remainder {
+		size, usedRemainder = available, true
+	}
+	if size > available && available >= minSize && d.parser.canRecover() {
+		diagOffset := uint64(offset)
+		if d.input != nil {
+			diagOffset += d.input.base
+		}
+		d.parser.addWarning(int64(diagOffset), fmt.Sprintf("JPEG XR container tag 0x%04X byte count %d exceeds available %d, truncated", countTag, size, available))
+		size = available
+	}
+	if size < minSize || size > available {
+		return 0, 0, false, fmt.Errorf("%w: JPEG XR codestream size", ErrInvalid)
+	}
+	return uint64(offset), size, usedRemainder, nil
+}
+
+// jxrStreamViewMin 取得零复制切片或独立有界随机视图，分配固定窗前检查共用预算
+// 入参: offsetTag 偏移标签, countTag 长度标签, remainder 是否允许延伸至文件末尾, minSize 最小字节数
+// 返回: []byte 可选切片, *jxrReaderAt 可选随机视图, uint64 全文件偏移, bool 是否零长度延伸, error 范围、资源或读取错误
+func (d *jxrDirectory) jxrStreamViewMin(offsetTag, countTag uint16, remainder bool, minSize uint64) ([]byte, *jxrReaderAt, uint64, bool, error) {
+	offset, size, usedRemainder, err := d.jxrStreamRangeMin(offsetTag, countTag, remainder, minSize)
+	if err != nil {
+		return nil, nil, 0, false, err
+	}
+	if d.input == nil {
+		return d.data[offset : offset+size], nil, offset, usedRemainder, nil
+	}
+	if err := d.parser.reserve(jxrReaderAtWork); err != nil {
+		return nil, nil, 0, false, err
+	}
+	return nil, &jxrReaderAt{source: d.input.source, ctx: d.input.ctx, base: d.input.base + offset, size: size}, d.input.base + offset, usedRemainder, nil
+}
+
+// container 在共享解析预算内读取首个图像的元数据及码流范围，常规切片输入下不复制码流字节，Sub-IFD与描述标签独立解析
+// 入参: data 完整文件字节, maxPixels 剩余像素预算
+// 返回: jxrContainer 图像容器, error 数据、能力或资源错误
+func (parser *jxrParser) container(data []byte, maxPixels uint64) (jxrContainer, error) {
+	d, err := readJXRDirectory(data)
+	if err != nil {
+		return jxrContainer{}, err
+	}
+	return parser.directoryContainer(d, maxPixels)
+}
+
+// directoryContainer 在共享预算内读取已定位目录，所有资源偏移仍相对于完整文件
+// 入参: d 已校验的原始目录视图, maxPixels 图像像素上限
+// 返回: jxrContainer 当前图像容器, error 元数据、数据或资源错误
+func (parser *jxrParser) directoryContainer(d *jxrDirectory, maxPixels uint64) (jxrContainer, error) {
+	c := jxrContainer{dpi: Resolution{96, 96}, missingBandTags: jxrMissingImageBandTag | jxrMissingAlphaBandTag}
+	d.parser = parser
+	parser.imageOffset, parser.alphaOffset = 0, 0
+	if err := parser.reserve(512); err != nil {
+		return c, err
+	}
+	pixelFormat, err := d.jxrField(0xbc01, 16, 16, 1)
+	if err != nil {
+		return c, err
+	}
+	if pixelFormat == nil {
+		return c, fmt.Errorf("%w: missing JPEG XR pixel format", ErrInvalid)
+	}
+	c.format, err = readJXRPixelFormat(pixelFormat)
+	if err != nil {
+		return c, err
+	}
+	copy(c.pixelFormat[:], pixelFormat)
+	width, err := d.jxrNumber(0xbc80, true, 0)
+	if err != nil {
+		return c, err
+	}
+	height, err := d.jxrNumber(0xbc81, true, 0)
+	if err != nil {
+		return c, err
+	}
+	c.width, c.height = uint64(width), uint64(height)
+	if err := checkJXRDimensions(c.width, c.height, maxPixels); err != nil {
+		return c, err
+	}
+	for i, tag := range []uint16{0xbc82, 0xbc83} {
+		field, e := d.jxrField(tag, 1, 4, 11)
+		if e != nil {
+			return c, e
+		}
+		if field != nil {
+			value := float64(math.Float32frombits(d.order.Uint32(field)))
+			if value > 0 && geometryFinite(value) {
+				if i == 0 {
+					c.dpi.X = value
+				} else {
+					c.dpi.Y = value
+				}
+			}
+		}
+	}
+	c.transform, err = d.jxrNumber(0xbc02, false, 0)
+	if err != nil {
+		return c, err
+	}
+	if c.transform > 7 {
+		c.transform = 0
+	}
+	c.orientation = Orientation(c.transform)
+	uncompressed, err := d.jxrNumber(0xbc03, false, 0)
+	if err != nil {
+		return c, err
+	}
+	if uncompressed > 1 {
+		return c, fmt.Errorf("%w: JPEG XR uncompressed mode value", ErrInvalid)
+	}
+	c.uncompressed = uncompressed == 1
+	imageType, err := d.jxrField(0xbc04, 1, 4, 4)
+	if err != nil {
+		return c, err
+	}
+	if imageType != nil {
+		c.imageType = ImageType(d.order.Uint32(imageType) & 3)
+	}
+	minStreamSize := uint64(8)
+	if c.uncompressed {
+		minStreamSize = 1
+	}
+	c.image, c.imageInput, parser.imageOffset, c.imageRemainder, err = d.jxrStreamViewMin(0xbcc0, 0xbcc1, true, minStreamSize)
+	if err != nil {
+		return c, err
+	}
+	alphaOffset, err := d.jxrField(0xbcc2, 1, 4, 1, 3, 4)
+	if err != nil {
+		return c, err
+	}
+	alphaCount, err := d.jxrField(0xbcc3, 1, 4, 1, 3, 4)
+	if err != nil {
+		return c, err
+	}
+	if (alphaOffset != nil) != (alphaCount != nil) || alphaOffset != nil && !c.format.alpha {
+		return c, fmt.Errorf("%w: JPEG XR separate alpha fields", ErrInvalid)
+	}
+	if alphaOffset != nil {
+		c.alpha, c.alphaInput, parser.alphaOffset, _, err = d.jxrStreamViewMin(0xbcc2, 0xbcc3, false, minStreamSize)
+		if err != nil {
+			return c, err
+		}
+	}
+	for i, tag := range []uint16{0xbcc4, 0xbcc5} {
+		field, e := d.jxrField(tag, 1, 1, 1)
+		if e != nil {
+			return c, e
+		}
+		if field != nil {
+			if c.uncompressed || field[0] > 3 || i == 1 && !c.separateAlpha() {
+				return c, fmt.Errorf("%w: JPEG XR band presence", ErrInvalid)
+			}
+			if i == 0 {
+				c.imageBands = uint32(field[0])
+				c.missingBandTags &^= jxrMissingImageBandTag
+			} else {
+				c.alphaBands = uint32(field[0])
+				c.missingBandTags &^= jxrMissingAlphaBandTag
+			}
+		}
+	}
+	c.description, err = jxrReadDescription(d, parser)
+	if err != nil {
+		return c, err
+	}
+	c.xmp, err = jxrReadContainerBlob(d, parser, 0x02bc, 1, 7)
+	if err != nil {
+		return c, err
+	}
+	c.iptc, err = jxrReadContainerBlob(d, parser, 0x83bb, 1, 7, 4)
+	if err != nil {
+		return c, err
+	}
+	if entry := d.entryFor(0x8769); entry != nil {
+		typ, count := d.order.Uint16(entry[2:]), d.order.Uint32(entry[4:])
+		if typ == 4 && count == 1 {
+			c.exif, err = jxrReadSubIFD(d, parser, uint64(d.order.Uint32(entry[8:])), true)
+			if err != nil {
+				return c, err
+			}
+		}
+	}
+	if entry := d.entryFor(0x8825); entry != nil {
+		typ, count := d.order.Uint16(entry[2:]), d.order.Uint32(entry[4:])
+		if typ == 4 && count == 1 {
+			c.gps, err = jxrReadSubIFD(d, parser, uint64(d.order.Uint32(entry[8:])), false)
+			if err != nil {
+				return c, err
+			}
+		}
+	}
+	c.profile, err = jxrReadContainerBlob(d, parser, 0x8773, 7)
+	if err != nil {
+		return c, err
+	}
+	colorSpace, err := d.jxrField(0xa001, 1, 2, 3)
+	if err != nil {
+		return c, err
+	}
+	if colorSpace != nil {
+		switch d.order.Uint16(colorSpace) {
+		case uint16(ColorHintSRGB):
+			c.colorHint = ColorHintSRGB
+		case uint16(ColorHintUnspecified):
+			c.colorHint = ColorHintUnspecified
+		default:
+			c.colorHint = ColorHintNone
+		}
+	}
+	encoding, err := d.jxrField(0xbc05, 4, 4, 1)
+	if err != nil {
+		return c, err
+	}
+	if encoding != nil {
+		if err := parser.reserve(4); err != nil {
+			return c, err
+		}
+		c.encoding = &ColorEncoding{Primaries: encoding[0], Transfer: encoding[1], Matrix: encoding[2], FullRange: encoding[3]&1 != 0}
+	}
+	if err := checkJXRColorMetadata(c.format, c.colorHint, c.encoding); err != nil {
+		return c, err
+	}
+	declarations, err := d.jxrField(0xbc06, 0, math.MaxUint32, 1)
+	if err != nil {
+		return c, err
+	}
+	if declarations != nil {
+		if c.uncompressed {
+			return c, fmt.Errorf("%w: JPEG XR profile declarations in uncompressed mode", ErrInvalid)
+		}
+		b := jxrBits{data: declarations, parser: parser}
+		c.profiles, err = parser.profiles(&b, uint64(len(declarations)))
+		if err != nil {
+			return c, err
+		}
+	}
+	return c, nil
+}
+
+// scan 递归扫描单个Sub-IFD及其所有外部值和嵌套子目录，执行边界、环路、深度与总容量检查
+// 入参: offset 当前Sub-IFD相对源起点的偏移, depth 当前递归深度
+// 返回: *jxrSubIFDNode 已校验子目录节点, error 偏移、类型、环路、读取或资源错误
+func (s *jxrSubIFDScan) scan(offset uint64, depth int) (*jxrSubIFDNode, error) {
+	if err := s.parser.check(); err != nil {
+		return nil, err
+	}
+	if depth > jxrMaxSubIFDDepth {
+		return nil, fmt.Errorf("%w: JPEG XR Sub-IFD nesting depth", ErrLimit)
+	}
+	if s.nodes >= jxrMaxSubIFDNodes {
+		return nil, fmt.Errorf("%w: JPEG XR Sub-IFD node count", ErrLimit)
+	}
+	if offset < s.minOffset || offset&1 != 0 || offset > s.size || s.size-offset < 2 {
+		return nil, fmt.Errorf("%w: JPEG XR Sub-IFD offset", ErrInvalid)
+	}
+	if slices.Contains(s.ancestors, offset) {
+		return nil, fmt.Errorf("%w: JPEG XR Sub-IFD cycle", ErrInvalid)
+	}
+	swap := s.order == binary.BigEndian
+	s.nodes++
+	s.ancestors = append(s.ancestors, offset)
+	defer func() { s.ancestors = s.ancestors[:len(s.ancestors)-1] }()
+	var countBytes [2]byte
+	if err := s.readBytes(offset, countBytes[:]); err != nil {
+		return nil, err
+	}
+	count := uint64(s.order.Uint16(countBytes[:]))
+	tableLen := count*12 + 6
+	if count == 0 || tableLen > s.size-offset {
+		return nil, fmt.Errorf("%w: JPEG XR Sub-IFD size", ErrInvalid)
+	}
+	table, err := s.sliceBytes(offset, tableLen)
+	if err != nil {
+		return nil, err
+	}
+	if s.strictNext && s.order.Uint32(table[2+count*12:]) != 0 {
+		return nil, fmt.Errorf("%w: JPEG XR Sub-IFD next offset", ErrInvalid)
+	}
+	if err := s.addTotal(tableLen); err != nil {
+		return nil, err
+	}
+	outTable := table
+	if swap {
+		if err := s.reserveTemp(tableLen); err != nil {
+			return nil, err
+		}
+		outTable = make([]byte, len(table))
+		binary.LittleEndian.PutUint16(outTable[0:2], uint16(count))
+	}
+	node := &jxrSubIFDNode{table: outTable, count: count, totalBytes: tableLen}
+	prevTag, ordered := -1, true
+	for i := range count {
+		if err := s.parser.check(); err != nil {
+			return nil, err
+		}
+		entry := table[2+i*12 : 2+(i+1)*12]
+		tag, typ, n := s.order.Uint16(entry), s.order.Uint16(entry[2:]), uint64(s.order.Uint32(entry[4:]))
+		if int(tag) <= prevTag {
+			ordered = false
+		}
+		prevTag = int(tag)
+		width := jxrExifTypeWidth(typ)
+		if width == 0 {
+			return nil, fmt.Errorf("%w: JPEG XR Sub-IFD field type", ErrInvalid)
+		}
+		if n > math.MaxUint32/width {
+			return nil, fmt.Errorf("%w: JPEG XR Sub-IFD field length", ErrInvalid)
+		}
+		fieldBytes := n * width
+		nested := jxrIsNestedSubIFD(tag, typ, n, s.allowInterop)
+		if swap {
+			outEntry := outTable[2+i*12 : 2+(i+1)*12]
+			binary.LittleEndian.PutUint16(outEntry[0:2], tag)
+			binary.LittleEndian.PutUint16(outEntry[2:4], typ)
+			binary.LittleEndian.PutUint32(outEntry[4:8], uint32(n))
+			if !nested && fieldBytes <= 4 {
+				copy(outEntry[8:8+fieldBytes], entry[8:8+fieldBytes])
+				jxrSwapTIFFEndian(outEntry[8:8+fieldBytes], typ)
+			}
+		}
+		if nested {
+			if n == 1 {
+				childOffset := uint64(s.order.Uint32(entry[8:]))
+				child, err := s.scan(childOffset, depth+1)
+				if err != nil {
+					return nil, err
+				}
+				node.totalBytes += child.totalBytes
+				node.entries = append(node.entries, jxrSubIFDEntry{index: int(i), subIFD: true, children: []*jxrSubIFDNode{child}})
+			} else {
+				if n > uint64(jxrMaxSubIFDNodes-s.nodes) {
+					return nil, fmt.Errorf("%w: JPEG XR Sub-IFD node count", ErrLimit)
+				}
+				arrayOffset := uint64(s.order.Uint32(entry[8:]))
+				if arrayOffset < s.minOffset || arrayOffset > s.size || fieldBytes > s.size-arrayOffset {
+					return nil, fmt.Errorf("%w: JPEG XR Sub-IFD pointer array offset", ErrInvalid)
+				}
+				if err := s.addTotal(fieldBytes); err != nil {
+					return nil, err
+				}
+				node.totalBytes += fieldBytes
+				rawOffsets, err := s.sliceBytes(arrayOffset, fieldBytes)
+				if err != nil {
+					return nil, err
+				}
+				children := make([]*jxrSubIFDNode, int(n))
+				for ci := range int(n) {
+					childOffset := uint64(s.order.Uint32(rawOffsets[ci*4:]))
+					child, err := s.scan(childOffset, depth+1)
+					if err != nil {
+						return nil, err
+					}
+					node.totalBytes += child.totalBytes
+					children[ci] = child
+				}
+				node.entries = append(node.entries, jxrSubIFDEntry{index: int(i), subIFD: true, children: children})
+			}
+		} else if fieldBytes > 4 {
+			fieldOffset := uint64(s.order.Uint32(entry[8:]))
+			if fieldOffset < s.minOffset || fieldOffset > s.size || fieldBytes > s.size-fieldOffset {
+				return nil, fmt.Errorf("%w: JPEG XR Sub-IFD field offset", ErrInvalid)
+			}
+			padded := (fieldBytes + 1) &^ 1
+			if err := s.addTotal(padded); err != nil {
+				return nil, err
+			}
+			node.totalBytes += padded
+			node.entries = append(node.entries, jxrSubIFDEntry{index: int(i), typ: typ, srcOffset: fieldOffset, size: fieldBytes, swapEndian: swap})
+		}
+	}
+	if !ordered {
+		if err := s.reserveTemp(count*24 + tableLen); err != nil {
+			return nil, err
+		}
+		orderList := make([]jxrSubIFDOrder, int(count))
+		for i := range int(count) {
+			if i&1023 == 0 {
+				if err := s.parser.check(); err != nil {
+					return nil, err
+				}
+			}
+			orderList[i] = jxrSubIFDOrder{tag: binary.LittleEndian.Uint16(outTable[2+i*12:]), index: i}
+		}
+		slices.SortFunc(orderList, func(a, b jxrSubIFDOrder) int {
+			return cmp.Compare(a.tag, b.tag)
+		})
+		for i := 1; i < len(orderList); i++ {
+			if i&1023 == 0 {
+				if err := s.parser.check(); err != nil {
+					return nil, err
+				}
+			}
+			if orderList[i].tag == orderList[i-1].tag {
+				return nil, fmt.Errorf("%w: JPEG XR Sub-IFD duplicate tag", ErrInvalid)
+			}
+		}
+		newIndex := make([]int, int(count))
+		sortedTable := make([]byte, len(outTable))
+		binary.LittleEndian.PutUint16(sortedTable[0:2], uint16(count))
+		for newPos, item := range orderList {
+			if newPos&1023 == 0 {
+				if err := s.parser.check(); err != nil {
+					return nil, err
+				}
+			}
+			newIndex[item.index] = newPos
+			copy(sortedTable[2+newPos*12:2+(newPos+1)*12], outTable[2+item.index*12:2+(item.index+1)*12])
+		}
+		for ei := range node.entries {
+			node.entries[ei].index = newIndex[node.entries[ei].index]
+		}
+		slices.SortFunc(node.entries, func(a, b jxrSubIFDEntry) int {
+			return cmp.Compare(a.index, b.index)
+		})
+		node.table = sortedTable
+	}
+	return node, nil
+}
+
+// sliceBytes 按指定偏移与长度取得当前数据源的字节视图，随机输入按临时预算分配读取
+// 入参: offset 相对源起点的偏移, length 需读取的字节长度
+// 返回: []byte 数据视图或临时拷贝, error 预算、读取或取消错误
+func (s *jxrSubIFDScan) sliceBytes(offset, length uint64) ([]byte, error) {
+	if s.d != nil && s.d.input != nil {
+		if err := s.reserveTemp(length); err != nil {
+			return nil, err
+		}
+		buf := make([]byte, int(length))
+		if err := s.readBytes(offset, buf); err != nil {
+			return nil, err
+		}
+		return buf, nil
+	}
+	if s.d != nil {
+		return s.d.data[offset : offset+length], nil
+	}
+	return s.raw[offset : offset+length], nil
+}
+
+// readBytes 从当前数据源的指定偏移读取字节到目标切片
+// 入参: offset 相对源起点的偏移, dst 目标切片
+// 返回: error 范围、读取或取消错误
+func (s *jxrSubIFDScan) readBytes(offset uint64, dst []byte) error {
+	if s.d != nil && s.d.input != nil {
+		s.d.input.ctx = s.parser.ctx
+		return s.d.input.copy(offset, dst)
+	}
+	if s.d != nil {
+		copy(dst, s.d.data[offset:offset+uint64(len(dst))])
+		return nil
+	}
+	copy(dst, s.raw[offset:offset+uint64(len(dst))])
+	return nil
+}
+
+// reserveTemp 为扫描期临时切片预留解析内存并记录以便结束后归还
+// 入参: amount 新增字节数
+// 返回: error 资源限制错误
+func (s *jxrSubIFDScan) reserveTemp(amount uint64) error {
+	if err := s.parser.reserve(amount); err != nil {
+		return err
+	}
+	s.tempWork += amount
+	return nil
+}
+
+// addTotal 累加整棵子目录树重定位后的总字节数并检查32位偏移容量上限
+// 入参: amount 新增字节数
+// 返回: error 超出容量上限时返回资源错误
+func (s *jxrSubIFDScan) addTotal(amount uint64) error {
+	if amount > math.MaxUint32 || s.totalBytes > math.MaxUint32-amount {
+		return fmt.Errorf("%w: JPEG XR Sub-IFD payload capacity", ErrLimit)
+	}
+	s.totalBytes += amount
+	return nil
+}
+
+// dataSize 返回目录所在完整文件的逻辑长度，不将随机输入误当成目录局部字节
+// 返回: uint64 全文件范围
+func (d *jxrDirectory) dataSize() uint64 {
+	if d.input != nil {
+		return d.input.size
+	}
+	return uint64(len(d.data))
+}
+
+// storageWork 返回随机目录的独立临时容量，普通目录只引用已计入预算的完整切片
+// 返回: uint64 目录工作容量
+func (d *jxrDirectory) storageWork() uint64 {
+	if d.input != nil {
+		return uint64(134 + len(d.entries))
+	}
+	return 0
+}
+
+// entryFor 在已校验的有序目录原始字节中二分定位字段，不为标签建立额外索引
+// 入参: tag 字段标识
+// 返回: []byte 十二字节目录项，不存在时返回nil
+func (d *jxrDirectory) entryFor(tag uint16) []byte {
+	index := sort.Search(len(d.entries)/12, func(n int) bool { return d.order.Uint16(d.entries[n*12:]) >= tag })
+	if index == len(d.entries)/12 || d.order.Uint16(d.entries[index*12:]) != tag {
+		return nil
+	}
+	return d.entries[index*12 : (index+1)*12]
+}
+
+// setInfoMetadata 将图像信息中的分辨率、颜色声明及可选文件元数据复制到容器结构，并按方向变换调整分辨率轴向
+// 入参: info 已合并选项覆盖的图像信息
+func (c *jxrContainer) setInfoMetadata(info Info) {
+	c.dpi, c.colorHint, c.encoding, c.imageType = info.Resolution, info.ColorHint, info.ColorEncoding, info.ImageType
+	if c.transform&4 != 0 {
+		c.dpi.X, c.dpi.Y = c.dpi.Y, c.dpi.X
+	}
+	if len(info.ICCProfile) != 0 {
+		c.profile = info.ICCProfile
+	}
+	if len(info.EXIF) != 0 {
+		c.exif = info.EXIF
+	}
+	if len(info.GPS) != 0 {
+		c.gps = info.GPS
+	}
+	if len(info.XMP) != 0 {
+		c.xmp = info.XMP
+	}
+	if len(info.IPTC) != 0 {
+		c.iptc = info.IPTC
+	}
+	if !jxrDescriptionEmpty(info.Description) {
+		c.description = info.Description
+	}
+}
+
 // bytes 返回当前读取窗内的连续字节，检查ReaderAt协议并保留非EOF底层错误
 // 入参: at 视图内绝对偏移, count 至多五个字节
 // 返回: []byte 窗口视图，在下一次填充前有效, error 范围、取消、底层或协议错误
@@ -1850,25 +1985,6 @@ func (r *jxrReaderAt) copy(at uint64, data []byte) error {
 func (s *jxrBytesSink) Write(p []byte) (int, error) {
 	s.data = p
 	return len(p), nil
-}
-
-// jxrBytesReaderSlice 识别*bytes.Reader并在不修改原读取器游标的前提下零拷贝取得[0,size)底层只读切片
-// 入参: r 随机输入接口, size 声明读取字节长度
-// 返回: []byte 底层只读切片, bool 是否满足零拷贝直读条件
-func jxrBytesReaderSlice(r io.ReaderAt, size int64) ([]byte, bool) {
-	br, ok := r.(*bytes.Reader)
-	if !ok || br == nil || size < 0 || size > br.Size() || uint64(size) > uint64(^uint(0)>>1) {
-		return nil, false
-	}
-	clone := *br
-	if _, err := clone.Seek(0, io.SeekStart); err != nil {
-		return nil, false
-	}
-	var sink jxrBytesSink
-	if _, err := clone.WriteTo(&sink); err != nil || int64(len(sink.data)) < size {
-		return nil, false
-	}
-	return sink.data[:int(size):int(size)], true
 }
 
 // dataWork 返回解码器自身持有的输入字节容量，零拷贝借用输入不计入库内分配内存
@@ -1973,52 +2089,6 @@ func (parser *jxrParser) directoryAt(input *jxrReaderAt, offset uint64) (jxrDire
 	return directory, nil
 }
 
-// fileDecoderAt 解析容器首目录及双流有界视图，不持有目录临时缓冲或完整压缩文件
-// 入参: ctx Context, input 已预留固定窗的完整文件视图, parser 共享解析预算, limits 解码上限, keepOrientation 是否保留原始编码方向
-// 返回: *Decoder 独立元数据及随机源, error 容器、码流、读取或资源错误
-func fileDecoderAt(ctx context.Context, input *jxrReaderAt, parser *jxrParser, limits Limits, keepOrientation bool) (*Decoder, error) {
-	if input.size > math.MaxUint32 {
-		return nil, fmt.Errorf("%w: JPEG XR file size", ErrLimit)
-	}
-	field, err := input.bytes(4, 4)
-	if err != nil {
-		return nil, err
-	}
-	var header [8]byte
-	copy(header[:4], "II\xbc\x01")
-	copy(header[4:], field)
-	directory, err := parser.directoryAt(input, uint64(binary.LittleEndian.Uint32(header[4:])))
-	if err != nil {
-		return nil, err
-	}
-	container, err := parser.directoryContainer(&directory, limits.MaxPixels)
-	if err != nil {
-		return nil, err
-	}
-	source, err := parser.containerSource(&container, limits.MaxPixels)
-	if err != nil {
-		return nil, err
-	}
-	if keepOrientation {
-		source.container.transform = 0
-	}
-	info, err := parser.info(&source)
-	if err != nil {
-		return nil, err
-	}
-	if err := ctx.Err(); err != nil {
-		return nil, err
-	}
-	extra := uint64(cap(container.profile)) + uint64(cap(container.exif)) + uint64(cap(container.gps)) + uint64(cap(container.xmp)) + uint64(cap(container.iptc))
-	decoder := &Decoder{data: header[:], source: source, info: info, limits: limits, fileInput: input, inputExtra: extra, legacyHighpassPrediction: parser.legacyHighpassPrediction, keepOrientation: keepOrientation, warning: parser.warning, diagnostics: parser.diagnostics}
-	decoder.bindInputContext(nil)
-	if err := decoder.checkInfoCopy(); err != nil {
-		return nil, err
-	}
-	parser.emitWarnings()
-	return decoder, nil
-}
-
 // imageDirectoryAt 取得已经通过文件头校验的目录，随机输入分配受调用方剩余容量约束
 // 入参: ctx Context, offset 全文件偏移, maximum 本次目录可用临时容量
 // 返回: jxrDirectory 原始目录视图, error 目录、资源或读取错误
@@ -2039,56 +2109,6 @@ func (parser *jxrParser) codedSource(data []byte, maxPixels uint64) (jxrRasterSo
 		return jxrRasterSource{}, err
 	}
 	return jxrCodedSource(s, data), nil
-}
-
-// jxrCodedSource 根据已校验的独立码流生成原生源，随机输入不需要完整码流切片
-// 入参: s 已校验独立码流, data 可选完整输入切片
-// 返回: jxrRasterSource 原生图像源
-func jxrCodedSource(s jxrStream, data []byte) jxrRasterSource {
-	f := jxrCodedFormat(&s)
-	f.name = codedPixelFormatName(f)
-	h := &s.header
-	return jxrRasterSource{format: FormatCodestream, primary: s, container: jxrContainer{width: h.width, height: h.height, format: f, transform: uint32(h.transform), orientation: Orientation(h.transform), image: data, imageBands: uint32(s.primary.bands)}}
-}
-
-// jxrCodedFormat 根据独立码流的输出语法确定颜色及数值格式
-// 入参: s 已解析码流
-// 返回: jxrPixelFormat 输出格式
-func jxrCodedFormat(s *jxrStream) jxrPixelFormat {
-	h := &s.header
-	channels := s.primary.channels
-	switch h.color {
-	case 0:
-		channels = 1
-	case 1, 2, 3, 7, 8:
-		channels = 3
-	case 4, 5:
-		channels = 4
-	}
-	number := uint8(jxrUnsigned)
-	switch h.depth {
-	case 3:
-		number = jxrFixed16
-	case 4:
-		number = jxrHalf
-	case 6:
-		number = jxrFixed32
-	case 7:
-		number = jxrFloat
-	}
-	if h.color == 8 {
-		number = jxrRGBE
-	}
-	return jxrPixelFormat{channels: channels, color: h.color, depth: h.depth, number: number, alpha: h.alpha, premultiply: h.alpha && h.premultiply}
-}
-
-// codedPixelFormatName 生成独立码流的标准颜色及位深名称，不包含文件GUID元数据
-// 入参: format 标准输出格式
-// 返回: string 原生格式名称
-func codedPixelFormatName(format jxrPixelFormat) string {
-	colors := [...]string{"Gray", "YCC420", "YCC422", "YCC444", "CMYK", "CMYKDIRECT", "NComponent", "RGB", "RGBE"}
-	depths := [...]string{"1", "8", "16", "Fixed16", "Half", "", "Fixed32", "Float", "5", "10", "565", "", "", "", "", "1"}
-	return fmt.Sprintf("%s/%s", colors[format.color], depths[format.depth])
 }
 
 // info 根据输出采样、裁剪及方向生成图像与分量网格，不推断未指定的色度中心
@@ -2196,26 +2216,6 @@ func (s *jxrRasterSource) sampleCount() uint64 {
 		samples += count
 	}
 	return samples
-}
-
-// jxrWritableProfileLevel 检查档位与级别组合是否允许编码输出，拒绝保留值
-// 入参: declaration 待输出声明
-// 返回: bool 是否为已定义且保留位全零的输出组合
-func jxrWritableProfileLevel(declaration jxrProfileLevel) bool {
-	if declaration.reserved != 0 {
-		return false
-	}
-	switch declaration.profile {
-	case 44, 55, 66, jxrDefaultProfile:
-	default:
-		return false
-	}
-	switch declaration.level {
-	case 4, 8, 16, 32, 64, 128, jxrDefaultLevel:
-		return true
-	default:
-		return false
-	}
 }
 
 // profiles 在输入范围与共享预算内预扫描并去重档次级别声明，失败时归还新增预留

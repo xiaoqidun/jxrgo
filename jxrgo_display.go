@@ -712,651 +712,6 @@ func jxrWriteUpsampledDirect64Row(ctx context.Context, layout *jxrUpsampledViewL
 	return nil
 }
 
-// Display 按分量相位将原生图像绘制为十六位非预乘sRGB图像，不修改原图也不构造整幅重采样中间图
-// 未知色度相位按ITU-T T.832默认居中相位处理；色彩按Transform优先、ApplyICC内建ICC或默认CICP与BT.2446方法A策略转换
-// 入参: ctx Context，nil采用Background, opts 显示策略及限制，nil采用默认值
-// 返回: *image.NRGBA64 独立显示图像, error 参数、颜色、数值、资源、变换或取消错误
-func (r *Raster) Display(ctx context.Context, opts *DisplayOptions) (*image.NRGBA64, error) {
-	if ctx == nil {
-		ctx = context.Background()
-	}
-	img, err := r.display(ctx, opts)
-	if err != nil {
-		return nil, wrapJXRError("Raster.Display", err)
-	}
-	return img, nil
-}
-
-// display 执行原生分量的十六位sRGB显示转换，由公开入口统一归一化错误
-// 入参: ctx 已规范化Context, opts 显示策略及限制
-// 返回: *image.NRGBA64 独立显示图像, error 参数、颜色、数值、资源、变换或取消错误
-func (r *Raster) display(ctx context.Context, opts *DisplayOptions) (*image.NRGBA64, error) {
-	if err := ctx.Err(); err != nil {
-		return nil, err
-	}
-	if r == nil || r.Bounds().Empty() || r.info.Channels < 1 || r.info.Channels > rasterMaxComponents {
-		return nil, fmt.Errorf("%w: display raster", ErrInvalid)
-	}
-	filter, limits, intent, peakNits := ResampleNearest, DefaultLimits(), IntentRelative, 0.0
-	var transform ColorTransform
-	if opts != nil {
-		filter, limits, transform, intent, peakNits = opts.Filter, opts.Limits.normalized(), opts.Transform, opts.Intent, opts.HDRPeakNits
-	}
-	if filter > ResampleBilinear {
-		return nil, fmt.Errorf("%w: display filter", ErrInvalid)
-	}
-	if intent > IntentAbsolute {
-		return nil, fmt.Errorf("%w: display rendering intent", ErrInvalid)
-	}
-	if !geometryFinite(peakNits) || peakNits < 0 {
-		return nil, fmt.Errorf("%w: display HDR peak luminance", ErrInvalid)
-	}
-	info := r.info
-	bounds := info.Bounds
-	count := info.Channels
-	if info.Alpha {
-		count++
-	}
-	if count != len(info.Components) {
-		return nil, fmt.Errorf("%w: display components", ErrInvalid)
-	}
-	managed := transform == nil && opts != nil && opts.ApplyICC
-	var mapping jxrDisplayMapping
-	if transform == nil && !managed {
-		var err error
-		mapping, err = jxrBasicRasterDisplay(info, peakNits)
-		if err != nil {
-			return nil, err
-		}
-	}
-	pixels := uint64(bounds.Dx()) * uint64(bounds.Dy())
-	scratch := uint64(512) + uint64(count)*136
-	if pixels > limits.MaxPixels {
-		return nil, &LimitError{Resource: "max pixels", Limit: limits.MaxPixels, Required: pixels, Detail: "display pixels"}
-	}
-	maxInt := uint64(^uint(0) >> 1)
-	if pixels > maxInt/8 {
-		return nil, &LimitError{Resource: "max memory bytes", Limit: maxInt, Required: jxrSaturatedMul(pixels, 8), Detail: "display output memory"}
-	}
-	if scratch > limits.MaxMemoryBytes || pixels > (limits.MaxMemoryBytes-scratch)/8 {
-		return nil, &LimitError{Resource: "max memory bytes", Limit: limits.MaxMemoryBytes, Required: jxrSaturatedAdd(scratch, jxrSaturatedMul(pixels, 8)), Detail: "display working memory"}
-	}
-	if err := ctx.Err(); err != nil {
-		return nil, err
-	}
-	if managed {
-		var err error
-		mapping, err = jxrManagedRasterDisplay(ctx, info, limits.MaxMemoryBytes-scratch-pixels*8, peakNits, intent)
-		if err != nil {
-			return nil, err
-		}
-	}
-	return renderJXRDisplay(ctx, r, info, mapping, filter, transform)
-}
-
-// NewLinearReader 为原生图像创建按行读取未裁剪线性scRGB浮点像素的读取器，不修改原图也不分配整幅输出缓冲
-// 支持灰度、RGB、全十六种YCC子采样及CMYK与多通道ICC图像，未知色度相位按标准居中相位处理
-// 入参: ctx Context，nil采用Background, opts 线性读取配置，nil默认双线性滤波
-// 返回: *LinearReader 线性行读取器, error 参数、颜色、资源或取消错误
-func (r *Raster) NewLinearReader(ctx context.Context, opts *LinearOptions) (*LinearReader, error) {
-	if ctx == nil {
-		ctx = context.Background()
-	}
-	reader, err := r.newLinearReader(ctx, opts)
-	if err != nil {
-		return nil, wrapJXRError("Raster.NewLinearReader", err)
-	}
-	return reader, nil
-}
-
-// newLinearReader 执行LinearReader的预算校验、色彩管线装配与分量绑定，由公开入口归一化错误
-// 入参: ctx 已规范化Context, opts 线性读取配置
-// 返回: *LinearReader 线性行读取器, error 参数、颜色、资源或取消错误
-func (r *Raster) newLinearReader(ctx context.Context, opts *LinearOptions) (*LinearReader, error) {
-	if err := ctx.Err(); err != nil {
-		return nil, err
-	}
-	if r == nil || r.Bounds().Empty() || r.info.Channels < 1 || r.info.Channels > rasterMaxComponents {
-		return nil, fmt.Errorf("%w: linear reader raster", ErrInvalid)
-	}
-	filter, limits, intent, peakNits := ResampleBilinear, DefaultLimits(), IntentRelative, 0.0
-	applyCICP, applyICC, unpremultiply := false, false, false
-	if opts != nil {
-		filter, limits, intent, peakNits = opts.Filter, opts.Limits.normalized(), opts.Intent, opts.HDRPeakNits
-		applyCICP, applyICC, unpremultiply = opts.ApplyCICP, opts.ApplyICC, opts.Unpremultiply
-	}
-	if filter > ResampleBilinear {
-		return nil, fmt.Errorf("%w: linear reader filter", ErrInvalid)
-	}
-	if intent > IntentAbsolute {
-		return nil, fmt.Errorf("%w: linear reader rendering intent", ErrInvalid)
-	}
-	if !geometryFinite(peakNits) || peakNits < 0 {
-		return nil, fmt.Errorf("%w: linear reader HDR peak luminance", ErrInvalid)
-	}
-	info := r.info
-	count := info.Channels
-	if info.Alpha {
-		count++
-	}
-	if count != len(info.Components) {
-		return nil, fmt.Errorf("%w: linear reader components", ErrInvalid)
-	}
-	scratch := uint64(512) + uint64(count)*136
-	if scratch > limits.MaxMemoryBytes {
-		return nil, &LimitError{Resource: "max memory bytes", Limit: limits.MaxMemoryBytes, Required: scratch, Detail: "linear reader working memory"}
-	}
-	var mapping jxrDisplayMapping
-	defaultLinear := false
-	switch {
-	case applyICC && len(info.ICCProfile) != 0:
-		icc, err := jxrReadICCTransform(ctx, info.ICCProfile, info, limits.MaxMemoryBytes-scratch, intent)
-		if err != nil {
-			return nil, err
-		}
-		mapping.icc = icc
-	case applyCICP && info.ColorEncoding != nil:
-		var supported bool
-		mapping, supported = jxrCICPDisplay(info, *info.ColorEncoding, peakNits)
-		if !supported {
-			return nil, fmt.Errorf("%w: linear CICP color interpretation", ErrUnsupported)
-		}
-	default:
-		if info.ColorHint == ColorHintUnspecified {
-			return nil, fmt.Errorf("%w: unspecified linear color space", ErrUnsupported)
-		}
-		switch info.ColorSpace {
-		case ColorGray:
-			if info.Channels != 1 {
-				return nil, fmt.Errorf("%w: linear gray channels", ErrUnsupported)
-			}
-			defaultLinear = true
-		case ColorRGB:
-			if info.Channels != 3 {
-				return nil, fmt.Errorf("%w: linear RGB channels", ErrUnsupported)
-			}
-			defaultLinear = true
-		case ColorYCC:
-			var supported bool
-			mapping, supported = jxrCICPDisplay(info, ColorEncoding{Primaries: 1, Transfer: 13, Matrix: 5, FullRange: true}, 0)
-			if !supported {
-				return nil, fmt.Errorf("%w: linear YCC channels", ErrUnsupported)
-			}
-		case ColorCMYK, ColorCMYKDirect:
-			if info.Channels != 4 {
-				return nil, fmt.Errorf("%w: linear CMYK channels", ErrUnsupported)
-			}
-			defaultLinear = true
-		default:
-			return nil, fmt.Errorf("%w: linear color interpretation", ErrUnsupported)
-		}
-	}
-	components := make([]Component, count)
-	for index := range count {
-		if index&1023 == 0 {
-			if err := ctx.Err(); err != nil {
-				return nil, err
-			}
-		}
-		var err error
-		components[index], err = r.component(index)
-		if err != nil {
-			return nil, err
-		}
-	}
-	useNearest := filter == ResampleNearest && info.Bounds.Min == (image.Point{})
-	var xTaps [][]jxrAxisTap
-	if mapping.icc.channels == 0 && (!useNearest || info.ColorSpace == ColorYCC) {
-		xTaps = buildJXRAxisTaps(components, info.Bounds.Dx(), filter, min(limits.MaxMemoryBytes-scratch, uint64(1<<20)))
-	}
-	return &LinearReader{
-		raster:        r,
-		info:          info,
-		components:    components,
-		xTaps:         xTaps,
-		mapping:       mapping,
-		filter:        filter,
-		unpremultiply: unpremultiply,
-		defaultLinear: defaultLinear,
-		useNearest:    useNearest,
-	}, ctx.Err()
-}
-
-// ReadRow 读取指定显示行并按每像素红、绿、蓝、透明度四个float64写入dst，输出未裁剪的D65线性scRGB
-// dst长度须不少于图像宽度乘以四，当源Raster保持只读时支持多Goroutine安全并发调用
-// 入参: ctx Context，nil采用Background, y 目标行坐标, dst 输出浮点切片
-// 返回: error 参数、坐标、数值或取消错误
-func (lr *LinearReader) ReadRow(ctx context.Context, y int, dst []float64) error {
-	if ctx == nil {
-		ctx = context.Background()
-	}
-	if err := lr.readRow(ctx, y, dst); err != nil {
-		return wrapJXRError("LinearReader.ReadRow", err)
-	}
-	return nil
-}
-
-// readRow 执行单行原生采样、线性色彩转换及预乘处理，由公开入口归一化错误
-// 入参: ctx 已规范化Context, y 目标行坐标, dst 输出浮点切片
-// 返回: error 参数、坐标、数值或取消错误
-func (lr *LinearReader) readRow(ctx context.Context, y int, dst []float64) error {
-	if err := ctx.Err(); err != nil {
-		return err
-	}
-	if lr == nil || lr.raster == nil {
-		return fmt.Errorf("%w: nil linear reader", ErrInvalid)
-	}
-	bounds := lr.info.Bounds
-	width, height := bounds.Dx(), bounds.Dy()
-	row := y - bounds.Min.Y
-	if row < 0 || row >= height || int64(len(dst)) < int64(width)*4 {
-		return fmt.Errorf("%w: linear reader row or destination", ErrInvalid)
-	}
-	if width == 0 {
-		return ctx.Err()
-	}
-	if lr.mapping.icc.fast8 != nil {
-		if interleaved, ok := jxrFastICC8Layout(lr.raster, lr.info, &lr.mapping.icc); ok {
-			jxrConvertICCFast8RowLinear(&lr.mapping.icc, lr.raster, interleaved, row, width, dst[:width*4])
-			return ctx.Err()
-		}
-	} else if lr.mapping.icc.canFastCLUTRow() {
-		if precision, interleaved, ok := jxrFastICCCLUTLayout(lr.raster, lr.info, &lr.mapping.icc); ok {
-			jxrConvertICCCLUTRowLinear(&lr.mapping.icc, lr.raster, precision, interleaved, row, width, dst[:width*4])
-			return ctx.Err()
-		}
-	} else if lr.mapping.icc.canFastMatrix16Row() {
-		if interleaved, ok := jxrFastICCMatrix16Layout(lr.raster, lr.info, &lr.mapping.icc); ok {
-			jxrConvertICCMatrix16RowLinear(&lr.mapping.icc, lr.raster, interleaved, row, width, dst[:width*4])
-			return ctx.Err()
-		}
-	} else if lr.mapping.icc.channels == 0 && lr.mapping.cicp.transfer == 0 {
-		if precision, interleaved, ok := jxrFastFullUnsignedLayout(lr.raster, lr.info); ok {
-			srcLinear := lr.mapping.linear
-			if lr.defaultLinear {
-				srcLinear = lr.info.Linear
-			}
-			return jxrReadLinearUnsignedFullRow(ctx, lr.raster, lr.info, precision, interleaved, srcLinear, lr.unpremultiply, row, width, dst[:width*4])
-		}
-	} else if lr.mapping.icc.channels == 0 && lr.mapping.cicp.transfer != 0 && lr.mapping.cicp.transfer != 16 && lr.mapping.cicp.transfer != 18 && lr.info.ColorSpace == ColorYCC && jxrIsStandardYCCMatrix(lr.mapping.cicp.matrixCode) {
-		if precision, interleaved, ok := jxrFastYCCLayout(lr.raster, lr.info); ok {
-			var taps []jxrAxisTap
-			if len(lr.xTaps) > 1 {
-				taps = lr.xTaps[1]
-			}
-			return jxrReadLinearYCCRow(ctx, lr.raster, lr.info, &lr.mapping.cicp, precision, interleaved, lr.filter, lr.unpremultiply, row, width, height, taps, dst[:width*4])
-		}
-	}
-	count := len(lr.components)
-	var valueStorage [9]float64
-	values := valueStorage[:]
-	if count > len(values) {
-		values = make([]float64, count)
-	} else {
-		values = values[:count]
-	}
-	var samplerStorage [9]jxrRowSampler
-	samplers := samplerStorage[:]
-	if !lr.useNearest {
-		if count > len(samplers) {
-			samplers = make([]jxrRowSampler, count)
-		} else {
-			samplers = samplers[:count]
-		}
-		for index, component := range lr.components {
-			var taps []jxrAxisTap
-			if index < len(lr.xTaps) {
-				taps = lr.xTaps[index]
-			}
-			samplers[index].prepareWithTaps(component, row, width, height, lr.filter, taps)
-		}
-	}
-	for x := range width {
-		if x&1023 == 0 {
-			if err := ctx.Err(); err != nil {
-				return err
-			}
-		}
-		if lr.useNearest {
-			if err := jxrDisplayNearestPixel(lr.raster, x, row, values); err != nil {
-				return err
-			}
-		} else {
-			for index := range count {
-				var err error
-				values[index], err = samplers[index].sample(x, width)
-				if err != nil {
-					return err
-				}
-			}
-		}
-		alpha := 1.0
-		if lr.info.Alpha {
-			alpha = values[lr.info.Channels]
-		}
-		srcLinear := lr.mapping.linear
-		if lr.defaultLinear {
-			srcLinear = lr.info.Linear
-		}
-		red, green, blue, err := lr.mapping.linearColor(ctx, lr.info, values, alpha, srcLinear, lr.unpremultiply)
-		if err != nil {
-			return err
-		}
-		base := x * 4
-		dst[base], dst[base+1], dst[base+2], dst[base+3] = red, green, blue, alpha
-	}
-	return ctx.Err()
-}
-
-// linearColor 将单个已采样原生像素转换为未裁剪的D65线性scRGB三通道，供LinearReader与ColorConverter复用
-// 入参: ctx 已规范化Context, info 原生描述, values 可复用原生样本工作区, alpha 当前像素透明度, srcLinear 默认分支源是否线性光, unpremultiply 是否解除预乘
-// 返回: float64 线性红、绿、蓝scRGB值, error ICC数值或取消错误
-func (mapping *jxrDisplayMapping) linearColor(ctx context.Context, info Info, values []float64, alpha float64, srcLinear, unpremultiply bool) (float64, float64, float64, error) {
-	if mapping.icc.channels != 0 {
-		repremultiply := false
-		if info.Premultiplied {
-			if !(alpha > 0) || !geometryFinite(alpha) {
-				return 0, 0, 0, nil
-			}
-			for index := range info.Channels {
-				values[index] /= alpha
-			}
-			repremultiply = !unpremultiply
-		}
-		red, green, blue, err := mapping.icc.linearColor(ctx, values)
-		if err != nil {
-			return 0, 0, 0, err
-		}
-		if repremultiply {
-			red *= alpha
-			green *= alpha
-			blue *= alpha
-		}
-		return red, green, blue, nil
-	}
-	if mapping.cicp.transfer != 0 {
-		red, green, blue := mapping.cicp.linearColor(info, values, alpha, unpremultiply)
-		return red, green, blue, nil
-	}
-	if srcLinear && (info.ColorSpace == ColorGray || info.ColorSpace == ColorRGB) {
-		var red, green, blue float64
-		if info.ColorSpace == ColorGray {
-			red, green, blue = values[0], values[0], values[0]
-		} else {
-			red, green, blue = values[0], values[1], values[2]
-		}
-		if info.Premultiplied && unpremultiply {
-			if !(alpha > 0) || !geometryFinite(alpha) {
-				return 0, 0, 0, nil
-			}
-			red /= alpha
-			green /= alpha
-			blue /= alpha
-		}
-		return red, green, blue, nil
-	}
-	repremultiply := false
-	if info.Premultiplied {
-		if !(alpha > 0) || !geometryFinite(alpha) {
-			return 0, 0, 0, nil
-		}
-		for index := range info.Channels {
-			values[index] /= alpha
-		}
-		repremultiply = !unpremultiply
-	}
-	var red, green, blue float64
-	switch info.ColorSpace {
-	case ColorGray:
-		v := jxrCICPInverseTransfer(values[0], 13, true)
-		red, green, blue = v, v, v
-	case ColorRGB:
-		red = jxrCICPInverseTransfer(values[0], 13, true)
-		green = jxrCICPInverseTransfer(values[1], 13, true)
-		blue = jxrCICPInverseTransfer(values[2], 13, true)
-	case ColorCMYK, ColorCMYKDirect:
-		red = jxrCICPInverseTransfer((1-values[0])*(1-values[3]), 13, true)
-		green = jxrCICPInverseTransfer((1-values[1])*(1-values[3]), 13, true)
-		blue = jxrCICPInverseTransfer((1-values[2])*(1-values[3]), 13, true)
-	}
-	if repremultiply {
-		red *= alpha
-		green *= alpha
-		blue *= alpha
-	}
-	return red, green, blue, nil
-}
-
-// NewRGBReader 为原生图像创建按行读取未裁剪设备域RGB浮点像素的读取器，不执行逆传递线性化或内嵌ICC转换
-// 支持灰度、RGB、全十六种YCC子采样及CMYK，对YCC完成相位上采样与矩阵解码，供外部色彩管理管线套用外部ICC
-// 入参: ctx Context，nil采用Background, opts 设备RGB读取配置，nil默认双线性滤波与T.832默认BT.601矩阵
-// 返回: *RGBReader 设备RGB行读取器, error 参数、颜色、资源或取消错误
-func (r *Raster) NewRGBReader(ctx context.Context, opts *RGBOptions) (*RGBReader, error) {
-	if ctx == nil {
-		ctx = context.Background()
-	}
-	reader, err := r.newRGBReader(ctx, opts)
-	if err != nil {
-		return nil, wrapJXRError("Raster.NewRGBReader", err)
-	}
-	return reader, nil
-}
-
-// newRGBReader 执行RGBReader的参数预算校验、YCC矩阵解码器准备与分量绑定，由公开入口归一化错误
-// 入参: ctx 已规范化Context, opts 设备RGB读取配置
-// 返回: *RGBReader 设备RGB行读取器, error 参数、颜色、资源或取消错误
-func (r *Raster) newRGBReader(ctx context.Context, opts *RGBOptions) (*RGBReader, error) {
-	if err := ctx.Err(); err != nil {
-		return nil, err
-	}
-	if r == nil || r.Bounds().Empty() || r.info.Channels < 1 || r.info.Channels > rasterMaxComponents {
-		return nil, fmt.Errorf("%w: RGB reader raster", ErrInvalid)
-	}
-	filter, limits := ResampleBilinear, DefaultLimits()
-	applyCICPMatrix, unpremultiply := false, false
-	if opts != nil {
-		filter, limits = opts.Filter, opts.Limits.normalized()
-		applyCICPMatrix, unpremultiply = opts.ApplyCICPMatrix, opts.Unpremultiply
-	}
-	if filter > ResampleBilinear {
-		return nil, fmt.Errorf("%w: RGB reader filter", ErrInvalid)
-	}
-	info := r.info
-	count := info.Channels
-	if info.Alpha {
-		count++
-	}
-	if count != len(info.Components) {
-		return nil, fmt.Errorf("%w: RGB reader components", ErrInvalid)
-	}
-	scratch := uint64(512) + uint64(count)*136
-	if scratch > limits.MaxMemoryBytes {
-		return nil, &LimitError{Resource: "max memory bytes", Limit: limits.MaxMemoryBytes, Required: scratch, Detail: "RGB reader working memory"}
-	}
-	var ycc jxrYCCDecoder
-	hasYCC := false
-	switch info.ColorSpace {
-	case ColorGray:
-		if info.Channels != 1 {
-			return nil, fmt.Errorf("%w: RGB reader gray channels", ErrUnsupported)
-		}
-	case ColorRGB:
-		if info.Channels != 3 {
-			return nil, fmt.Errorf("%w: RGB reader RGB channels", ErrUnsupported)
-		}
-	case ColorYCC:
-		var encoding *ColorEncoding
-		if applyCICPMatrix {
-			encoding = info.ColorEncoding
-		}
-		var ok bool
-		ycc, ok = jxrNewYCCDecoder(info, encoding)
-		if !ok {
-			return nil, fmt.Errorf("%w: RGB reader YCC layout", ErrUnsupported)
-		}
-		hasYCC = true
-	case ColorCMYK, ColorCMYKDirect:
-		if info.Channels != 4 {
-			return nil, fmt.Errorf("%w: RGB reader CMYK channels", ErrUnsupported)
-		}
-	default:
-		return nil, fmt.Errorf("%w: RGB reader color interpretation", ErrUnsupported)
-	}
-	components := make([]Component, count)
-	for index := range count {
-		var err error
-		components[index], err = r.component(index)
-		if err != nil {
-			return nil, err
-		}
-	}
-	useNearest := filter == ResampleNearest && info.Bounds.Min == (image.Point{})
-	var xTaps [][]jxrAxisTap
-	if !useNearest || info.ColorSpace == ColorYCC {
-		xTaps = buildJXRAxisTaps(components, info.Bounds.Dx(), filter, min(limits.MaxMemoryBytes-scratch, uint64(1<<20)))
-	}
-	return &RGBReader{
-		raster:        r,
-		info:          info,
-		components:    components,
-		xTaps:         xTaps,
-		ycc:           ycc,
-		hasYCC:        hasYCC,
-		filter:        filter,
-		unpremultiply: unpremultiply,
-		useNearest:    useNearest,
-	}, ctx.Err()
-}
-
-// ReadRow 读取指定显示行并按每像素红、绿、蓝、透明度四个float64写入dst，保持设备非线性编码且不裁剪
-// dst长度须不少于图像宽度乘以四，当源Raster保持只读时支持多Goroutine安全并发调用
-// 入参: ctx Context，nil采用Background, y 目标行坐标, dst 输出浮点切片
-// 返回: error 参数、坐标、数值或取消错误
-func (rr *RGBReader) ReadRow(ctx context.Context, y int, dst []float64) error {
-	if ctx == nil {
-		ctx = context.Background()
-	}
-	if err := rr.readRow(ctx, y, dst); err != nil {
-		return wrapJXRError("RGBReader.ReadRow", err)
-	}
-	return nil
-}
-
-// readRow 执行单行原生采样、YCC矩阵解码及可选解预乘，由公开入口归一化错误
-// 入参: ctx 已规范化Context, y 目标行坐标, dst 输出浮点切片
-// 返回: error 参数、坐标、数值或取消错误
-func (rr *RGBReader) readRow(ctx context.Context, y int, dst []float64) error {
-	if err := ctx.Err(); err != nil {
-		return err
-	}
-	if rr == nil || rr.raster == nil {
-		return fmt.Errorf("%w: nil RGB reader", ErrInvalid)
-	}
-	bounds := rr.info.Bounds
-	width, height := bounds.Dx(), bounds.Dy()
-	row := y - bounds.Min.Y
-	if row < 0 || row >= height || int64(len(dst)) < int64(width)*4 {
-		return fmt.Errorf("%w: RGB reader row or destination", ErrInvalid)
-	}
-	if width == 0 {
-		return ctx.Err()
-	}
-	if !rr.hasYCC {
-		if precision, interleaved, ok := jxrFastFullUnsignedLayout(rr.raster, rr.info); ok {
-			return jxrReadRGBUnsignedFullRow(ctx, rr.raster, rr.info, precision, interleaved, rr.unpremultiply, row, width, dst[:width*4])
-		}
-	} else if jxrIsStandardYCCMatrix(rr.ycc.matrixCode) {
-		if precision, interleaved, ok := jxrFastYCCLayout(rr.raster, rr.info); ok {
-			var taps []jxrAxisTap
-			if len(rr.xTaps) > 1 {
-				taps = rr.xTaps[1]
-			}
-			return jxrReadRGBYCCRow(ctx, rr.raster, rr.info, &rr.ycc, precision, interleaved, rr.filter, rr.unpremultiply, row, width, height, taps, dst[:width*4])
-		}
-	}
-	count := len(rr.components)
-	var valueStorage [5]float64
-	values := valueStorage[:count]
-	var samplerStorage [5]jxrRowSampler
-	samplers := samplerStorage[:count]
-	if !rr.useNearest {
-		for index, component := range rr.components {
-			var taps []jxrAxisTap
-			if index < len(rr.xTaps) {
-				taps = rr.xTaps[index]
-			}
-			samplers[index].prepareWithTaps(component, row, width, height, rr.filter, taps)
-		}
-	}
-	for x := range width {
-		if x&1023 == 0 {
-			if err := ctx.Err(); err != nil {
-				return err
-			}
-		}
-		if rr.useNearest {
-			if err := jxrDisplayNearestPixel(rr.raster, x, row, values); err != nil {
-				return err
-			}
-		} else {
-			for index := range count {
-				var err error
-				values[index], err = samplers[index].sample(x, width)
-				if err != nil {
-					return err
-				}
-			}
-		}
-		alpha := 1.0
-		if rr.info.Alpha {
-			alpha = values[rr.info.Channels]
-		}
-		red, green, blue := rr.rgbPixel(values, alpha)
-		base := x * 4
-		dst[base], dst[base+1], dst[base+2], dst[base+3] = red, green, blue, alpha
-	}
-	return ctx.Err()
-}
-
-// rgbPixel 将单个已采样原生像素转换为未裁剪的设备域RGB三通道
-// 入参: values 可复用原生样本工作区, alpha 当前像素透明度
-// 返回: float64 设备域红、绿、蓝值
-func (rr *RGBReader) rgbPixel(values []float64, alpha float64) (float64, float64, float64) {
-	info := rr.info
-	repremultiply := false
-	if info.Premultiplied && (rr.unpremultiply || rr.hasYCC || info.ColorSpace == ColorCMYK || info.ColorSpace == ColorCMYKDirect) {
-		if !(alpha > 0) || !geometryFinite(alpha) {
-			return 0, 0, 0
-		}
-		for index := range info.Channels {
-			values[index] /= alpha
-		}
-		repremultiply = !rr.unpremultiply
-	}
-	var red, green, blue float64
-	if rr.hasYCC {
-		rgb := rr.ycc.rgb(values)
-		red, green, blue = rgb[0], rgb[1], rgb[2]
-	} else {
-		switch info.ColorSpace {
-		case ColorGray:
-			red, green, blue = values[0], values[0], values[0]
-		case ColorRGB:
-			red, green, blue = values[0], values[1], values[2]
-		case ColorCMYK, ColorCMYKDirect:
-			red = (1 - values[0]) * (1 - values[3])
-			green = (1 - values[1]) * (1 - values[3])
-			blue = (1 - values[2]) * (1 - values[3])
-		}
-	}
-	if repremultiply {
-		red *= alpha
-		green *= alpha
-		blue *= alpha
-	}
-	return red, green, blue
-}
-
 // renderJXRDisplay 共用标准解码与原生显示转换的直通整数快路径与通用采样渲染循环
 // 入参: ctx 已规范化Context, r 原生图像, info 图像元数据, mapping 已选显示映射, filter 采样策略, transform 可选显式色彩变换
 // 返回: *image.NRGBA64 独立十六位非预乘显示图像, error 采样、颜色、数值、变换或取消错误
@@ -1627,161 +982,6 @@ func buildJXRAxisTaps(components []Component, width int, filter ResampleFilter, 
 		out[index] = shared
 	}
 	return out
-}
-
-// prepareWithTaps 为当前显示行准备垂直插值权重、可选水平预计算采样表、整数缩放除数与行底层切片
-// 入参: source 原生分量视图, y 零起点显示行号, width,height 显示尺寸, filter 采样策略, taps 可选预计算水平采样表
-func (s *jxrRowSampler) prepareWithTaps(source Component, y, width, height int, filter ResampleFilter, taps []jxrAxisTap) {
-	info := source.info
-	s.info = info
-	s.xTaps = taps
-	s.nearest = filter == ResampleNearest
-	s.valid = false
-	if source.source == nil {
-		return
-	}
-	stride := source.source.channels
-	if source.source.alpha {
-		stride++
-	}
-	srcBounds := source.source.bounds
-	srcW, srcH := info.Bounds.Dx(), info.Bounds.Dy()
-	if stride <= 0 || source.index < 0 || source.index >= stride || srcW <= 0 || srcH <= 0 {
-		return
-	}
-	offsetX := jxrEffectiveOffset(info.XOffset, info.XStep, info.XPositionKnown)
-	offsetY := jxrEffectiveOffset(info.YOffset, info.YStep, info.YPositionKnown)
-	y0, y1, fy := resampleJXRAxis(y, height, height, srcH, offsetY, info.YStep)
-	if s.nearest {
-		if fy >= 0.5 {
-			y0 = y1
-		}
-		fy = 0
-	}
-	ay0 := info.Bounds.Min.Y + y0
-	ay1 := info.Bounds.Min.Y + y1
-	if info.Bounds.Min.X < srcBounds.Min.X || info.Bounds.Max.X > srcBounds.Max.X || ay0 < srcBounds.Min.Y || ay0 >= srcBounds.Max.Y || (fy != 0 && (ay1 < srcBounds.Min.Y || ay1 >= srcBounds.Max.Y)) {
-		return
-	}
-	rowStride := srcBounds.Dx() * stride
-	colOff := (info.Bounds.Min.X-srcBounds.Min.X)*stride + source.index
-	base0 := (ay0-srcBounds.Min.Y)*rowStride + colOff
-	base1 := base0
-	if fy != 0 {
-		base1 = (ay1-srcBounds.Min.Y)*rowStride + colOff
-	}
-	s.stride = stride
-	s.srcW = srcW
-	s.offsetX = offsetX
-	s.fy = fy
-	s.direct = info.XStep == 1 && info.YStep == 1 && srcW == width && srcH == height && offsetX == 0 && offsetY == 0
-	s.isFloat = info.Format == SampleFloat
-	s.unsignedPlain = info.Format == SampleUnsigned && !info.Inverted && info.Precision > 0
-	if s.unsignedPlain {
-		s.scaleDiv = float64((uint64(1) << info.Precision) - 1)
-	}
-	if source.source.words != nil {
-		s.words0 = source.source.words[base0:]
-		s.words1 = source.source.words[base1:]
-		s.vals0, s.vals1 = nil, nil
-	} else {
-		s.vals0 = source.source.values[base0:]
-		s.vals1 = source.source.values[base1:]
-		s.words0, s.words1 = nil, nil
-	}
-	s.valid = true
-}
-
-// sampleAtLine 从已缓存行切片读取指定局部列的分量浮点数值
-// 入参: row1 是否读取下邻缓存行, col 零起点分量列号
-// 返回: float64 原生分量数值
-func (s *jxrRowSampler) sampleAtLine(row1 bool, col int) float64 {
-	at := col * s.stride
-	if s.words0 != nil {
-		if row1 {
-			return sampleValue(s.words1[at], s.info)
-		}
-		return sampleValue(s.words0[at], s.info)
-	}
-	if s.unsignedPlain {
-		if row1 {
-			return float64(s.vals1[at]) / s.scaleDiv
-		}
-		return float64(s.vals0[at]) / s.scaleDiv
-	}
-	if row1 {
-		return sampleValue(uint32(s.vals1[at]), s.info)
-	}
-	return sampleValue(uint32(s.vals0[at]), s.info)
-}
-
-// sample 利用已缓存的行切片、水平采样表与垂直轴参数计算指定显示列的采样结果，与displayJXRSample逐位一致
-// 入参: x 零起点显示列号, width 显示宽度
-// 返回: float64 原生分量数值, error 视图或非有限插值错误
-func (s *jxrRowSampler) sample(x, width int) (float64, error) {
-	if !s.valid {
-		return 0, fmt.Errorf("%w: uninitialized component view", ErrInvalid)
-	}
-	if s.direct {
-		return s.sampleAtLine(false, x), nil
-	}
-	var x0, x1 int
-	var fx float64
-	if len(s.xTaps) == width {
-		tap := s.xTaps[x]
-		x0, x1, fx = tap.x0, tap.x1, tap.fx
-		if s.nearest {
-			return s.sampleAtLine(false, x0), nil
-		}
-	} else {
-		x0, x1, fx = resampleJXRAxis(x, width, width, s.srcW, s.offsetX, s.info.XStep)
-		if s.nearest {
-			if fx >= 0.5 {
-				x0 = x1
-			}
-			return s.sampleAtLine(false, x0), nil
-		}
-	}
-	fy := s.fy
-	if fx == 0 && fy == 0 {
-		return s.sampleAtLine(false, x0), nil
-	}
-	v0 := s.sampleAtLine(false, x0)
-	var v1, v2, v3 float64
-	if !s.isFloat {
-		if fx != 0 {
-			v1 = s.sampleAtLine(false, x1)
-		}
-		if fy != 0 {
-			v2 = s.sampleAtLine(true, x0)
-			if fx != 0 {
-				v3 = s.sampleAtLine(true, x1)
-			}
-		}
-		return (v0*(1-fx)+v1*fx)*(1-fy) + (v2*(1-fx)+v3*fx)*fy, nil
-	}
-	if math.IsNaN(v0) || math.IsInf(v0, 0) {
-		return 0, fmt.Errorf("%w: nonfinite display interpolation", ErrInvalid)
-	}
-	if fx != 0 {
-		v1 = s.sampleAtLine(false, x1)
-		if math.IsNaN(v1) || math.IsInf(v1, 0) {
-			return 0, fmt.Errorf("%w: nonfinite display interpolation", ErrInvalid)
-		}
-	}
-	if fy != 0 {
-		v2 = s.sampleAtLine(true, x0)
-		if math.IsNaN(v2) || math.IsInf(v2, 0) {
-			return 0, fmt.Errorf("%w: nonfinite display interpolation", ErrInvalid)
-		}
-		if fx != 0 {
-			v3 = s.sampleAtLine(true, x1)
-			if math.IsNaN(v3) || math.IsInf(v3, 0) {
-				return 0, fmt.Errorf("%w: nonfinite display interpolation", ErrInvalid)
-			}
-		}
-	}
-	return (v0*(1-fx)+v1*fx)*(1-fy) + (v2*(1-fx)+v3*fx)*fy, nil
 }
 
 // jxrDisplayNearestPixel 按原生相位取得整幅显示网格上的分量，兼容交织和独立色度
@@ -2319,341 +1519,6 @@ func newColorConverter(ctx context.Context, info Info, opts *DisplayOptions) (*C
 	return &ColorConverter{info: convInfo, mapping: mapping, filter: filter, transform: transform}, ctx.Err()
 }
 
-// ConvertRowNRGBA 将源图像指定行直接转换为紧凑八位非预乘sRGB RGBA字节扫描行，不分配整幅中间图像
-// dst长度须不少于源图像宽度乘以四，包含BT.2446 HDR映射与无色彩变换原生整数快路径
-// 入参: ctx Context，nil采用Background, src 源原生图像或单条行带, y 目标行坐标, dst 目标八位RGBA字节切片
-// 返回: error 参数、坐标、色彩、数值、变换或取消错误
-func (c *ColorConverter) ConvertRowNRGBA(ctx context.Context, src *Raster, y int, dst []byte) error {
-	if ctx == nil {
-		ctx = context.Background()
-	}
-	if err := c.convertStripRowNRGBA(ctx, nil, src, nil, y, dst); err != nil {
-		return wrapJXRError("ColorConverter.ConvertRowNRGBA", err)
-	}
-	return nil
-}
-
-// ConvertRowNRGBA64 将源图像指定行直接转换为大端十六位非预乘sRGB RGBA字节扫描行，字节序与image.NRGBA64.Pix完全一致
-// dst长度须不少于源图像宽度乘以八，不分配整幅中间图像
-// 入参: ctx Context，nil采用Background, src 源原生图像或单条行带, y 目标行坐标, dst 目标十六位大端RGBA字节切片
-// 返回: error 参数、坐标、色彩、数值、变换或取消错误
-func (c *ColorConverter) ConvertRowNRGBA64(ctx context.Context, src *Raster, y int, dst []byte) error {
-	if ctx == nil {
-		ctx = context.Background()
-	}
-	if err := c.convertStripRowNRGBA64(ctx, nil, src, nil, y, dst); err != nil {
-		return wrapJXRError("ColorConverter.ConvertRowNRGBA64", err)
-	}
-	return nil
-}
-
-// ConvertRowLinear 将源图像指定行直接转换为未裁剪的D65线性scRGB浮点RGBA扫描行
-// 每像素按顺序写入非预乘红、绿、蓝与原透明度四个float64值，dst长度须不少于源图像宽度乘以四
-// 入参: ctx Context，nil采用Background, src 源原生图像或单条行带, y 目标行坐标, dst 目标线性scRGB浮点切片
-// 返回: error 参数、坐标、色彩、数值、变换或取消错误
-func (c *ColorConverter) ConvertRowLinear(ctx context.Context, src *Raster, y int, dst []float64) error {
-	if ctx == nil {
-		ctx = context.Background()
-	}
-	if err := c.convertStripRowLinear(ctx, nil, src, nil, y, dst); err != nil {
-		return wrapJXRError("ColorConverter.ConvertRowLinear", err)
-	}
-	return nil
-}
-
-// ConvertRowXYZ 将源图像指定行直接转换为D50 PCS XYZ与原透明度四个float64值，供外部CMM直连避免sRGB裁切
-// 当源为ICC时省略末端XYZ到sRGB矩阵直接返回D50 PCS XYZ；当源为CICP或默认sRGB时经Bradford D65到D50适配输出D50 XYZ
-// 入参: ctx Context，nil采用Background, src 源原生图像或单条行带, y 目标行坐标, dst 目标D50 XYZ与Alpha浮点切片
-// 返回: error 参数、坐标、色彩、数值、变换或取消错误
-func (c *ColorConverter) ConvertRowXYZ(ctx context.Context, src *Raster, y int, dst []float64) error {
-	if ctx == nil {
-		ctx = context.Background()
-	}
-	if err := c.convertStripRowXYZ(ctx, nil, src, nil, y, dst); err != nil {
-		return wrapJXRError("ColorConverter.ConvertRowXYZ", err)
-	}
-	return nil
-}
-
-// ConvertStripRowNRGBA 结合相邻上下行带将当前行带局部行号y转换为八位非预乘sRGB RGBA扫描行
-// 在ResampleBilinear下跨带边界读取相邻带色度样本以彻底消除YCC420/422的跨带接缝，prev或next为nil表示图像顶底边界
-// 仅适用于自顶向下的全宽水平相邻行带；遇到转置竖直列带时返回ErrInvalid，全部八种方向应使用ConvertStripRegionNRGBA
-// 入参: ctx Context，nil采用Background, prev 上方相邻行带（可nil）, curr 当前行带, next 下方相邻行带（可nil）, y 当前带行坐标, dst 目标八位RGBA字节切片
-// 返回: error 参数、坐标、色彩、数值、变换或取消错误
-func (c *ColorConverter) ConvertStripRowNRGBA(ctx context.Context, prev, curr, next *Raster, y int, dst []byte) error {
-	if ctx == nil {
-		ctx = context.Background()
-	}
-	if err := c.convertStripRowNRGBA(ctx, prev, curr, next, y, dst); err != nil {
-		return wrapJXRError("ColorConverter.ConvertStripRowNRGBA", err)
-	}
-	return nil
-}
-
-// ConvertStripRowNRGBA64 结合相邻上下行带将当前行带局部行号y转换为大端十六位非预乘sRGB RGBA扫描行
-// 在ResampleBilinear下跨带边界读取相邻带色度样本以彻底消除YCC420/422的跨带接缝，prev或next为nil表示图像顶底边界
-// 仅适用于自顶向下的全宽水平相邻行带；遇到转置竖直列带时返回ErrInvalid，全部八种方向应使用ConvertStripRegionNRGBA64
-// 入参: ctx Context，nil采用Background, prev 上方相邻行带（可nil）, curr 当前行带, next 下方相邻行带（可nil）, y 当前带行坐标, dst 目标十六位大端RGBA字节切片
-// 返回: error 参数、坐标、色彩、数值、变换或取消错误
-func (c *ColorConverter) ConvertStripRowNRGBA64(ctx context.Context, prev, curr, next *Raster, y int, dst []byte) error {
-	if ctx == nil {
-		ctx = context.Background()
-	}
-	if err := c.convertStripRowNRGBA64(ctx, prev, curr, next, y, dst); err != nil {
-		return wrapJXRError("ColorConverter.ConvertStripRowNRGBA64", err)
-	}
-	return nil
-}
-
-// ConvertStripRowLinear 结合相邻上下行带将当前行带局部行号y转换为未裁剪的D65线性scRGB浮点RGBA扫描行
-// 在ResampleBilinear下跨带边界读取相邻带色度样本以消除YCC420/422的跨带接缝，prev或next为nil表示图像顶底边界
-// 仅适用于自顶向下的全宽水平相邻行带；遇到转置竖直列带时返回ErrInvalid，全部八种方向应使用ConvertStripRegionLinear
-// 入参: ctx Context，nil采用Background, prev 上方相邻行带（可nil）, curr 当前行带, next 下方相邻行带（可nil）, y 当前带行坐标, dst 目标线性scRGB浮点切片
-// 返回: error 参数、坐标、色彩、数值、变换或取消错误
-func (c *ColorConverter) ConvertStripRowLinear(ctx context.Context, prev, curr, next *Raster, y int, dst []float64) error {
-	if ctx == nil {
-		ctx = context.Background()
-	}
-	if err := c.convertStripRowLinear(ctx, prev, curr, next, y, dst); err != nil {
-		return wrapJXRError("ColorConverter.ConvertStripRowLinear", err)
-	}
-	return nil
-}
-
-// ConvertStripRowXYZ 结合相邻上下行带将当前行带局部行号y转换为D50 PCS XYZ与原透明度四个float64值
-// 在ResampleBilinear下跨带边界读取相邻带色度样本以消除YCC420/422的跨带接缝，prev或next为nil表示图像顶底边界
-// 仅适用于自顶向下的全宽水平相邻行带；遇到转置竖直列带时返回ErrInvalid，全部八种方向应使用ConvertStripRegionXYZ
-// 入参: ctx Context，nil采用Background, prev 上方相邻行带（可nil）, curr 当前行带, next 下方相邻行带（可nil）, y 当前带行坐标, dst 目标D50 XYZ与Alpha浮点切片
-// 返回: error 参数、坐标、色彩、数值、变换或取消错误
-func (c *ColorConverter) ConvertStripRowXYZ(ctx context.Context, prev, curr, next *Raster, y int, dst []float64) error {
-	if ctx == nil {
-		ctx = context.Background()
-	}
-	if err := c.convertStripRowXYZ(ctx, prev, curr, next, y, dst); err != nil {
-		return wrapJXRError("ColorConverter.ConvertStripRowXYZ", err)
-	}
-	return nil
-}
-
-// ConvertStripRegionNRGBA 按显示区域几何自动识别正序水平行带、倒序水平行带与转置竖直列带的上下或左右邻域，将当前带局部行y转换为八位非预乘sRGB RGBA扫描行
-// 支持DecodeStrips输出的全部八种方向条带无缝色度重采样，零值StripRegion表示图像边界
-// 入参: ctx Context，nil采用Background, prev 回调序前一邻带（可零值）, curr 当前条带, next 回调序后一邻带（可零值）, y 当前带局部行坐标, dst 目标八位RGBA字节切片
-// 返回: error 参数、区域几何、坐标、色彩、数值、变换或取消错误
-func (c *ColorConverter) ConvertStripRegionNRGBA(ctx context.Context, prev, curr, next StripRegion, y int, dst []byte) error {
-	if ctx == nil {
-		ctx = context.Background()
-	}
-	neighbors, err := c.resolveStripRegionNeighbors(prev, curr, next)
-	if err != nil {
-		return wrapJXRError("ColorConverter.ConvertStripRegionNRGBA", err)
-	}
-	if err := c.convertStripNeighborsNRGBA(ctx, neighbors, curr.Raster, y, dst); err != nil {
-		return wrapJXRError("ColorConverter.ConvertStripRegionNRGBA", err)
-	}
-	return nil
-}
-
-// ConvertStripRegionNRGBA64 按显示区域几何自动识别正序水平行带、倒序水平行带与转置竖直列带的上下或左右邻域，将当前带局部行y转换为大端十六位非预乘sRGB RGBA扫描行
-// 支持DecodeStrips输出的全部八种方向条带无缝色度重采样，零值StripRegion表示图像边界
-// 入参: ctx Context，nil采用Background, prev 回调序前一邻带（可零值）, curr 当前条带, next 回调序后一邻带（可零值）, y 当前带局部行坐标, dst 目标十六位大端RGBA字节切片
-// 返回: error 参数、区域几何、坐标、色彩、数值、变换或取消错误
-func (c *ColorConverter) ConvertStripRegionNRGBA64(ctx context.Context, prev, curr, next StripRegion, y int, dst []byte) error {
-	if ctx == nil {
-		ctx = context.Background()
-	}
-	neighbors, err := c.resolveStripRegionNeighbors(prev, curr, next)
-	if err != nil {
-		return wrapJXRError("ColorConverter.ConvertStripRegionNRGBA64", err)
-	}
-	if err := c.convertStripNeighborsNRGBA64(ctx, neighbors, curr.Raster, y, dst); err != nil {
-		return wrapJXRError("ColorConverter.ConvertStripRegionNRGBA64", err)
-	}
-	return nil
-}
-
-// ConvertStripRegionLinear 按显示区域几何自动识别正序水平行带、倒序水平行带与转置竖直列带的上下或左右邻域，将当前带局部行y转换为未裁剪D65线性scRGB浮点扫描行
-// 支持DecodeStrips输出的全部八种方向条带无缝色度重采样，零值StripRegion表示图像边界
-// 入参: ctx Context，nil采用Background, prev 回调序前一邻带（可零值）, curr 当前条带, next 回调序后一邻带（可零值）, y 当前带局部行坐标, dst 目标线性scRGB浮点切片
-// 返回: error 参数、区域几何、坐标、色彩、数值、变换或取消错误
-func (c *ColorConverter) ConvertStripRegionLinear(ctx context.Context, prev, curr, next StripRegion, y int, dst []float64) error {
-	if ctx == nil {
-		ctx = context.Background()
-	}
-	neighbors, err := c.resolveStripRegionNeighbors(prev, curr, next)
-	if err != nil {
-		return wrapJXRError("ColorConverter.ConvertStripRegionLinear", err)
-	}
-	if err := c.convertStripNeighborsLinear(ctx, neighbors, curr.Raster, y, dst); err != nil {
-		return wrapJXRError("ColorConverter.ConvertStripRegionLinear", err)
-	}
-	return nil
-}
-
-// ConvertStripRegionXYZ 按显示区域几何自动识别正序水平行带、倒序水平行带与转置竖直列带的上下或左右邻域，将当前带局部行y转换为D50 PCS XYZ与原透明度扫描行
-// 支持DecodeStrips输出的全部八种方向条带无缝色度重采样，零值StripRegion表示图像边界
-// 入参: ctx Context，nil采用Background, prev 回调序前一邻带（可零值）, curr 当前条带, next 回调序后一邻带（可零值）, y 当前带局部行坐标, dst 目标D50 XYZ与Alpha浮点切片
-// 返回: error 参数、区域几何、坐标、色彩、数值、变换或取消错误
-func (c *ColorConverter) ConvertStripRegionXYZ(ctx context.Context, prev, curr, next StripRegion, y int, dst []float64) error {
-	if ctx == nil {
-		ctx = context.Background()
-	}
-	neighbors, err := c.resolveStripRegionNeighbors(prev, curr, next)
-	if err != nil {
-		return wrapJXRError("ColorConverter.ConvertStripRegionXYZ", err)
-	}
-	if err := c.convertStripNeighborsXYZ(ctx, neighbors, curr.Raster, y, dst); err != nil {
-		return wrapJXRError("ColorConverter.ConvertStripRegionXYZ", err)
-	}
-	return nil
-}
-
-// checkSource 校验源图像或单条行带与转换器元数据在颜色空间、通道及分量编码上严格一致
-// 入参: src 待转换图像或行带
-// 返回: error 不兼容或无效参数错误
-func (c *ColorConverter) checkSource(src *Raster) error {
-	if c == nil {
-		return fmt.Errorf("%w: nil color converter", ErrInvalid)
-	}
-	if src == nil || src.Bounds().Empty() {
-		return fmt.Errorf("%w: color converter raster", ErrInvalid)
-	}
-	info := src.info
-	if info.ColorSpace != c.info.ColorSpace || info.Channels != c.info.Channels || info.Alpha != c.info.Alpha || info.Premultiplied != c.info.Premultiplied || info.Linear != c.info.Linear || len(info.Components) != len(c.info.Components) {
-		return fmt.Errorf("%w: color converter source mismatch", ErrInvalid)
-	}
-	for index, comp := range info.Components {
-		want := c.info.Components[index]
-		if !jxrSameSampleEncoding(comp, want) || comp.XStep != want.XStep || comp.YStep != want.YStep {
-			return fmt.Errorf("%w: color converter component mismatch", ErrInvalid)
-		}
-	}
-	return nil
-}
-
-// checkStripNeighbors 校验当前行带与可选相邻上下行带的兼容性、分量行宽一致、YStep对齐及一致色度相位
-// 入参: prev 上方行带, curr 当前行带, next 下方行带
-// 返回: error 不兼容或无效参数错误
-func (c *ColorConverter) checkStripNeighbors(prev, curr, next *Raster) error {
-	if err := c.checkSource(curr); err != nil {
-		return err
-	}
-	width, height := curr.Bounds().Dx(), curr.Bounds().Dy()
-	hasNeighbor := prev != nil || next != nil
-	if hasNeighbor && !c.info.Bounds.Empty() && width != c.info.Bounds.Dx() {
-		return fmt.Errorf("%w: color converter horizontal strip width mismatch", ErrInvalid)
-	}
-	for _, comp := range curr.info.Components {
-		if comp.Bounds.Dx() <= 0 || comp.Bounds.Dy() <= 0 {
-			return fmt.Errorf("%w: color converter strip component bounds", ErrInvalid)
-		}
-		if hasNeighbor && (height%int(comp.YStep) != 0 || comp.Bounds.Dy() != height/int(comp.YStep)) {
-			return fmt.Errorf("%w: color converter strip vertical step alignment", ErrInvalid)
-		}
-	}
-	for _, neighbor := range [2]*Raster{prev, next} {
-		if neighbor == nil {
-			continue
-		}
-		if err := c.checkSource(neighbor); err != nil {
-			return err
-		}
-		if neighbor.Bounds().Dx() != width {
-			return fmt.Errorf("%w: color converter strip width mismatch", ErrInvalid)
-		}
-		nHeight := neighbor.Bounds().Dy()
-		for index, comp := range neighbor.info.Components {
-			currComp := curr.info.Components[index]
-			if !jxrSharedChromaPhase(comp, currComp) {
-				return fmt.Errorf("%w: color converter strip chroma phase mismatch", ErrInvalid)
-			}
-			if comp.Bounds.Dx() != currComp.Bounds.Dx() || comp.Bounds.Dy() <= 0 {
-				return fmt.Errorf("%w: color converter strip component width mismatch", ErrInvalid)
-			}
-			if nHeight%int(comp.YStep) != 0 || comp.Bounds.Dy() != nHeight/int(comp.YStep) {
-				return fmt.Errorf("%w: color converter strip neighbor vertical step alignment", ErrInvalid)
-			}
-		}
-	}
-	return nil
-}
-
-// checkStripRegionItem 校验单个条带区域与原生样本尺寸、边界及分量采样步长对齐一致
-// 入参: item 待校验条带区域
-// 返回: error 条带区域、样本或步长不合法错误
-func (c *ColorConverter) checkStripRegionItem(item StripRegion) error {
-	if err := c.checkSource(item.Raster); err != nil {
-		return err
-	}
-	bounds := item.Raster.Bounds()
-	if item.Region.Empty() || item.Region.Min.X < 0 || item.Region.Min.Y < 0 || item.Region.Dx() != bounds.Dx() || item.Region.Dy() != bounds.Dy() {
-		return fmt.Errorf("%w: color converter strip region mismatch", ErrInvalid)
-	}
-	if !c.info.Bounds.Empty() && !item.Region.In(c.info.Bounds) {
-		return fmt.Errorf("%w: color converter strip region out of bounds", ErrInvalid)
-	}
-	for _, comp := range item.Raster.info.Components {
-		sx, sy := int(comp.XStep), int(comp.YStep)
-		if item.Region.Min.X%sx != 0 || item.Region.Min.Y%sy != 0 || item.Region.Dx()%sx != 0 || item.Region.Dy()%sy != 0 || comp.Bounds.Dx() != item.Region.Dx()/sx || comp.Bounds.Dy() != item.Region.Dy()/sy {
-			return fmt.Errorf("%w: color converter strip region step alignment", ErrInvalid)
-		}
-	}
-	return nil
-}
-
-// resolveStripRegionNeighbors 根据显示区域精确贴边关系将prev与next解析为上下或左右邻带，自动适配正倒序水平带与四类竖直列带
-// 入参: prev 前一邻带, curr 当前条带, next 后一邻带
-// 返回: jxrStripNeighbors 已校验的上下或左右邻带, error 几何错位、重叠或混轴错误
-func (c *ColorConverter) resolveStripRegionNeighbors(prev, curr, next StripRegion) (jxrStripNeighbors, error) {
-	var neighbors jxrStripNeighbors
-	if err := c.checkStripRegionItem(curr); err != nil {
-		return neighbors, err
-	}
-	for _, item := range [2]StripRegion{prev, next} {
-		if item.Raster == nil && item.Region.Empty() {
-			continue
-		}
-		if item.Raster == nil || item.Region.Empty() {
-			return jxrStripNeighbors{}, fmt.Errorf("%w: color converter incomplete strip neighbor", ErrInvalid)
-		}
-		if err := c.checkStripRegionItem(item); err != nil {
-			return jxrStripNeighbors{}, err
-		}
-		for index, comp := range item.Raster.info.Components {
-			if !jxrSharedChromaPhase(comp, curr.Raster.info.Components[index]) {
-				return jxrStripNeighbors{}, fmt.Errorf("%w: color converter strip chroma phase mismatch", ErrInvalid)
-			}
-		}
-		switch {
-		case item.Region.Min.X == curr.Region.Min.X && item.Region.Max.X == curr.Region.Max.X && item.Region.Max.Y == curr.Region.Min.Y:
-			if neighbors.top != nil {
-				return jxrStripNeighbors{}, fmt.Errorf("%w: color converter duplicate top strip", ErrInvalid)
-			}
-			neighbors.top = item.Raster
-		case item.Region.Min.X == curr.Region.Min.X && item.Region.Max.X == curr.Region.Max.X && item.Region.Min.Y == curr.Region.Max.Y:
-			if neighbors.bottom != nil {
-				return jxrStripNeighbors{}, fmt.Errorf("%w: color converter duplicate bottom strip", ErrInvalid)
-			}
-			neighbors.bottom = item.Raster
-		case item.Region.Min.Y == curr.Region.Min.Y && item.Region.Max.Y == curr.Region.Max.Y && item.Region.Max.X == curr.Region.Min.X:
-			if neighbors.left != nil {
-				return jxrStripNeighbors{}, fmt.Errorf("%w: color converter duplicate left strip", ErrInvalid)
-			}
-			neighbors.left = item.Raster
-		case item.Region.Min.Y == curr.Region.Min.Y && item.Region.Max.Y == curr.Region.Max.Y && item.Region.Min.X == curr.Region.Max.X:
-			if neighbors.right != nil {
-				return jxrStripNeighbors{}, fmt.Errorf("%w: color converter duplicate right strip", ErrInvalid)
-			}
-			neighbors.right = item.Raster
-		default:
-			return jxrStripNeighbors{}, fmt.Errorf("%w: color converter strip neighbor not adjacent", ErrInvalid)
-		}
-	}
-	if (neighbors.top != nil || neighbors.bottom != nil) && (neighbors.left != nil || neighbors.right != nil) {
-		return jxrStripNeighbors{}, fmt.Errorf("%w: color converter mixed strip neighbor axes", ErrInvalid)
-	}
-	return neighbors, nil
-}
-
 // prepareStripRowBounds 校验当前条带行坐标及目标切片长度并返回局部零起点行号与条带尺寸
 // 入参: curr 当前条带, y 目标行坐标, dstLen 目标缓冲元素长度, elemPerPixel 每像素目标元素数
 // 返回: int 零起点局部行号, int 条带宽度, int 条带高度, error 坐标或目标长度错误
@@ -2665,380 +1530,6 @@ func prepareStripRowBounds(curr *Raster, y, dstLen, elemPerPixel int) (int, int,
 		return 0, 0, 0, fmt.Errorf("%w: color converter row or destination", ErrInvalid)
 	}
 	return row, width, height, nil
-}
-
-// convertStripRowNRGBA 执行八位非预乘sRGB RGBA逐行及上下跨带转换，含原生整数快路径
-// 入参: ctx 已规范化Context, prev 上方行带, curr 当前行带, next 下方行带, y 目标行坐标, dst 目标八位RGBA缓冲
-// 返回: error 参数、坐标、色彩、数值、变换或取消错误
-func (c *ColorConverter) convertStripRowNRGBA(ctx context.Context, prev, curr, next *Raster, y int, dst []byte) error {
-	if err := c.checkStripNeighbors(prev, curr, next); err != nil {
-		return err
-	}
-	return c.convertStripNeighborsNRGBA(ctx, jxrStripNeighbors{top: prev, bottom: next}, curr, y, dst)
-}
-
-// convertStripNeighborsNRGBA 在已校验邻带几何上执行八位非预乘sRGB RGBA逐行及跨带转换
-// 入参: ctx 已规范化Context, neighbors 上下或左右邻带, curr 当前条带, y 目标行坐标, dst 目标八位RGBA缓冲
-// 返回: error 参数、坐标、色彩、数值、变换或取消错误
-func (c *ColorConverter) convertStripNeighborsNRGBA(ctx context.Context, neighbors jxrStripNeighbors, curr *Raster, y int, dst []byte) error {
-	if err := ctx.Err(); err != nil {
-		return err
-	}
-	row, width, height, err := prepareStripRowBounds(curr, y, len(dst), 4)
-	if err != nil {
-		return err
-	}
-	if c.transform == nil {
-		if c.mapping.icc.fast8 != nil {
-			if interleaved, ok := jxrFastICC8Layout(curr, curr.info, &c.mapping.icc); ok {
-				jxrConvertICCFast8RowNRGBA(&c.mapping.icc, curr, interleaved, row, width, dst[:width*4])
-				return ctx.Err()
-			}
-		} else if c.mapping.icc.canFastCLUTRow() {
-			if precision, interleaved, ok := jxrFastICCCLUTLayout(curr, curr.info, &c.mapping.icc); ok {
-				jxrConvertICCCLUTRowNRGBA(&c.mapping.icc, curr, precision, interleaved, row, width, dst[:width*4])
-				return ctx.Err()
-			}
-		} else if c.mapping.icc.canFastMatrix16Row() {
-			if interleaved, ok := jxrFastICCMatrix16Layout(curr, curr.info, &c.mapping.icc); ok {
-				jxrConvertICCMatrix16RowNRGBA(&c.mapping.icc, curr, interleaved, row, width, dst[:width*4])
-				return ctx.Err()
-			}
-		}
-	}
-	if c.filter == ResampleNearest && c.transform == nil && c.mapping.cicp.transfer == 0 && c.mapping.icc.channels == 0 {
-		isRGBE := curr.info.ColorSpace == ColorRGB && curr.info.Components[0].Format == SampleRGBE
-		if (!c.mapping.linear && !isRGBE && (curr.info.ColorSpace == ColorGray || curr.info.ColorSpace == ColorRGB)) ||
-			(c.mapping.linear && isRGBE) {
-			if err := curr.readRowNRGBA(y, dst); err == nil {
-				return ctx.Err()
-			}
-		} else if !c.mapping.linear {
-			if precision, interleaved, ok := canDisplayJXRDirect(curr, curr.info, c.mapping); ok && precision == 8 {
-				displayJXRDirectCMYK8Row8(curr, curr.info.Alpha, interleaved, row, width, dst[:width*4])
-				return ctx.Err()
-			}
-		}
-	}
-	return c.walkStripRowNeighbors(ctx, neighbors, curr, row, width, height, func(x int, values []float64, alpha float64) error {
-		var r8, g8, b8 byte
-		if c.transform != nil {
-			red, green, blue, err := c.displayPixel(ctx, curr.info, values, alpha)
-			if err != nil {
-				return err
-			}
-			r8, g8, b8 = displayByte(red), displayByte(green), displayByte(blue)
-		} else {
-			var err error
-			r8, g8, b8, err = c.mapping.colorBytes(ctx, curr.info, values, alpha)
-			if err != nil {
-				return err
-			}
-		}
-		base := x * 4
-		dst[base], dst[base+1], dst[base+2], dst[base+3] = r8, g8, b8, displayByte(alpha)
-		return nil
-	})
-}
-
-// convertStripRowNRGBA64 执行大端十六位非预乘sRGB RGBA逐行及上下跨带转换，含原生整数快路径
-// 入参: ctx 已规范化Context, prev 上方行带, curr 当前行带, next 下方行带, y 目标行坐标, dst 目标十六位大端RGBA缓冲
-// 返回: error 参数、坐标、色彩、数值、变换或取消错误
-func (c *ColorConverter) convertStripRowNRGBA64(ctx context.Context, prev, curr, next *Raster, y int, dst []byte) error {
-	if err := c.checkStripNeighbors(prev, curr, next); err != nil {
-		return err
-	}
-	return c.convertStripNeighborsNRGBA64(ctx, jxrStripNeighbors{top: prev, bottom: next}, curr, y, dst)
-}
-
-// convertStripNeighborsNRGBA64 在已校验邻带几何上执行大端十六位非预乘sRGB RGBA逐行及跨带转换
-// 入参: ctx 已规范化Context, neighbors 上下或左右邻带, curr 当前条带, y 目标行坐标, dst 目标十六位大端RGBA缓冲
-// 返回: error 参数、坐标、色彩、数值、变换或取消错误
-func (c *ColorConverter) convertStripNeighborsNRGBA64(ctx context.Context, neighbors jxrStripNeighbors, curr *Raster, y int, dst []byte) error {
-	if err := ctx.Err(); err != nil {
-		return err
-	}
-	row, width, height, err := prepareStripRowBounds(curr, y, len(dst), 8)
-	if err != nil {
-		return err
-	}
-	if c.transform == nil {
-		if c.mapping.icc.fast8 != nil {
-			if interleaved, ok := jxrFastICC8Layout(curr, curr.info, &c.mapping.icc); ok {
-				jxrConvertICCFast8RowNRGBA64(&c.mapping.icc, curr, interleaved, row, width, dst[:width*8])
-				return ctx.Err()
-			}
-		} else if c.mapping.icc.canFastCLUTRow() {
-			if precision, interleaved, ok := jxrFastICCCLUTLayout(curr, curr.info, &c.mapping.icc); ok {
-				jxrConvertICCCLUTRowNRGBA64(&c.mapping.icc, curr, precision, interleaved, row, width, dst[:width*8])
-				return ctx.Err()
-			}
-		} else if c.mapping.icc.canFastMatrix16Row() {
-			if interleaved, ok := jxrFastICCMatrix16Layout(curr, curr.info, &c.mapping.icc); ok {
-				jxrConvertICCMatrix16RowNRGBA64(&c.mapping.icc, curr, interleaved, row, width, dst[:width*8])
-				return ctx.Err()
-			}
-		}
-		if precision, interleaved, ok := canDisplayJXRDirect(curr, curr.info, c.mapping); ok {
-			displayJXRDirectRow64(curr, curr.info, precision, interleaved, row, width, dst[:width*8])
-			return ctx.Err()
-		}
-	}
-	return c.walkStripRowNeighbors(ctx, neighbors, curr, row, width, height, func(x int, values []float64, alpha float64) error {
-		var r16, g16, b16 uint16
-		if c.transform != nil {
-			red, green, blue, err := c.displayPixel(ctx, curr.info, values, alpha)
-			if err != nil {
-				return err
-			}
-			r16, g16, b16 = displayWord(red), displayWord(green), displayWord(blue)
-		} else {
-			var err error
-			r16, g16, b16, err = c.mapping.colorWords(ctx, curr.info, values, alpha)
-			if err != nil {
-				return err
-			}
-		}
-		a16 := displayWord(alpha)
-		base := x * 8
-		dst[base], dst[base+1], dst[base+2], dst[base+3], dst[base+4], dst[base+5], dst[base+6], dst[base+7] = byte(r16>>8), byte(r16), byte(g16>>8), byte(g16), byte(b16>>8), byte(b16), byte(a16>>8), byte(a16)
-		return nil
-	})
-}
-
-// convertStripRowLinear 执行未裁剪D65线性scRGB RGBA逐行及上下跨带转换
-// 入参: ctx 已规范化Context, prev 上方行带, curr 当前行带, next 下方行带, y 目标行坐标, dst 目标线性scRGB浮点切片
-// 返回: error 参数、坐标、色彩、数值、变换或取消错误
-func (c *ColorConverter) convertStripRowLinear(ctx context.Context, prev, curr, next *Raster, y int, dst []float64) error {
-	if err := c.checkStripNeighbors(prev, curr, next); err != nil {
-		return err
-	}
-	return c.convertStripNeighborsLinear(ctx, jxrStripNeighbors{top: prev, bottom: next}, curr, y, dst)
-}
-
-// convertStripNeighborsLinear 在已校验邻带几何上执行未裁剪D65线性scRGB RGBA逐行及跨带转换
-// 入参: ctx 已规范化Context, neighbors 上下或左右邻带, curr 当前条带, y 目标行坐标, dst 目标线性scRGB浮点切片
-// 返回: error 参数、坐标、色彩、数值、变换或取消错误
-func (c *ColorConverter) convertStripNeighborsLinear(ctx context.Context, neighbors jxrStripNeighbors, curr *Raster, y int, dst []float64) error {
-	if err := ctx.Err(); err != nil {
-		return err
-	}
-	row, width, height, err := prepareStripRowBounds(curr, y, len(dst), 4)
-	if err != nil {
-		return err
-	}
-	if c.transform == nil {
-		if c.mapping.icc.fast8 != nil {
-			if interleaved, ok := jxrFastICC8Layout(curr, curr.info, &c.mapping.icc); ok {
-				jxrConvertICCFast8RowLinear(&c.mapping.icc, curr, interleaved, row, width, dst[:width*4])
-				return ctx.Err()
-			}
-		} else if c.mapping.icc.canFastCLUTRow() {
-			if precision, interleaved, ok := jxrFastICCCLUTLayout(curr, curr.info, &c.mapping.icc); ok {
-				jxrConvertICCCLUTRowLinear(&c.mapping.icc, curr, precision, interleaved, row, width, dst[:width*4])
-				return ctx.Err()
-			}
-		} else if c.mapping.icc.canFastMatrix16Row() {
-			if interleaved, ok := jxrFastICCMatrix16Layout(curr, curr.info, &c.mapping.icc); ok {
-				jxrConvertICCMatrix16RowLinear(&c.mapping.icc, curr, interleaved, row, width, dst[:width*4])
-				return ctx.Err()
-			}
-		}
-	}
-	return c.walkStripRowNeighbors(ctx, neighbors, curr, row, width, height, func(x int, values []float64, alpha float64) error {
-		red, green, blue, err := c.linearPixel(ctx, curr.info, values, alpha)
-		if err != nil {
-			return err
-		}
-		base := x * 4
-		dst[base], dst[base+1], dst[base+2], dst[base+3] = red, green, blue, alpha
-		return nil
-	})
-}
-
-// convertStripRowXYZ 执行D50 PCS XYZ与原透明度逐行及上下跨带转换
-// 入参: ctx 已规范化Context, prev 上方行带, curr 当前行带, next 下方行带, y 目标行坐标, dst 目标D50 XYZ与Alpha浮点切片
-// 返回: error 参数、坐标、色彩、数值、变换或取消错误
-func (c *ColorConverter) convertStripRowXYZ(ctx context.Context, prev, curr, next *Raster, y int, dst []float64) error {
-	if err := c.checkStripNeighbors(prev, curr, next); err != nil {
-		return err
-	}
-	return c.convertStripNeighborsXYZ(ctx, jxrStripNeighbors{top: prev, bottom: next}, curr, y, dst)
-}
-
-// convertStripNeighborsXYZ 在已校验邻带几何上执行D50 PCS XYZ与原透明度逐行及跨带转换
-// 入参: ctx 已规范化Context, neighbors 上下或左右邻带, curr 当前条带, y 目标行坐标, dst 目标D50 XYZ与Alpha浮点切片
-// 返回: error 参数、坐标、色彩、数值、变换或取消错误
-func (c *ColorConverter) convertStripNeighborsXYZ(ctx context.Context, neighbors jxrStripNeighbors, curr *Raster, y int, dst []float64) error {
-	if err := ctx.Err(); err != nil {
-		return err
-	}
-	row, width, height, err := prepareStripRowBounds(curr, y, len(dst), 4)
-	if err != nil {
-		return err
-	}
-	return c.walkStripRowNeighbors(ctx, neighbors, curr, row, width, height, func(x int, values []float64, alpha float64) error {
-		vx, vy, vz, err := c.xyzPixel(ctx, curr.info, values, alpha)
-		if err != nil {
-			return err
-		}
-		base := x * 4
-		dst[base], dst[base+1], dst[base+2], dst[base+3] = vx, vy, vz, alpha
-		return nil
-	})
-}
-
-// walkStripRowNeighbors 在单行内为各分量执行零分配栈上采样并驱动逐像素输出回调，支持跨带边界读取上下或左右邻带色度
-// 入参: ctx 已规范化Context, neighbors 上下或左右邻带, curr 当前条带, row 零起点行号, width,height 当前带尺寸, emit 单像素输出回调
-// 返回: error 采样、色彩或取消错误
-func (c *ColorConverter) walkStripRowNeighbors(ctx context.Context, neighbors jxrStripNeighbors, curr *Raster, row, width, height int, emit func(int, []float64, float64) error) error {
-	count := len(curr.info.Components)
-	var valueStorage [9]float64
-	values := valueStorage[:]
-	if count > len(valueStorage) {
-		values = make([]float64, count)
-	} else {
-		values = values[:count]
-	}
-	horizontal := neighbors.left != nil || neighbors.right != nil
-	firstRaster, secondRaster := neighbors.top, neighbors.bottom
-	if horizontal {
-		firstRaster, secondRaster = neighbors.left, neighbors.right
-	}
-	hasFirst, hasSecond := firstRaster != nil, secondRaster != nil
-	useNearestFast := c.filter == ResampleNearest && !hasFirst && !hasSecond && curr.Bounds().Min == (image.Point{})
-	var currStorage, firstStorage, secondStorage [9]Component
-	var currComps, firstComps, secondComps []Component
-	if !useNearestFast {
-		if count > len(currStorage) {
-			currComps = make([]Component, count)
-			if hasFirst {
-				firstComps = make([]Component, count)
-			}
-			if hasSecond {
-				secondComps = make([]Component, count)
-			}
-		} else {
-			currComps = currStorage[:count]
-			if hasFirst {
-				firstComps = firstStorage[:count]
-			}
-			if hasSecond {
-				secondComps = secondStorage[:count]
-			}
-		}
-		for index := range count {
-			var err error
-			currComps[index], err = curr.component(index)
-			if err != nil {
-				return err
-			}
-			if hasFirst {
-				firstComps[index], err = firstRaster.component(index)
-				if err != nil {
-					return err
-				}
-			}
-			if hasSecond {
-				secondComps[index], err = secondRaster.component(index)
-				if err != nil {
-					return err
-				}
-			}
-		}
-	}
-	for x := range width {
-		if x&1023 == 0 {
-			if err := ctx.Err(); err != nil {
-				return err
-			}
-		}
-		if useNearestFast {
-			if err := jxrDisplayNearestPixel(curr, x, row, values); err != nil {
-				return err
-			}
-		} else {
-			for index := range count {
-				var firstComp, secondComp Component
-				if hasFirst {
-					firstComp = firstComps[index]
-				}
-				if hasSecond {
-					secondComp = secondComps[index]
-				}
-				var err error
-				values[index], err = displayJXRStripSampleNeighbors(firstComp, currComps[index], secondComp, hasFirst, hasSecond, horizontal, x, row, width, height, c.filter)
-				if err != nil {
-					return err
-				}
-			}
-		}
-		alpha := 1.0
-		if curr.info.Alpha {
-			alpha = values[curr.info.Channels]
-		}
-		if err := emit(x, values, alpha); err != nil {
-			return err
-		}
-	}
-	return ctx.Err()
-}
-
-// displayPixel 计算单个已采样像素的非预乘sRGB显示三通道值
-// 入参: ctx 已规范化Context, info 源元数据, values 可复用样本切片, alpha 当前透明度
-// 返回: float64 红、绿、蓝sRGB值, error 颜色、变换或取消错误
-func (c *ColorConverter) displayPixel(ctx context.Context, info Info, values []float64, alpha float64) (float64, float64, float64, error) {
-	if c.transform != nil {
-		red, green, blue, err := c.transform(values[:info.Channels:info.Channels], alpha)
-		if err != nil {
-			return 0, 0, 0, jxrCallbackError{err: err}
-		}
-		if err := ctx.Err(); err != nil {
-			return 0, 0, 0, err
-		}
-		return red, green, blue, nil
-	}
-	return c.mapping.color(ctx, info, values, alpha)
-}
-
-// linearPixel 计算单个已采样像素的未裁剪非预乘D65线性scRGB三通道值
-// 入参: ctx 已规范化Context, info 源元数据, values 可复用样本切片, alpha 当前透明度
-// 返回: float64 线性红、绿、蓝scRGB值, error 颜色、变换或取消错误
-func (c *ColorConverter) linearPixel(ctx context.Context, info Info, values []float64, alpha float64) (float64, float64, float64, error) {
-	if c.transform != nil {
-		red, green, blue, err := c.transform(values[:info.Channels:info.Channels], alpha)
-		if err != nil {
-			return 0, 0, 0, jxrCallbackError{err: err}
-		}
-		if err := ctx.Err(); err != nil {
-			return 0, 0, 0, err
-		}
-		return jxrCICPInverseTransfer(red, 13, true), jxrCICPInverseTransfer(green, 13, true), jxrCICPInverseTransfer(blue, 13, true), nil
-	}
-	return c.mapping.linearColor(ctx, info, values, alpha, c.mapping.linear, true)
-}
-
-// xyzPixel 计算单个已采样像素的D50 PCS XYZ三刺激值，ICC源省略末端XYZ到sRGB矩阵直出PCS XYZ
-// 入参: ctx 已规范化Context, info 源元数据, values 可复用样本切片, alpha 当前透明度
-// 返回: float64 D50三刺激值X、Y、Z, error 颜色、变换或取消错误
-func (c *ColorConverter) xyzPixel(ctx context.Context, info Info, values []float64, alpha float64) (float64, float64, float64, error) {
-	if c.transform == nil && c.mapping.icc.channels != 0 {
-		if info.Premultiplied {
-			if !(alpha > 0) || !geometryFinite(alpha) {
-				return 0, 0, 0, nil
-			}
-			for index := range info.Channels {
-				values[index] /= alpha
-			}
-		}
-		return c.mapping.icc.xyzColor(ctx, values)
-	}
-	red, green, blue, err := c.linearPixel(ctx, info, values, alpha)
-	if err != nil {
-		return 0, 0, 0, err
-	}
-	xyz := jxrApplyColorMatrix(jxrSRGBToXYZD50, [3]float64{red, green, blue})
-	return xyz[0], xyz[1], xyz[2], nil
 }
 
 // displayJXRStripSampleNeighbors 在当前带及上下或左右邻带内按分量相位采样，双线性模式下无缝跨带读取相邻色度行或列
@@ -5330,6 +3821,1515 @@ func colorClamp(value float64) float64 {
 	return value
 }
 
+// Display 按分量相位将原生图像绘制为十六位非预乘sRGB图像，不修改原图也不构造整幅重采样中间图
+// 未知色度相位按ITU-T T.832默认居中相位处理；色彩按Transform优先、ApplyICC内建ICC或默认CICP与BT.2446方法A策略转换
+// 入参: ctx Context，nil采用Background, opts 显示策略及限制，nil采用默认值
+// 返回: *image.NRGBA64 独立显示图像, error 参数、颜色、数值、资源、变换或取消错误
+func (r *Raster) Display(ctx context.Context, opts *DisplayOptions) (*image.NRGBA64, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	img, err := r.display(ctx, opts)
+	if err != nil {
+		return nil, wrapJXRError("Raster.Display", err)
+	}
+	return img, nil
+}
+
+// display 执行原生分量的十六位sRGB显示转换，由公开入口统一归一化错误
+// 入参: ctx 已规范化Context, opts 显示策略及限制
+// 返回: *image.NRGBA64 独立显示图像, error 参数、颜色、数值、资源、变换或取消错误
+func (r *Raster) display(ctx context.Context, opts *DisplayOptions) (*image.NRGBA64, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if r == nil || r.Bounds().Empty() || r.info.Channels < 1 || r.info.Channels > rasterMaxComponents {
+		return nil, fmt.Errorf("%w: display raster", ErrInvalid)
+	}
+	filter, limits, intent, peakNits := ResampleNearest, DefaultLimits(), IntentRelative, 0.0
+	var transform ColorTransform
+	if opts != nil {
+		filter, limits, transform, intent, peakNits = opts.Filter, opts.Limits.normalized(), opts.Transform, opts.Intent, opts.HDRPeakNits
+	}
+	if filter > ResampleBilinear {
+		return nil, fmt.Errorf("%w: display filter", ErrInvalid)
+	}
+	if intent > IntentAbsolute {
+		return nil, fmt.Errorf("%w: display rendering intent", ErrInvalid)
+	}
+	if !geometryFinite(peakNits) || peakNits < 0 {
+		return nil, fmt.Errorf("%w: display HDR peak luminance", ErrInvalid)
+	}
+	info := r.info
+	bounds := info.Bounds
+	count := info.Channels
+	if info.Alpha {
+		count++
+	}
+	if count != len(info.Components) {
+		return nil, fmt.Errorf("%w: display components", ErrInvalid)
+	}
+	managed := transform == nil && opts != nil && opts.ApplyICC
+	var mapping jxrDisplayMapping
+	if transform == nil && !managed {
+		var err error
+		mapping, err = jxrBasicRasterDisplay(info, peakNits)
+		if err != nil {
+			return nil, err
+		}
+	}
+	pixels := uint64(bounds.Dx()) * uint64(bounds.Dy())
+	scratch := uint64(512) + uint64(count)*136
+	if pixels > limits.MaxPixels {
+		return nil, &LimitError{Resource: "max pixels", Limit: limits.MaxPixels, Required: pixels, Detail: "display pixels"}
+	}
+	maxInt := uint64(^uint(0) >> 1)
+	if pixels > maxInt/8 {
+		return nil, &LimitError{Resource: "max memory bytes", Limit: maxInt, Required: jxrSaturatedMul(pixels, 8), Detail: "display output memory"}
+	}
+	if scratch > limits.MaxMemoryBytes || pixels > (limits.MaxMemoryBytes-scratch)/8 {
+		return nil, &LimitError{Resource: "max memory bytes", Limit: limits.MaxMemoryBytes, Required: jxrSaturatedAdd(scratch, jxrSaturatedMul(pixels, 8)), Detail: "display working memory"}
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if managed {
+		var err error
+		mapping, err = jxrManagedRasterDisplay(ctx, info, limits.MaxMemoryBytes-scratch-pixels*8, peakNits, intent)
+		if err != nil {
+			return nil, err
+		}
+	}
+	return renderJXRDisplay(ctx, r, info, mapping, filter, transform)
+}
+
+// NewLinearReader 为原生图像创建按行读取未裁剪线性scRGB浮点像素的读取器，不修改原图也不分配整幅输出缓冲
+// 支持灰度、RGB、全十六种YCC子采样及CMYK与多通道ICC图像，未知色度相位按标准居中相位处理
+// 入参: ctx Context，nil采用Background, opts 线性读取配置，nil默认双线性滤波
+// 返回: *LinearReader 线性行读取器, error 参数、颜色、资源或取消错误
+func (r *Raster) NewLinearReader(ctx context.Context, opts *LinearOptions) (*LinearReader, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	reader, err := r.newLinearReader(ctx, opts)
+	if err != nil {
+		return nil, wrapJXRError("Raster.NewLinearReader", err)
+	}
+	return reader, nil
+}
+
+// newLinearReader 执行LinearReader的预算校验、色彩管线装配与分量绑定，由公开入口归一化错误
+// 入参: ctx 已规范化Context, opts 线性读取配置
+// 返回: *LinearReader 线性行读取器, error 参数、颜色、资源或取消错误
+func (r *Raster) newLinearReader(ctx context.Context, opts *LinearOptions) (*LinearReader, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if r == nil || r.Bounds().Empty() || r.info.Channels < 1 || r.info.Channels > rasterMaxComponents {
+		return nil, fmt.Errorf("%w: linear reader raster", ErrInvalid)
+	}
+	filter, limits, intent, peakNits := ResampleBilinear, DefaultLimits(), IntentRelative, 0.0
+	applyCICP, applyICC, unpremultiply := false, false, false
+	if opts != nil {
+		filter, limits, intent, peakNits = opts.Filter, opts.Limits.normalized(), opts.Intent, opts.HDRPeakNits
+		applyCICP, applyICC, unpremultiply = opts.ApplyCICP, opts.ApplyICC, opts.Unpremultiply
+	}
+	if filter > ResampleBilinear {
+		return nil, fmt.Errorf("%w: linear reader filter", ErrInvalid)
+	}
+	if intent > IntentAbsolute {
+		return nil, fmt.Errorf("%w: linear reader rendering intent", ErrInvalid)
+	}
+	if !geometryFinite(peakNits) || peakNits < 0 {
+		return nil, fmt.Errorf("%w: linear reader HDR peak luminance", ErrInvalid)
+	}
+	info := r.info
+	count := info.Channels
+	if info.Alpha {
+		count++
+	}
+	if count != len(info.Components) {
+		return nil, fmt.Errorf("%w: linear reader components", ErrInvalid)
+	}
+	scratch := uint64(512) + uint64(count)*136
+	if scratch > limits.MaxMemoryBytes {
+		return nil, &LimitError{Resource: "max memory bytes", Limit: limits.MaxMemoryBytes, Required: scratch, Detail: "linear reader working memory"}
+	}
+	var mapping jxrDisplayMapping
+	defaultLinear := false
+	switch {
+	case applyICC && len(info.ICCProfile) != 0:
+		icc, err := jxrReadICCTransform(ctx, info.ICCProfile, info, limits.MaxMemoryBytes-scratch, intent)
+		if err != nil {
+			return nil, err
+		}
+		mapping.icc = icc
+	case applyCICP && info.ColorEncoding != nil:
+		var supported bool
+		mapping, supported = jxrCICPDisplay(info, *info.ColorEncoding, peakNits)
+		if !supported {
+			return nil, fmt.Errorf("%w: linear CICP color interpretation", ErrUnsupported)
+		}
+	default:
+		if info.ColorHint == ColorHintUnspecified {
+			return nil, fmt.Errorf("%w: unspecified linear color space", ErrUnsupported)
+		}
+		switch info.ColorSpace {
+		case ColorGray:
+			if info.Channels != 1 {
+				return nil, fmt.Errorf("%w: linear gray channels", ErrUnsupported)
+			}
+			defaultLinear = true
+		case ColorRGB:
+			if info.Channels != 3 {
+				return nil, fmt.Errorf("%w: linear RGB channels", ErrUnsupported)
+			}
+			defaultLinear = true
+		case ColorYCC:
+			var supported bool
+			mapping, supported = jxrCICPDisplay(info, ColorEncoding{Primaries: 1, Transfer: 13, Matrix: 5, FullRange: true}, 0)
+			if !supported {
+				return nil, fmt.Errorf("%w: linear YCC channels", ErrUnsupported)
+			}
+		case ColorCMYK, ColorCMYKDirect:
+			if info.Channels != 4 {
+				return nil, fmt.Errorf("%w: linear CMYK channels", ErrUnsupported)
+			}
+			defaultLinear = true
+		default:
+			return nil, fmt.Errorf("%w: linear color interpretation", ErrUnsupported)
+		}
+	}
+	components := make([]Component, count)
+	for index := range count {
+		if index&1023 == 0 {
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
+		}
+		var err error
+		components[index], err = r.component(index)
+		if err != nil {
+			return nil, err
+		}
+	}
+	useNearest := filter == ResampleNearest && info.Bounds.Min == (image.Point{})
+	var xTaps [][]jxrAxisTap
+	if mapping.icc.channels == 0 && (!useNearest || info.ColorSpace == ColorYCC) {
+		xTaps = buildJXRAxisTaps(components, info.Bounds.Dx(), filter, min(limits.MaxMemoryBytes-scratch, uint64(1<<20)))
+	}
+	return &LinearReader{
+		raster:        r,
+		info:          info,
+		components:    components,
+		xTaps:         xTaps,
+		mapping:       mapping,
+		filter:        filter,
+		unpremultiply: unpremultiply,
+		defaultLinear: defaultLinear,
+		useNearest:    useNearest,
+	}, ctx.Err()
+}
+
+// ReadRow 读取指定显示行并按每像素红、绿、蓝、透明度四个float64写入dst，输出未裁剪的D65线性scRGB
+// dst长度须不少于图像宽度乘以四，当源Raster保持只读时支持多Goroutine安全并发调用
+// 入参: ctx Context，nil采用Background, y 目标行坐标, dst 输出浮点切片
+// 返回: error 参数、坐标、数值或取消错误
+func (lr *LinearReader) ReadRow(ctx context.Context, y int, dst []float64) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := lr.readRow(ctx, y, dst); err != nil {
+		return wrapJXRError("LinearReader.ReadRow", err)
+	}
+	return nil
+}
+
+// readRow 执行单行原生采样、线性色彩转换及预乘处理，由公开入口归一化错误
+// 入参: ctx 已规范化Context, y 目标行坐标, dst 输出浮点切片
+// 返回: error 参数、坐标、数值或取消错误
+func (lr *LinearReader) readRow(ctx context.Context, y int, dst []float64) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if lr == nil || lr.raster == nil {
+		return fmt.Errorf("%w: nil linear reader", ErrInvalid)
+	}
+	bounds := lr.info.Bounds
+	width, height := bounds.Dx(), bounds.Dy()
+	row := y - bounds.Min.Y
+	if row < 0 || row >= height || int64(len(dst)) < int64(width)*4 {
+		return fmt.Errorf("%w: linear reader row or destination", ErrInvalid)
+	}
+	if width == 0 {
+		return ctx.Err()
+	}
+	if lr.mapping.icc.fast8 != nil {
+		if interleaved, ok := jxrFastICC8Layout(lr.raster, lr.info, &lr.mapping.icc); ok {
+			jxrConvertICCFast8RowLinear(&lr.mapping.icc, lr.raster, interleaved, row, width, dst[:width*4])
+			return ctx.Err()
+		}
+	} else if lr.mapping.icc.canFastCLUTRow() {
+		if precision, interleaved, ok := jxrFastICCCLUTLayout(lr.raster, lr.info, &lr.mapping.icc); ok {
+			jxrConvertICCCLUTRowLinear(&lr.mapping.icc, lr.raster, precision, interleaved, row, width, dst[:width*4])
+			return ctx.Err()
+		}
+	} else if lr.mapping.icc.canFastMatrix16Row() {
+		if interleaved, ok := jxrFastICCMatrix16Layout(lr.raster, lr.info, &lr.mapping.icc); ok {
+			jxrConvertICCMatrix16RowLinear(&lr.mapping.icc, lr.raster, interleaved, row, width, dst[:width*4])
+			return ctx.Err()
+		}
+	} else if lr.mapping.icc.channels == 0 && lr.mapping.cicp.transfer == 0 {
+		if precision, interleaved, ok := jxrFastFullUnsignedLayout(lr.raster, lr.info); ok {
+			srcLinear := lr.mapping.linear
+			if lr.defaultLinear {
+				srcLinear = lr.info.Linear
+			}
+			return jxrReadLinearUnsignedFullRow(ctx, lr.raster, lr.info, precision, interleaved, srcLinear, lr.unpremultiply, row, width, dst[:width*4])
+		}
+	} else if lr.mapping.icc.channels == 0 && lr.mapping.cicp.transfer != 0 && lr.mapping.cicp.transfer != 16 && lr.mapping.cicp.transfer != 18 && lr.info.ColorSpace == ColorYCC && jxrIsStandardYCCMatrix(lr.mapping.cicp.matrixCode) {
+		if precision, interleaved, ok := jxrFastYCCLayout(lr.raster, lr.info); ok {
+			var taps []jxrAxisTap
+			if len(lr.xTaps) > 1 {
+				taps = lr.xTaps[1]
+			}
+			return jxrReadLinearYCCRow(ctx, lr.raster, lr.info, &lr.mapping.cicp, precision, interleaved, lr.filter, lr.unpremultiply, row, width, height, taps, dst[:width*4])
+		}
+	}
+	count := len(lr.components)
+	var valueStorage [9]float64
+	values := valueStorage[:]
+	if count > len(values) {
+		values = make([]float64, count)
+	} else {
+		values = values[:count]
+	}
+	var samplerStorage [9]jxrRowSampler
+	samplers := samplerStorage[:]
+	if !lr.useNearest {
+		if count > len(samplers) {
+			samplers = make([]jxrRowSampler, count)
+		} else {
+			samplers = samplers[:count]
+		}
+		for index, component := range lr.components {
+			var taps []jxrAxisTap
+			if index < len(lr.xTaps) {
+				taps = lr.xTaps[index]
+			}
+			samplers[index].prepareWithTaps(component, row, width, height, lr.filter, taps)
+		}
+	}
+	for x := range width {
+		if x&1023 == 0 {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+		}
+		if lr.useNearest {
+			if err := jxrDisplayNearestPixel(lr.raster, x, row, values); err != nil {
+				return err
+			}
+		} else {
+			for index := range count {
+				var err error
+				values[index], err = samplers[index].sample(x, width)
+				if err != nil {
+					return err
+				}
+			}
+		}
+		alpha := 1.0
+		if lr.info.Alpha {
+			alpha = values[lr.info.Channels]
+		}
+		srcLinear := lr.mapping.linear
+		if lr.defaultLinear {
+			srcLinear = lr.info.Linear
+		}
+		red, green, blue, err := lr.mapping.linearColor(ctx, lr.info, values, alpha, srcLinear, lr.unpremultiply)
+		if err != nil {
+			return err
+		}
+		base := x * 4
+		dst[base], dst[base+1], dst[base+2], dst[base+3] = red, green, blue, alpha
+	}
+	return ctx.Err()
+}
+
+// linearColor 将单个已采样原生像素转换为未裁剪的D65线性scRGB三通道，供LinearReader与ColorConverter复用
+// 入参: ctx 已规范化Context, info 原生描述, values 可复用原生样本工作区, alpha 当前像素透明度, srcLinear 默认分支源是否线性光, unpremultiply 是否解除预乘
+// 返回: float64 线性红、绿、蓝scRGB值, error ICC数值或取消错误
+func (mapping *jxrDisplayMapping) linearColor(ctx context.Context, info Info, values []float64, alpha float64, srcLinear, unpremultiply bool) (float64, float64, float64, error) {
+	if mapping.icc.channels != 0 {
+		repremultiply := false
+		if info.Premultiplied {
+			if !(alpha > 0) || !geometryFinite(alpha) {
+				return 0, 0, 0, nil
+			}
+			for index := range info.Channels {
+				values[index] /= alpha
+			}
+			repremultiply = !unpremultiply
+		}
+		red, green, blue, err := mapping.icc.linearColor(ctx, values)
+		if err != nil {
+			return 0, 0, 0, err
+		}
+		if repremultiply {
+			red *= alpha
+			green *= alpha
+			blue *= alpha
+		}
+		return red, green, blue, nil
+	}
+	if mapping.cicp.transfer != 0 {
+		red, green, blue := mapping.cicp.linearColor(info, values, alpha, unpremultiply)
+		return red, green, blue, nil
+	}
+	if srcLinear && (info.ColorSpace == ColorGray || info.ColorSpace == ColorRGB) {
+		var red, green, blue float64
+		if info.ColorSpace == ColorGray {
+			red, green, blue = values[0], values[0], values[0]
+		} else {
+			red, green, blue = values[0], values[1], values[2]
+		}
+		if info.Premultiplied && unpremultiply {
+			if !(alpha > 0) || !geometryFinite(alpha) {
+				return 0, 0, 0, nil
+			}
+			red /= alpha
+			green /= alpha
+			blue /= alpha
+		}
+		return red, green, blue, nil
+	}
+	repremultiply := false
+	if info.Premultiplied {
+		if !(alpha > 0) || !geometryFinite(alpha) {
+			return 0, 0, 0, nil
+		}
+		for index := range info.Channels {
+			values[index] /= alpha
+		}
+		repremultiply = !unpremultiply
+	}
+	var red, green, blue float64
+	switch info.ColorSpace {
+	case ColorGray:
+		v := jxrCICPInverseTransfer(values[0], 13, true)
+		red, green, blue = v, v, v
+	case ColorRGB:
+		red = jxrCICPInverseTransfer(values[0], 13, true)
+		green = jxrCICPInverseTransfer(values[1], 13, true)
+		blue = jxrCICPInverseTransfer(values[2], 13, true)
+	case ColorCMYK, ColorCMYKDirect:
+		red = jxrCICPInverseTransfer((1-values[0])*(1-values[3]), 13, true)
+		green = jxrCICPInverseTransfer((1-values[1])*(1-values[3]), 13, true)
+		blue = jxrCICPInverseTransfer((1-values[2])*(1-values[3]), 13, true)
+	}
+	if repremultiply {
+		red *= alpha
+		green *= alpha
+		blue *= alpha
+	}
+	return red, green, blue, nil
+}
+
+// NewRGBReader 为原生图像创建按行读取未裁剪设备域RGB浮点像素的读取器，不执行逆传递线性化或内嵌ICC转换
+// 支持灰度、RGB、全十六种YCC子采样及CMYK，对YCC完成相位上采样与矩阵解码，供外部色彩管理管线套用外部ICC
+// 入参: ctx Context，nil采用Background, opts 设备RGB读取配置，nil默认双线性滤波与T.832默认BT.601矩阵
+// 返回: *RGBReader 设备RGB行读取器, error 参数、颜色、资源或取消错误
+func (r *Raster) NewRGBReader(ctx context.Context, opts *RGBOptions) (*RGBReader, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	reader, err := r.newRGBReader(ctx, opts)
+	if err != nil {
+		return nil, wrapJXRError("Raster.NewRGBReader", err)
+	}
+	return reader, nil
+}
+
+// newRGBReader 执行RGBReader的参数预算校验、YCC矩阵解码器准备与分量绑定，由公开入口归一化错误
+// 入参: ctx 已规范化Context, opts 设备RGB读取配置
+// 返回: *RGBReader 设备RGB行读取器, error 参数、颜色、资源或取消错误
+func (r *Raster) newRGBReader(ctx context.Context, opts *RGBOptions) (*RGBReader, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if r == nil || r.Bounds().Empty() || r.info.Channels < 1 || r.info.Channels > rasterMaxComponents {
+		return nil, fmt.Errorf("%w: RGB reader raster", ErrInvalid)
+	}
+	filter, limits := ResampleBilinear, DefaultLimits()
+	applyCICPMatrix, unpremultiply := false, false
+	if opts != nil {
+		filter, limits = opts.Filter, opts.Limits.normalized()
+		applyCICPMatrix, unpremultiply = opts.ApplyCICPMatrix, opts.Unpremultiply
+	}
+	if filter > ResampleBilinear {
+		return nil, fmt.Errorf("%w: RGB reader filter", ErrInvalid)
+	}
+	info := r.info
+	count := info.Channels
+	if info.Alpha {
+		count++
+	}
+	if count != len(info.Components) {
+		return nil, fmt.Errorf("%w: RGB reader components", ErrInvalid)
+	}
+	scratch := uint64(512) + uint64(count)*136
+	if scratch > limits.MaxMemoryBytes {
+		return nil, &LimitError{Resource: "max memory bytes", Limit: limits.MaxMemoryBytes, Required: scratch, Detail: "RGB reader working memory"}
+	}
+	var ycc jxrYCCDecoder
+	hasYCC := false
+	switch info.ColorSpace {
+	case ColorGray:
+		if info.Channels != 1 {
+			return nil, fmt.Errorf("%w: RGB reader gray channels", ErrUnsupported)
+		}
+	case ColorRGB:
+		if info.Channels != 3 {
+			return nil, fmt.Errorf("%w: RGB reader RGB channels", ErrUnsupported)
+		}
+	case ColorYCC:
+		var encoding *ColorEncoding
+		if applyCICPMatrix {
+			encoding = info.ColorEncoding
+		}
+		var ok bool
+		ycc, ok = jxrNewYCCDecoder(info, encoding)
+		if !ok {
+			return nil, fmt.Errorf("%w: RGB reader YCC layout", ErrUnsupported)
+		}
+		hasYCC = true
+	case ColorCMYK, ColorCMYKDirect:
+		if info.Channels != 4 {
+			return nil, fmt.Errorf("%w: RGB reader CMYK channels", ErrUnsupported)
+		}
+	default:
+		return nil, fmt.Errorf("%w: RGB reader color interpretation", ErrUnsupported)
+	}
+	components := make([]Component, count)
+	for index := range count {
+		var err error
+		components[index], err = r.component(index)
+		if err != nil {
+			return nil, err
+		}
+	}
+	useNearest := filter == ResampleNearest && info.Bounds.Min == (image.Point{})
+	var xTaps [][]jxrAxisTap
+	if !useNearest || info.ColorSpace == ColorYCC {
+		xTaps = buildJXRAxisTaps(components, info.Bounds.Dx(), filter, min(limits.MaxMemoryBytes-scratch, uint64(1<<20)))
+	}
+	return &RGBReader{
+		raster:        r,
+		info:          info,
+		components:    components,
+		xTaps:         xTaps,
+		ycc:           ycc,
+		hasYCC:        hasYCC,
+		filter:        filter,
+		unpremultiply: unpremultiply,
+		useNearest:    useNearest,
+	}, ctx.Err()
+}
+
+// ReadRow 读取指定显示行并按每像素红、绿、蓝、透明度四个float64写入dst，保持设备非线性编码且不裁剪
+// dst长度须不少于图像宽度乘以四，当源Raster保持只读时支持多Goroutine安全并发调用
+// 入参: ctx Context，nil采用Background, y 目标行坐标, dst 输出浮点切片
+// 返回: error 参数、坐标、数值或取消错误
+func (rr *RGBReader) ReadRow(ctx context.Context, y int, dst []float64) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := rr.readRow(ctx, y, dst); err != nil {
+		return wrapJXRError("RGBReader.ReadRow", err)
+	}
+	return nil
+}
+
+// readRow 执行单行原生采样、YCC矩阵解码及可选解预乘，由公开入口归一化错误
+// 入参: ctx 已规范化Context, y 目标行坐标, dst 输出浮点切片
+// 返回: error 参数、坐标、数值或取消错误
+func (rr *RGBReader) readRow(ctx context.Context, y int, dst []float64) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if rr == nil || rr.raster == nil {
+		return fmt.Errorf("%w: nil RGB reader", ErrInvalid)
+	}
+	bounds := rr.info.Bounds
+	width, height := bounds.Dx(), bounds.Dy()
+	row := y - bounds.Min.Y
+	if row < 0 || row >= height || int64(len(dst)) < int64(width)*4 {
+		return fmt.Errorf("%w: RGB reader row or destination", ErrInvalid)
+	}
+	if width == 0 {
+		return ctx.Err()
+	}
+	if !rr.hasYCC {
+		if precision, interleaved, ok := jxrFastFullUnsignedLayout(rr.raster, rr.info); ok {
+			return jxrReadRGBUnsignedFullRow(ctx, rr.raster, rr.info, precision, interleaved, rr.unpremultiply, row, width, dst[:width*4])
+		}
+	} else if jxrIsStandardYCCMatrix(rr.ycc.matrixCode) {
+		if precision, interleaved, ok := jxrFastYCCLayout(rr.raster, rr.info); ok {
+			var taps []jxrAxisTap
+			if len(rr.xTaps) > 1 {
+				taps = rr.xTaps[1]
+			}
+			return jxrReadRGBYCCRow(ctx, rr.raster, rr.info, &rr.ycc, precision, interleaved, rr.filter, rr.unpremultiply, row, width, height, taps, dst[:width*4])
+		}
+	}
+	count := len(rr.components)
+	var valueStorage [5]float64
+	values := valueStorage[:count]
+	var samplerStorage [5]jxrRowSampler
+	samplers := samplerStorage[:count]
+	if !rr.useNearest {
+		for index, component := range rr.components {
+			var taps []jxrAxisTap
+			if index < len(rr.xTaps) {
+				taps = rr.xTaps[index]
+			}
+			samplers[index].prepareWithTaps(component, row, width, height, rr.filter, taps)
+		}
+	}
+	for x := range width {
+		if x&1023 == 0 {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+		}
+		if rr.useNearest {
+			if err := jxrDisplayNearestPixel(rr.raster, x, row, values); err != nil {
+				return err
+			}
+		} else {
+			for index := range count {
+				var err error
+				values[index], err = samplers[index].sample(x, width)
+				if err != nil {
+					return err
+				}
+			}
+		}
+		alpha := 1.0
+		if rr.info.Alpha {
+			alpha = values[rr.info.Channels]
+		}
+		red, green, blue := rr.rgbPixel(values, alpha)
+		base := x * 4
+		dst[base], dst[base+1], dst[base+2], dst[base+3] = red, green, blue, alpha
+	}
+	return ctx.Err()
+}
+
+// rgbPixel 将单个已采样原生像素转换为未裁剪的设备域RGB三通道
+// 入参: values 可复用原生样本工作区, alpha 当前像素透明度
+// 返回: float64 设备域红、绿、蓝值
+func (rr *RGBReader) rgbPixel(values []float64, alpha float64) (float64, float64, float64) {
+	info := rr.info
+	repremultiply := false
+	if info.Premultiplied && (rr.unpremultiply || rr.hasYCC || info.ColorSpace == ColorCMYK || info.ColorSpace == ColorCMYKDirect) {
+		if !(alpha > 0) || !geometryFinite(alpha) {
+			return 0, 0, 0
+		}
+		for index := range info.Channels {
+			values[index] /= alpha
+		}
+		repremultiply = !rr.unpremultiply
+	}
+	var red, green, blue float64
+	if rr.hasYCC {
+		rgb := rr.ycc.rgb(values)
+		red, green, blue = rgb[0], rgb[1], rgb[2]
+	} else {
+		switch info.ColorSpace {
+		case ColorGray:
+			red, green, blue = values[0], values[0], values[0]
+		case ColorRGB:
+			red, green, blue = values[0], values[1], values[2]
+		case ColorCMYK, ColorCMYKDirect:
+			red = (1 - values[0]) * (1 - values[3])
+			green = (1 - values[1]) * (1 - values[3])
+			blue = (1 - values[2]) * (1 - values[3])
+		}
+	}
+	if repremultiply {
+		red *= alpha
+		green *= alpha
+		blue *= alpha
+	}
+	return red, green, blue
+}
+
+// prepareWithTaps 为当前显示行准备垂直插值权重、可选水平预计算采样表、整数缩放除数与行底层切片
+// 入参: source 原生分量视图, y 零起点显示行号, width,height 显示尺寸, filter 采样策略, taps 可选预计算水平采样表
+func (s *jxrRowSampler) prepareWithTaps(source Component, y, width, height int, filter ResampleFilter, taps []jxrAxisTap) {
+	info := source.info
+	s.info = info
+	s.xTaps = taps
+	s.nearest = filter == ResampleNearest
+	s.valid = false
+	if source.source == nil {
+		return
+	}
+	stride := source.source.channels
+	if source.source.alpha {
+		stride++
+	}
+	srcBounds := source.source.bounds
+	srcW, srcH := info.Bounds.Dx(), info.Bounds.Dy()
+	if stride <= 0 || source.index < 0 || source.index >= stride || srcW <= 0 || srcH <= 0 {
+		return
+	}
+	offsetX := jxrEffectiveOffset(info.XOffset, info.XStep, info.XPositionKnown)
+	offsetY := jxrEffectiveOffset(info.YOffset, info.YStep, info.YPositionKnown)
+	y0, y1, fy := resampleJXRAxis(y, height, height, srcH, offsetY, info.YStep)
+	if s.nearest {
+		if fy >= 0.5 {
+			y0 = y1
+		}
+		fy = 0
+	}
+	ay0 := info.Bounds.Min.Y + y0
+	ay1 := info.Bounds.Min.Y + y1
+	if info.Bounds.Min.X < srcBounds.Min.X || info.Bounds.Max.X > srcBounds.Max.X || ay0 < srcBounds.Min.Y || ay0 >= srcBounds.Max.Y || (fy != 0 && (ay1 < srcBounds.Min.Y || ay1 >= srcBounds.Max.Y)) {
+		return
+	}
+	rowStride := srcBounds.Dx() * stride
+	colOff := (info.Bounds.Min.X-srcBounds.Min.X)*stride + source.index
+	base0 := (ay0-srcBounds.Min.Y)*rowStride + colOff
+	base1 := base0
+	if fy != 0 {
+		base1 = (ay1-srcBounds.Min.Y)*rowStride + colOff
+	}
+	s.stride = stride
+	s.srcW = srcW
+	s.offsetX = offsetX
+	s.fy = fy
+	s.direct = info.XStep == 1 && info.YStep == 1 && srcW == width && srcH == height && offsetX == 0 && offsetY == 0
+	s.isFloat = info.Format == SampleFloat
+	s.unsignedPlain = info.Format == SampleUnsigned && !info.Inverted && info.Precision > 0
+	if s.unsignedPlain {
+		s.scaleDiv = float64((uint64(1) << info.Precision) - 1)
+	}
+	if source.source.words != nil {
+		s.words0 = source.source.words[base0:]
+		s.words1 = source.source.words[base1:]
+		s.vals0, s.vals1 = nil, nil
+	} else {
+		s.vals0 = source.source.values[base0:]
+		s.vals1 = source.source.values[base1:]
+		s.words0, s.words1 = nil, nil
+	}
+	s.valid = true
+}
+
+// sampleAtLine 从已缓存行切片读取指定局部列的分量浮点数值
+// 入参: row1 是否读取下邻缓存行, col 零起点分量列号
+// 返回: float64 原生分量数值
+func (s *jxrRowSampler) sampleAtLine(row1 bool, col int) float64 {
+	at := col * s.stride
+	if s.words0 != nil {
+		if row1 {
+			return sampleValue(s.words1[at], s.info)
+		}
+		return sampleValue(s.words0[at], s.info)
+	}
+	if s.unsignedPlain {
+		if row1 {
+			return float64(s.vals1[at]) / s.scaleDiv
+		}
+		return float64(s.vals0[at]) / s.scaleDiv
+	}
+	if row1 {
+		return sampleValue(uint32(s.vals1[at]), s.info)
+	}
+	return sampleValue(uint32(s.vals0[at]), s.info)
+}
+
+// sample 利用已缓存的行切片、水平采样表与垂直轴参数计算指定显示列的采样结果，与displayJXRSample逐位一致
+// 入参: x 零起点显示列号, width 显示宽度
+// 返回: float64 原生分量数值, error 视图或非有限插值错误
+func (s *jxrRowSampler) sample(x, width int) (float64, error) {
+	if !s.valid {
+		return 0, fmt.Errorf("%w: uninitialized component view", ErrInvalid)
+	}
+	if s.direct {
+		return s.sampleAtLine(false, x), nil
+	}
+	var x0, x1 int
+	var fx float64
+	if len(s.xTaps) == width {
+		tap := s.xTaps[x]
+		x0, x1, fx = tap.x0, tap.x1, tap.fx
+		if s.nearest {
+			return s.sampleAtLine(false, x0), nil
+		}
+	} else {
+		x0, x1, fx = resampleJXRAxis(x, width, width, s.srcW, s.offsetX, s.info.XStep)
+		if s.nearest {
+			if fx >= 0.5 {
+				x0 = x1
+			}
+			return s.sampleAtLine(false, x0), nil
+		}
+	}
+	fy := s.fy
+	if fx == 0 && fy == 0 {
+		return s.sampleAtLine(false, x0), nil
+	}
+	v0 := s.sampleAtLine(false, x0)
+	var v1, v2, v3 float64
+	if !s.isFloat {
+		if fx != 0 {
+			v1 = s.sampleAtLine(false, x1)
+		}
+		if fy != 0 {
+			v2 = s.sampleAtLine(true, x0)
+			if fx != 0 {
+				v3 = s.sampleAtLine(true, x1)
+			}
+		}
+		return (v0*(1-fx)+v1*fx)*(1-fy) + (v2*(1-fx)+v3*fx)*fy, nil
+	}
+	if math.IsNaN(v0) || math.IsInf(v0, 0) {
+		return 0, fmt.Errorf("%w: nonfinite display interpolation", ErrInvalid)
+	}
+	if fx != 0 {
+		v1 = s.sampleAtLine(false, x1)
+		if math.IsNaN(v1) || math.IsInf(v1, 0) {
+			return 0, fmt.Errorf("%w: nonfinite display interpolation", ErrInvalid)
+		}
+	}
+	if fy != 0 {
+		v2 = s.sampleAtLine(true, x0)
+		if math.IsNaN(v2) || math.IsInf(v2, 0) {
+			return 0, fmt.Errorf("%w: nonfinite display interpolation", ErrInvalid)
+		}
+		if fx != 0 {
+			v3 = s.sampleAtLine(true, x1)
+			if math.IsNaN(v3) || math.IsInf(v3, 0) {
+				return 0, fmt.Errorf("%w: nonfinite display interpolation", ErrInvalid)
+			}
+		}
+	}
+	return (v0*(1-fx)+v1*fx)*(1-fy) + (v2*(1-fx)+v3*fx)*fy, nil
+}
+
+// ConvertRowNRGBA 将源图像指定行直接转换为紧凑八位非预乘sRGB RGBA字节扫描行，不分配整幅中间图像
+// dst长度须不少于源图像宽度乘以四，包含BT.2446 HDR映射与无色彩变换原生整数快路径
+// 入参: ctx Context，nil采用Background, src 源原生图像或单条行带, y 目标行坐标, dst 目标八位RGBA字节切片
+// 返回: error 参数、坐标、色彩、数值、变换或取消错误
+func (c *ColorConverter) ConvertRowNRGBA(ctx context.Context, src *Raster, y int, dst []byte) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := c.convertStripRowNRGBA(ctx, nil, src, nil, y, dst); err != nil {
+		return wrapJXRError("ColorConverter.ConvertRowNRGBA", err)
+	}
+	return nil
+}
+
+// ConvertRowNRGBA64 将源图像指定行直接转换为大端十六位非预乘sRGB RGBA字节扫描行，字节序与image.NRGBA64.Pix完全一致
+// dst长度须不少于源图像宽度乘以八，不分配整幅中间图像
+// 入参: ctx Context，nil采用Background, src 源原生图像或单条行带, y 目标行坐标, dst 目标十六位大端RGBA字节切片
+// 返回: error 参数、坐标、色彩、数值、变换或取消错误
+func (c *ColorConverter) ConvertRowNRGBA64(ctx context.Context, src *Raster, y int, dst []byte) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := c.convertStripRowNRGBA64(ctx, nil, src, nil, y, dst); err != nil {
+		return wrapJXRError("ColorConverter.ConvertRowNRGBA64", err)
+	}
+	return nil
+}
+
+// ConvertRowLinear 将源图像指定行直接转换为未裁剪的D65线性scRGB浮点RGBA扫描行
+// 每像素按顺序写入非预乘红、绿、蓝与原透明度四个float64值，dst长度须不少于源图像宽度乘以四
+// 入参: ctx Context，nil采用Background, src 源原生图像或单条行带, y 目标行坐标, dst 目标线性scRGB浮点切片
+// 返回: error 参数、坐标、色彩、数值、变换或取消错误
+func (c *ColorConverter) ConvertRowLinear(ctx context.Context, src *Raster, y int, dst []float64) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := c.convertStripRowLinear(ctx, nil, src, nil, y, dst); err != nil {
+		return wrapJXRError("ColorConverter.ConvertRowLinear", err)
+	}
+	return nil
+}
+
+// ConvertRowXYZ 将源图像指定行直接转换为D50 PCS XYZ与原透明度四个float64值，供外部CMM直连避免sRGB裁切
+// 当源为ICC时省略末端XYZ到sRGB矩阵直接返回D50 PCS XYZ；当源为CICP或默认sRGB时经Bradford D65到D50适配输出D50 XYZ
+// 入参: ctx Context，nil采用Background, src 源原生图像或单条行带, y 目标行坐标, dst 目标D50 XYZ与Alpha浮点切片
+// 返回: error 参数、坐标、色彩、数值、变换或取消错误
+func (c *ColorConverter) ConvertRowXYZ(ctx context.Context, src *Raster, y int, dst []float64) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := c.convertStripRowXYZ(ctx, nil, src, nil, y, dst); err != nil {
+		return wrapJXRError("ColorConverter.ConvertRowXYZ", err)
+	}
+	return nil
+}
+
+// ConvertStripRowNRGBA 结合相邻上下行带将当前行带局部行号y转换为八位非预乘sRGB RGBA扫描行
+// 在ResampleBilinear下跨带边界读取相邻带色度样本以彻底消除YCC420/422的跨带接缝，prev或next为nil表示图像顶底边界
+// 仅适用于自顶向下的全宽水平相邻行带；遇到转置竖直列带时返回ErrInvalid，全部八种方向应使用ConvertStripRegionNRGBA
+// 入参: ctx Context，nil采用Background, prev 上方相邻行带（可nil）, curr 当前行带, next 下方相邻行带（可nil）, y 当前带行坐标, dst 目标八位RGBA字节切片
+// 返回: error 参数、坐标、色彩、数值、变换或取消错误
+func (c *ColorConverter) ConvertStripRowNRGBA(ctx context.Context, prev, curr, next *Raster, y int, dst []byte) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := c.convertStripRowNRGBA(ctx, prev, curr, next, y, dst); err != nil {
+		return wrapJXRError("ColorConverter.ConvertStripRowNRGBA", err)
+	}
+	return nil
+}
+
+// ConvertStripRowNRGBA64 结合相邻上下行带将当前行带局部行号y转换为大端十六位非预乘sRGB RGBA扫描行
+// 在ResampleBilinear下跨带边界读取相邻带色度样本以彻底消除YCC420/422的跨带接缝，prev或next为nil表示图像顶底边界
+// 仅适用于自顶向下的全宽水平相邻行带；遇到转置竖直列带时返回ErrInvalid，全部八种方向应使用ConvertStripRegionNRGBA64
+// 入参: ctx Context，nil采用Background, prev 上方相邻行带（可nil）, curr 当前行带, next 下方相邻行带（可nil）, y 当前带行坐标, dst 目标十六位大端RGBA字节切片
+// 返回: error 参数、坐标、色彩、数值、变换或取消错误
+func (c *ColorConverter) ConvertStripRowNRGBA64(ctx context.Context, prev, curr, next *Raster, y int, dst []byte) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := c.convertStripRowNRGBA64(ctx, prev, curr, next, y, dst); err != nil {
+		return wrapJXRError("ColorConverter.ConvertStripRowNRGBA64", err)
+	}
+	return nil
+}
+
+// ConvertStripRowLinear 结合相邻上下行带将当前行带局部行号y转换为未裁剪的D65线性scRGB浮点RGBA扫描行
+// 在ResampleBilinear下跨带边界读取相邻带色度样本以消除YCC420/422的跨带接缝，prev或next为nil表示图像顶底边界
+// 仅适用于自顶向下的全宽水平相邻行带；遇到转置竖直列带时返回ErrInvalid，全部八种方向应使用ConvertStripRegionLinear
+// 入参: ctx Context，nil采用Background, prev 上方相邻行带（可nil）, curr 当前行带, next 下方相邻行带（可nil）, y 当前带行坐标, dst 目标线性scRGB浮点切片
+// 返回: error 参数、坐标、色彩、数值、变换或取消错误
+func (c *ColorConverter) ConvertStripRowLinear(ctx context.Context, prev, curr, next *Raster, y int, dst []float64) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := c.convertStripRowLinear(ctx, prev, curr, next, y, dst); err != nil {
+		return wrapJXRError("ColorConverter.ConvertStripRowLinear", err)
+	}
+	return nil
+}
+
+// ConvertStripRowXYZ 结合相邻上下行带将当前行带局部行号y转换为D50 PCS XYZ与原透明度四个float64值
+// 在ResampleBilinear下跨带边界读取相邻带色度样本以消除YCC420/422的跨带接缝，prev或next为nil表示图像顶底边界
+// 仅适用于自顶向下的全宽水平相邻行带；遇到转置竖直列带时返回ErrInvalid，全部八种方向应使用ConvertStripRegionXYZ
+// 入参: ctx Context，nil采用Background, prev 上方相邻行带（可nil）, curr 当前行带, next 下方相邻行带（可nil）, y 当前带行坐标, dst 目标D50 XYZ与Alpha浮点切片
+// 返回: error 参数、坐标、色彩、数值、变换或取消错误
+func (c *ColorConverter) ConvertStripRowXYZ(ctx context.Context, prev, curr, next *Raster, y int, dst []float64) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := c.convertStripRowXYZ(ctx, prev, curr, next, y, dst); err != nil {
+		return wrapJXRError("ColorConverter.ConvertStripRowXYZ", err)
+	}
+	return nil
+}
+
+// ConvertStripRegionNRGBA 按显示区域几何自动识别正序水平行带、倒序水平行带与转置竖直列带的上下或左右邻域，将当前带局部行y转换为八位非预乘sRGB RGBA扫描行
+// 支持DecodeStrips输出的全部八种方向条带无缝色度重采样，零值StripRegion表示图像边界
+// 入参: ctx Context，nil采用Background, prev 回调序前一邻带（可零值）, curr 当前条带, next 回调序后一邻带（可零值）, y 当前带局部行坐标, dst 目标八位RGBA字节切片
+// 返回: error 参数、区域几何、坐标、色彩、数值、变换或取消错误
+func (c *ColorConverter) ConvertStripRegionNRGBA(ctx context.Context, prev, curr, next StripRegion, y int, dst []byte) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	neighbors, err := c.resolveStripRegionNeighbors(prev, curr, next)
+	if err != nil {
+		return wrapJXRError("ColorConverter.ConvertStripRegionNRGBA", err)
+	}
+	if err := c.convertStripNeighborsNRGBA(ctx, neighbors, curr.Raster, y, dst); err != nil {
+		return wrapJXRError("ColorConverter.ConvertStripRegionNRGBA", err)
+	}
+	return nil
+}
+
+// ConvertStripRegionNRGBA64 按显示区域几何自动识别正序水平行带、倒序水平行带与转置竖直列带的上下或左右邻域，将当前带局部行y转换为大端十六位非预乘sRGB RGBA扫描行
+// 支持DecodeStrips输出的全部八种方向条带无缝色度重采样，零值StripRegion表示图像边界
+// 入参: ctx Context，nil采用Background, prev 回调序前一邻带（可零值）, curr 当前条带, next 回调序后一邻带（可零值）, y 当前带局部行坐标, dst 目标十六位大端RGBA字节切片
+// 返回: error 参数、区域几何、坐标、色彩、数值、变换或取消错误
+func (c *ColorConverter) ConvertStripRegionNRGBA64(ctx context.Context, prev, curr, next StripRegion, y int, dst []byte) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	neighbors, err := c.resolveStripRegionNeighbors(prev, curr, next)
+	if err != nil {
+		return wrapJXRError("ColorConverter.ConvertStripRegionNRGBA64", err)
+	}
+	if err := c.convertStripNeighborsNRGBA64(ctx, neighbors, curr.Raster, y, dst); err != nil {
+		return wrapJXRError("ColorConverter.ConvertStripRegionNRGBA64", err)
+	}
+	return nil
+}
+
+// ConvertStripRegionLinear 按显示区域几何自动识别正序水平行带、倒序水平行带与转置竖直列带的上下或左右邻域，将当前带局部行y转换为未裁剪D65线性scRGB浮点扫描行
+// 支持DecodeStrips输出的全部八种方向条带无缝色度重采样，零值StripRegion表示图像边界
+// 入参: ctx Context，nil采用Background, prev 回调序前一邻带（可零值）, curr 当前条带, next 回调序后一邻带（可零值）, y 当前带局部行坐标, dst 目标线性scRGB浮点切片
+// 返回: error 参数、区域几何、坐标、色彩、数值、变换或取消错误
+func (c *ColorConverter) ConvertStripRegionLinear(ctx context.Context, prev, curr, next StripRegion, y int, dst []float64) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	neighbors, err := c.resolveStripRegionNeighbors(prev, curr, next)
+	if err != nil {
+		return wrapJXRError("ColorConverter.ConvertStripRegionLinear", err)
+	}
+	if err := c.convertStripNeighborsLinear(ctx, neighbors, curr.Raster, y, dst); err != nil {
+		return wrapJXRError("ColorConverter.ConvertStripRegionLinear", err)
+	}
+	return nil
+}
+
+// ConvertStripRegionXYZ 按显示区域几何自动识别正序水平行带、倒序水平行带与转置竖直列带的上下或左右邻域，将当前带局部行y转换为D50 PCS XYZ与原透明度扫描行
+// 支持DecodeStrips输出的全部八种方向条带无缝色度重采样，零值StripRegion表示图像边界
+// 入参: ctx Context，nil采用Background, prev 回调序前一邻带（可零值）, curr 当前条带, next 回调序后一邻带（可零值）, y 当前带局部行坐标, dst 目标D50 XYZ与Alpha浮点切片
+// 返回: error 参数、区域几何、坐标、色彩、数值、变换或取消错误
+func (c *ColorConverter) ConvertStripRegionXYZ(ctx context.Context, prev, curr, next StripRegion, y int, dst []float64) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	neighbors, err := c.resolveStripRegionNeighbors(prev, curr, next)
+	if err != nil {
+		return wrapJXRError("ColorConverter.ConvertStripRegionXYZ", err)
+	}
+	if err := c.convertStripNeighborsXYZ(ctx, neighbors, curr.Raster, y, dst); err != nil {
+		return wrapJXRError("ColorConverter.ConvertStripRegionXYZ", err)
+	}
+	return nil
+}
+
+// checkSource 校验源图像或单条行带与转换器元数据在颜色空间、通道及分量编码上严格一致
+// 入参: src 待转换图像或行带
+// 返回: error 不兼容或无效参数错误
+func (c *ColorConverter) checkSource(src *Raster) error {
+	if c == nil {
+		return fmt.Errorf("%w: nil color converter", ErrInvalid)
+	}
+	if src == nil || src.Bounds().Empty() {
+		return fmt.Errorf("%w: color converter raster", ErrInvalid)
+	}
+	info := src.info
+	if info.ColorSpace != c.info.ColorSpace || info.Channels != c.info.Channels || info.Alpha != c.info.Alpha || info.Premultiplied != c.info.Premultiplied || info.Linear != c.info.Linear || len(info.Components) != len(c.info.Components) {
+		return fmt.Errorf("%w: color converter source mismatch", ErrInvalid)
+	}
+	for index, comp := range info.Components {
+		want := c.info.Components[index]
+		if !jxrSameSampleEncoding(comp, want) || comp.XStep != want.XStep || comp.YStep != want.YStep {
+			return fmt.Errorf("%w: color converter component mismatch", ErrInvalid)
+		}
+	}
+	return nil
+}
+
+// checkStripNeighbors 校验当前行带与可选相邻上下行带的兼容性、分量行宽一致、YStep对齐及一致色度相位
+// 入参: prev 上方行带, curr 当前行带, next 下方行带
+// 返回: error 不兼容或无效参数错误
+func (c *ColorConverter) checkStripNeighbors(prev, curr, next *Raster) error {
+	if err := c.checkSource(curr); err != nil {
+		return err
+	}
+	width, height := curr.Bounds().Dx(), curr.Bounds().Dy()
+	hasNeighbor := prev != nil || next != nil
+	if hasNeighbor && !c.info.Bounds.Empty() && width != c.info.Bounds.Dx() {
+		return fmt.Errorf("%w: color converter horizontal strip width mismatch", ErrInvalid)
+	}
+	for _, comp := range curr.info.Components {
+		if comp.Bounds.Dx() <= 0 || comp.Bounds.Dy() <= 0 {
+			return fmt.Errorf("%w: color converter strip component bounds", ErrInvalid)
+		}
+		if hasNeighbor && (height%int(comp.YStep) != 0 || comp.Bounds.Dy() != height/int(comp.YStep)) {
+			return fmt.Errorf("%w: color converter strip vertical step alignment", ErrInvalid)
+		}
+	}
+	for _, neighbor := range [2]*Raster{prev, next} {
+		if neighbor == nil {
+			continue
+		}
+		if err := c.checkSource(neighbor); err != nil {
+			return err
+		}
+		if neighbor.Bounds().Dx() != width {
+			return fmt.Errorf("%w: color converter strip width mismatch", ErrInvalid)
+		}
+		nHeight := neighbor.Bounds().Dy()
+		for index, comp := range neighbor.info.Components {
+			currComp := curr.info.Components[index]
+			if !jxrSharedChromaPhase(comp, currComp) {
+				return fmt.Errorf("%w: color converter strip chroma phase mismatch", ErrInvalid)
+			}
+			if comp.Bounds.Dx() != currComp.Bounds.Dx() || comp.Bounds.Dy() <= 0 {
+				return fmt.Errorf("%w: color converter strip component width mismatch", ErrInvalid)
+			}
+			if nHeight%int(comp.YStep) != 0 || comp.Bounds.Dy() != nHeight/int(comp.YStep) {
+				return fmt.Errorf("%w: color converter strip neighbor vertical step alignment", ErrInvalid)
+			}
+		}
+	}
+	return nil
+}
+
+// checkStripRegionItem 校验单个条带区域与原生样本尺寸、边界及分量采样步长对齐一致
+// 入参: item 待校验条带区域
+// 返回: error 条带区域、样本或步长不合法错误
+func (c *ColorConverter) checkStripRegionItem(item StripRegion) error {
+	if err := c.checkSource(item.Raster); err != nil {
+		return err
+	}
+	bounds := item.Raster.Bounds()
+	if item.Region.Empty() || item.Region.Min.X < 0 || item.Region.Min.Y < 0 || item.Region.Dx() != bounds.Dx() || item.Region.Dy() != bounds.Dy() {
+		return fmt.Errorf("%w: color converter strip region mismatch", ErrInvalid)
+	}
+	if !c.info.Bounds.Empty() && !item.Region.In(c.info.Bounds) {
+		return fmt.Errorf("%w: color converter strip region out of bounds", ErrInvalid)
+	}
+	for _, comp := range item.Raster.info.Components {
+		sx, sy := int(comp.XStep), int(comp.YStep)
+		if item.Region.Min.X%sx != 0 || item.Region.Min.Y%sy != 0 || item.Region.Dx()%sx != 0 || item.Region.Dy()%sy != 0 || comp.Bounds.Dx() != item.Region.Dx()/sx || comp.Bounds.Dy() != item.Region.Dy()/sy {
+			return fmt.Errorf("%w: color converter strip region step alignment", ErrInvalid)
+		}
+	}
+	return nil
+}
+
+// resolveStripRegionNeighbors 根据显示区域精确贴边关系将prev与next解析为上下或左右邻带，自动适配正倒序水平带与四类竖直列带
+// 入参: prev 前一邻带, curr 当前条带, next 后一邻带
+// 返回: jxrStripNeighbors 已校验的上下或左右邻带, error 几何错位、重叠或混轴错误
+func (c *ColorConverter) resolveStripRegionNeighbors(prev, curr, next StripRegion) (jxrStripNeighbors, error) {
+	var neighbors jxrStripNeighbors
+	if err := c.checkStripRegionItem(curr); err != nil {
+		return neighbors, err
+	}
+	for _, item := range [2]StripRegion{prev, next} {
+		if item.Raster == nil && item.Region.Empty() {
+			continue
+		}
+		if item.Raster == nil || item.Region.Empty() {
+			return jxrStripNeighbors{}, fmt.Errorf("%w: color converter incomplete strip neighbor", ErrInvalid)
+		}
+		if err := c.checkStripRegionItem(item); err != nil {
+			return jxrStripNeighbors{}, err
+		}
+		for index, comp := range item.Raster.info.Components {
+			if !jxrSharedChromaPhase(comp, curr.Raster.info.Components[index]) {
+				return jxrStripNeighbors{}, fmt.Errorf("%w: color converter strip chroma phase mismatch", ErrInvalid)
+			}
+		}
+		switch {
+		case item.Region.Min.X == curr.Region.Min.X && item.Region.Max.X == curr.Region.Max.X && item.Region.Max.Y == curr.Region.Min.Y:
+			if neighbors.top != nil {
+				return jxrStripNeighbors{}, fmt.Errorf("%w: color converter duplicate top strip", ErrInvalid)
+			}
+			neighbors.top = item.Raster
+		case item.Region.Min.X == curr.Region.Min.X && item.Region.Max.X == curr.Region.Max.X && item.Region.Min.Y == curr.Region.Max.Y:
+			if neighbors.bottom != nil {
+				return jxrStripNeighbors{}, fmt.Errorf("%w: color converter duplicate bottom strip", ErrInvalid)
+			}
+			neighbors.bottom = item.Raster
+		case item.Region.Min.Y == curr.Region.Min.Y && item.Region.Max.Y == curr.Region.Max.Y && item.Region.Max.X == curr.Region.Min.X:
+			if neighbors.left != nil {
+				return jxrStripNeighbors{}, fmt.Errorf("%w: color converter duplicate left strip", ErrInvalid)
+			}
+			neighbors.left = item.Raster
+		case item.Region.Min.Y == curr.Region.Min.Y && item.Region.Max.Y == curr.Region.Max.Y && item.Region.Min.X == curr.Region.Max.X:
+			if neighbors.right != nil {
+				return jxrStripNeighbors{}, fmt.Errorf("%w: color converter duplicate right strip", ErrInvalid)
+			}
+			neighbors.right = item.Raster
+		default:
+			return jxrStripNeighbors{}, fmt.Errorf("%w: color converter strip neighbor not adjacent", ErrInvalid)
+		}
+	}
+	if (neighbors.top != nil || neighbors.bottom != nil) && (neighbors.left != nil || neighbors.right != nil) {
+		return jxrStripNeighbors{}, fmt.Errorf("%w: color converter mixed strip neighbor axes", ErrInvalid)
+	}
+	return neighbors, nil
+}
+
+// convertStripRowNRGBA 执行八位非预乘sRGB RGBA逐行及上下跨带转换，含原生整数快路径
+// 入参: ctx 已规范化Context, prev 上方行带, curr 当前行带, next 下方行带, y 目标行坐标, dst 目标八位RGBA缓冲
+// 返回: error 参数、坐标、色彩、数值、变换或取消错误
+func (c *ColorConverter) convertStripRowNRGBA(ctx context.Context, prev, curr, next *Raster, y int, dst []byte) error {
+	if err := c.checkStripNeighbors(prev, curr, next); err != nil {
+		return err
+	}
+	return c.convertStripNeighborsNRGBA(ctx, jxrStripNeighbors{top: prev, bottom: next}, curr, y, dst)
+}
+
+// convertStripNeighborsNRGBA 在已校验邻带几何上执行八位非预乘sRGB RGBA逐行及跨带转换
+// 入参: ctx 已规范化Context, neighbors 上下或左右邻带, curr 当前条带, y 目标行坐标, dst 目标八位RGBA缓冲
+// 返回: error 参数、坐标、色彩、数值、变换或取消错误
+func (c *ColorConverter) convertStripNeighborsNRGBA(ctx context.Context, neighbors jxrStripNeighbors, curr *Raster, y int, dst []byte) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	row, width, height, err := prepareStripRowBounds(curr, y, len(dst), 4)
+	if err != nil {
+		return err
+	}
+	if c.transform == nil {
+		if c.mapping.icc.fast8 != nil {
+			if interleaved, ok := jxrFastICC8Layout(curr, curr.info, &c.mapping.icc); ok {
+				jxrConvertICCFast8RowNRGBA(&c.mapping.icc, curr, interleaved, row, width, dst[:width*4])
+				return ctx.Err()
+			}
+		} else if c.mapping.icc.canFastCLUTRow() {
+			if precision, interleaved, ok := jxrFastICCCLUTLayout(curr, curr.info, &c.mapping.icc); ok {
+				jxrConvertICCCLUTRowNRGBA(&c.mapping.icc, curr, precision, interleaved, row, width, dst[:width*4])
+				return ctx.Err()
+			}
+		} else if c.mapping.icc.canFastMatrix16Row() {
+			if interleaved, ok := jxrFastICCMatrix16Layout(curr, curr.info, &c.mapping.icc); ok {
+				jxrConvertICCMatrix16RowNRGBA(&c.mapping.icc, curr, interleaved, row, width, dst[:width*4])
+				return ctx.Err()
+			}
+		}
+	}
+	if c.filter == ResampleNearest && c.transform == nil && c.mapping.cicp.transfer == 0 && c.mapping.icc.channels == 0 {
+		isRGBE := curr.info.ColorSpace == ColorRGB && curr.info.Components[0].Format == SampleRGBE
+		if (!c.mapping.linear && !isRGBE && (curr.info.ColorSpace == ColorGray || curr.info.ColorSpace == ColorRGB)) ||
+			(c.mapping.linear && isRGBE) {
+			if err := curr.readRowNRGBA(y, dst); err == nil {
+				return ctx.Err()
+			}
+		} else if !c.mapping.linear {
+			if precision, interleaved, ok := canDisplayJXRDirect(curr, curr.info, c.mapping); ok && precision == 8 {
+				displayJXRDirectCMYK8Row8(curr, curr.info.Alpha, interleaved, row, width, dst[:width*4])
+				return ctx.Err()
+			}
+		}
+	}
+	return c.walkStripRowNeighbors(ctx, neighbors, curr, row, width, height, func(x int, values []float64, alpha float64) error {
+		var r8, g8, b8 byte
+		if c.transform != nil {
+			red, green, blue, err := c.displayPixel(ctx, curr.info, values, alpha)
+			if err != nil {
+				return err
+			}
+			r8, g8, b8 = displayByte(red), displayByte(green), displayByte(blue)
+		} else {
+			var err error
+			r8, g8, b8, err = c.mapping.colorBytes(ctx, curr.info, values, alpha)
+			if err != nil {
+				return err
+			}
+		}
+		base := x * 4
+		dst[base], dst[base+1], dst[base+2], dst[base+3] = r8, g8, b8, displayByte(alpha)
+		return nil
+	})
+}
+
+// convertStripRowNRGBA64 执行大端十六位非预乘sRGB RGBA逐行及上下跨带转换，含原生整数快路径
+// 入参: ctx 已规范化Context, prev 上方行带, curr 当前行带, next 下方行带, y 目标行坐标, dst 目标十六位大端RGBA缓冲
+// 返回: error 参数、坐标、色彩、数值、变换或取消错误
+func (c *ColorConverter) convertStripRowNRGBA64(ctx context.Context, prev, curr, next *Raster, y int, dst []byte) error {
+	if err := c.checkStripNeighbors(prev, curr, next); err != nil {
+		return err
+	}
+	return c.convertStripNeighborsNRGBA64(ctx, jxrStripNeighbors{top: prev, bottom: next}, curr, y, dst)
+}
+
+// convertStripNeighborsNRGBA64 在已校验邻带几何上执行大端十六位非预乘sRGB RGBA逐行及跨带转换
+// 入参: ctx 已规范化Context, neighbors 上下或左右邻带, curr 当前条带, y 目标行坐标, dst 目标十六位大端RGBA缓冲
+// 返回: error 参数、坐标、色彩、数值、变换或取消错误
+func (c *ColorConverter) convertStripNeighborsNRGBA64(ctx context.Context, neighbors jxrStripNeighbors, curr *Raster, y int, dst []byte) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	row, width, height, err := prepareStripRowBounds(curr, y, len(dst), 8)
+	if err != nil {
+		return err
+	}
+	if c.transform == nil {
+		if c.mapping.icc.fast8 != nil {
+			if interleaved, ok := jxrFastICC8Layout(curr, curr.info, &c.mapping.icc); ok {
+				jxrConvertICCFast8RowNRGBA64(&c.mapping.icc, curr, interleaved, row, width, dst[:width*8])
+				return ctx.Err()
+			}
+		} else if c.mapping.icc.canFastCLUTRow() {
+			if precision, interleaved, ok := jxrFastICCCLUTLayout(curr, curr.info, &c.mapping.icc); ok {
+				jxrConvertICCCLUTRowNRGBA64(&c.mapping.icc, curr, precision, interleaved, row, width, dst[:width*8])
+				return ctx.Err()
+			}
+		} else if c.mapping.icc.canFastMatrix16Row() {
+			if interleaved, ok := jxrFastICCMatrix16Layout(curr, curr.info, &c.mapping.icc); ok {
+				jxrConvertICCMatrix16RowNRGBA64(&c.mapping.icc, curr, interleaved, row, width, dst[:width*8])
+				return ctx.Err()
+			}
+		}
+		if precision, interleaved, ok := canDisplayJXRDirect(curr, curr.info, c.mapping); ok {
+			displayJXRDirectRow64(curr, curr.info, precision, interleaved, row, width, dst[:width*8])
+			return ctx.Err()
+		}
+	}
+	return c.walkStripRowNeighbors(ctx, neighbors, curr, row, width, height, func(x int, values []float64, alpha float64) error {
+		var r16, g16, b16 uint16
+		if c.transform != nil {
+			red, green, blue, err := c.displayPixel(ctx, curr.info, values, alpha)
+			if err != nil {
+				return err
+			}
+			r16, g16, b16 = displayWord(red), displayWord(green), displayWord(blue)
+		} else {
+			var err error
+			r16, g16, b16, err = c.mapping.colorWords(ctx, curr.info, values, alpha)
+			if err != nil {
+				return err
+			}
+		}
+		a16 := displayWord(alpha)
+		base := x * 8
+		dst[base], dst[base+1], dst[base+2], dst[base+3], dst[base+4], dst[base+5], dst[base+6], dst[base+7] = byte(r16>>8), byte(r16), byte(g16>>8), byte(g16), byte(b16>>8), byte(b16), byte(a16>>8), byte(a16)
+		return nil
+	})
+}
+
+// convertStripRowLinear 执行未裁剪D65线性scRGB RGBA逐行及上下跨带转换
+// 入参: ctx 已规范化Context, prev 上方行带, curr 当前行带, next 下方行带, y 目标行坐标, dst 目标线性scRGB浮点切片
+// 返回: error 参数、坐标、色彩、数值、变换或取消错误
+func (c *ColorConverter) convertStripRowLinear(ctx context.Context, prev, curr, next *Raster, y int, dst []float64) error {
+	if err := c.checkStripNeighbors(prev, curr, next); err != nil {
+		return err
+	}
+	return c.convertStripNeighborsLinear(ctx, jxrStripNeighbors{top: prev, bottom: next}, curr, y, dst)
+}
+
+// convertStripNeighborsLinear 在已校验邻带几何上执行未裁剪D65线性scRGB RGBA逐行及跨带转换
+// 入参: ctx 已规范化Context, neighbors 上下或左右邻带, curr 当前条带, y 目标行坐标, dst 目标线性scRGB浮点切片
+// 返回: error 参数、坐标、色彩、数值、变换或取消错误
+func (c *ColorConverter) convertStripNeighborsLinear(ctx context.Context, neighbors jxrStripNeighbors, curr *Raster, y int, dst []float64) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	row, width, height, err := prepareStripRowBounds(curr, y, len(dst), 4)
+	if err != nil {
+		return err
+	}
+	if c.transform == nil {
+		if c.mapping.icc.fast8 != nil {
+			if interleaved, ok := jxrFastICC8Layout(curr, curr.info, &c.mapping.icc); ok {
+				jxrConvertICCFast8RowLinear(&c.mapping.icc, curr, interleaved, row, width, dst[:width*4])
+				return ctx.Err()
+			}
+		} else if c.mapping.icc.canFastCLUTRow() {
+			if precision, interleaved, ok := jxrFastICCCLUTLayout(curr, curr.info, &c.mapping.icc); ok {
+				jxrConvertICCCLUTRowLinear(&c.mapping.icc, curr, precision, interleaved, row, width, dst[:width*4])
+				return ctx.Err()
+			}
+		} else if c.mapping.icc.canFastMatrix16Row() {
+			if interleaved, ok := jxrFastICCMatrix16Layout(curr, curr.info, &c.mapping.icc); ok {
+				jxrConvertICCMatrix16RowLinear(&c.mapping.icc, curr, interleaved, row, width, dst[:width*4])
+				return ctx.Err()
+			}
+		}
+	}
+	return c.walkStripRowNeighbors(ctx, neighbors, curr, row, width, height, func(x int, values []float64, alpha float64) error {
+		red, green, blue, err := c.linearPixel(ctx, curr.info, values, alpha)
+		if err != nil {
+			return err
+		}
+		base := x * 4
+		dst[base], dst[base+1], dst[base+2], dst[base+3] = red, green, blue, alpha
+		return nil
+	})
+}
+
+// convertStripRowXYZ 执行D50 PCS XYZ与原透明度逐行及上下跨带转换
+// 入参: ctx 已规范化Context, prev 上方行带, curr 当前行带, next 下方行带, y 目标行坐标, dst 目标D50 XYZ与Alpha浮点切片
+// 返回: error 参数、坐标、色彩、数值、变换或取消错误
+func (c *ColorConverter) convertStripRowXYZ(ctx context.Context, prev, curr, next *Raster, y int, dst []float64) error {
+	if err := c.checkStripNeighbors(prev, curr, next); err != nil {
+		return err
+	}
+	return c.convertStripNeighborsXYZ(ctx, jxrStripNeighbors{top: prev, bottom: next}, curr, y, dst)
+}
+
+// convertStripNeighborsXYZ 在已校验邻带几何上执行D50 PCS XYZ与原透明度逐行及跨带转换
+// 入参: ctx 已规范化Context, neighbors 上下或左右邻带, curr 当前条带, y 目标行坐标, dst 目标D50 XYZ与Alpha浮点切片
+// 返回: error 参数、坐标、色彩、数值、变换或取消错误
+func (c *ColorConverter) convertStripNeighborsXYZ(ctx context.Context, neighbors jxrStripNeighbors, curr *Raster, y int, dst []float64) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	row, width, height, err := prepareStripRowBounds(curr, y, len(dst), 4)
+	if err != nil {
+		return err
+	}
+	return c.walkStripRowNeighbors(ctx, neighbors, curr, row, width, height, func(x int, values []float64, alpha float64) error {
+		vx, vy, vz, err := c.xyzPixel(ctx, curr.info, values, alpha)
+		if err != nil {
+			return err
+		}
+		base := x * 4
+		dst[base], dst[base+1], dst[base+2], dst[base+3] = vx, vy, vz, alpha
+		return nil
+	})
+}
+
+// walkStripRowNeighbors 在单行内为各分量执行零分配栈上采样并驱动逐像素输出回调，支持跨带边界读取上下或左右邻带色度
+// 入参: ctx 已规范化Context, neighbors 上下或左右邻带, curr 当前条带, row 零起点行号, width,height 当前带尺寸, emit 单像素输出回调
+// 返回: error 采样、色彩或取消错误
+func (c *ColorConverter) walkStripRowNeighbors(ctx context.Context, neighbors jxrStripNeighbors, curr *Raster, row, width, height int, emit func(int, []float64, float64) error) error {
+	count := len(curr.info.Components)
+	var valueStorage [9]float64
+	values := valueStorage[:]
+	if count > len(valueStorage) {
+		values = make([]float64, count)
+	} else {
+		values = values[:count]
+	}
+	horizontal := neighbors.left != nil || neighbors.right != nil
+	firstRaster, secondRaster := neighbors.top, neighbors.bottom
+	if horizontal {
+		firstRaster, secondRaster = neighbors.left, neighbors.right
+	}
+	hasFirst, hasSecond := firstRaster != nil, secondRaster != nil
+	useNearestFast := c.filter == ResampleNearest && !hasFirst && !hasSecond && curr.Bounds().Min == (image.Point{})
+	var currStorage, firstStorage, secondStorage [9]Component
+	var currComps, firstComps, secondComps []Component
+	if !useNearestFast {
+		if count > len(currStorage) {
+			currComps = make([]Component, count)
+			if hasFirst {
+				firstComps = make([]Component, count)
+			}
+			if hasSecond {
+				secondComps = make([]Component, count)
+			}
+		} else {
+			currComps = currStorage[:count]
+			if hasFirst {
+				firstComps = firstStorage[:count]
+			}
+			if hasSecond {
+				secondComps = secondStorage[:count]
+			}
+		}
+		for index := range count {
+			var err error
+			currComps[index], err = curr.component(index)
+			if err != nil {
+				return err
+			}
+			if hasFirst {
+				firstComps[index], err = firstRaster.component(index)
+				if err != nil {
+					return err
+				}
+			}
+			if hasSecond {
+				secondComps[index], err = secondRaster.component(index)
+				if err != nil {
+					return err
+				}
+			}
+		}
+	}
+	for x := range width {
+		if x&1023 == 0 {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+		}
+		if useNearestFast {
+			if err := jxrDisplayNearestPixel(curr, x, row, values); err != nil {
+				return err
+			}
+		} else {
+			for index := range count {
+				var firstComp, secondComp Component
+				if hasFirst {
+					firstComp = firstComps[index]
+				}
+				if hasSecond {
+					secondComp = secondComps[index]
+				}
+				var err error
+				values[index], err = displayJXRStripSampleNeighbors(firstComp, currComps[index], secondComp, hasFirst, hasSecond, horizontal, x, row, width, height, c.filter)
+				if err != nil {
+					return err
+				}
+			}
+		}
+		alpha := 1.0
+		if curr.info.Alpha {
+			alpha = values[curr.info.Channels]
+		}
+		if err := emit(x, values, alpha); err != nil {
+			return err
+		}
+	}
+	return ctx.Err()
+}
+
+// displayPixel 计算单个已采样像素的非预乘sRGB显示三通道值
+// 入参: ctx 已规范化Context, info 源元数据, values 可复用样本切片, alpha 当前透明度
+// 返回: float64 红、绿、蓝sRGB值, error 颜色、变换或取消错误
+func (c *ColorConverter) displayPixel(ctx context.Context, info Info, values []float64, alpha float64) (float64, float64, float64, error) {
+	if c.transform != nil {
+		red, green, blue, err := c.transform(values[:info.Channels:info.Channels], alpha)
+		if err != nil {
+			return 0, 0, 0, jxrCallbackError{err: err}
+		}
+		if err := ctx.Err(); err != nil {
+			return 0, 0, 0, err
+		}
+		return red, green, blue, nil
+	}
+	return c.mapping.color(ctx, info, values, alpha)
+}
+
+// linearPixel 计算单个已采样像素的未裁剪非预乘D65线性scRGB三通道值
+// 入参: ctx 已规范化Context, info 源元数据, values 可复用样本切片, alpha 当前透明度
+// 返回: float64 线性红、绿、蓝scRGB值, error 颜色、变换或取消错误
+func (c *ColorConverter) linearPixel(ctx context.Context, info Info, values []float64, alpha float64) (float64, float64, float64, error) {
+	if c.transform != nil {
+		red, green, blue, err := c.transform(values[:info.Channels:info.Channels], alpha)
+		if err != nil {
+			return 0, 0, 0, jxrCallbackError{err: err}
+		}
+		if err := ctx.Err(); err != nil {
+			return 0, 0, 0, err
+		}
+		return jxrCICPInverseTransfer(red, 13, true), jxrCICPInverseTransfer(green, 13, true), jxrCICPInverseTransfer(blue, 13, true), nil
+	}
+	return c.mapping.linearColor(ctx, info, values, alpha, c.mapping.linear, true)
+}
+
+// xyzPixel 计算单个已采样像素的D50 PCS XYZ三刺激值，ICC源省略末端XYZ到sRGB矩阵直出PCS XYZ
+// 入参: ctx 已规范化Context, info 源元数据, values 可复用样本切片, alpha 当前透明度
+// 返回: float64 D50三刺激值X、Y、Z, error 颜色、变换或取消错误
+func (c *ColorConverter) xyzPixel(ctx context.Context, info Info, values []float64, alpha float64) (float64, float64, float64, error) {
+	if c.transform == nil && c.mapping.icc.channels != 0 {
+		if info.Premultiplied {
+			if !(alpha > 0) || !geometryFinite(alpha) {
+				return 0, 0, 0, nil
+			}
+			for index := range info.Channels {
+				values[index] /= alpha
+			}
+		}
+		return c.mapping.icc.xyzColor(ctx, values)
+	}
+	red, green, blue, err := c.linearPixel(ctx, info, values, alpha)
+	if err != nil {
+		return 0, 0, 0, err
+	}
+	xyz := jxrApplyColorMatrix(jxrSRGBToXYZD50, [3]float64{red, green, blue})
+	return xyz[0], xyz[1], xyz[2], nil
+}
+
 // decodeDisplayDirect 在满足无旋转无ICC/CICP与非预乘条件时跳过中间Raster直接重建为紧凑八位或十六位标准图像
 // 入参: ctx 已规范化Context, mapping 已选显示映射, target 目标图像格式常量, outBytes 目标图像字节数
 // 返回: image.Image 独立显示图像, bool 是否已由直出快路径完成, error 数据、数值、资源或取消错误
@@ -5422,22 +5422,18 @@ func (d *Decoder) decodeDisplayDirect(ctx context.Context, mapping jxrDisplayMap
 	}
 	budget := min(d.limits.MaxMemoryBytes-outBytes-retained, uint64(^uint(0)>>1))
 	coeffWork := d.source.primary.coefficientWork()
-	if coeffWork == ^uint64(0) || coeffWork > budget {
-		return nil, false, nil
-	}
+	alphaWork := uint64(0)
 	if d.source.alpha != nil {
-		alphaWork := d.source.alpha.coefficientWork()
-		if alphaWork == ^uint64(0) || alphaWork > budget-coeffWork {
-			return nil, false, nil
-		}
-		coeffWork += alphaWork
+		alphaWork = d.source.alpha.coefficientWork()
 	}
-	if coeffWork > jxrFullParallelMaxCoeffWork {
+	overBudget := coeffWork == ^uint64(0) || coeffWork > budget || (d.source.alpha != nil && (alphaWork == ^uint64(0) || alphaWork > budget-coeffWork))
+	if overBudget || coeffWork+alphaWork > jxrFullParallelMaxCoeffWork {
 		if mode == 1 {
 			return d.decodeDisplayDirectStreaming(ctx, target, outBytes, prec == 8)
 		}
 		return nil, false, nil
 	}
+	coeffWork += alphaWork
 	slack := budget - coeffWork
 	d.bindInputContext(ctx)
 	defer d.bindInputContext(nil)
@@ -6668,10 +6664,10 @@ func (d *Decoder) decodeDisplayDirectStreaming(ctx context.Context, target uint8
 	c := &d.source.container
 	s := &d.source.primary
 	h, p := &s.header, &s.primary
-	if h.color != 7 || (p.color != 1 && p.color != 2) || p.channels != 3 {
+	if h.color != 7 || (p.color != 1 && p.color != 2) || p.channels != 3 || (h.depth != 1 && (h.depth != 2 || p.shift != 0)) {
 		return nil, false, nil
 	}
-	if s.alpha != nil && (s.alpha.color != 0 || s.alpha.channels != 1) {
+	if s.alpha != nil && (s.alpha.color != 0 || s.alpha.channels != 1 || (h.depth == 2 && s.alpha.shift != 0)) {
 		return nil, false, nil
 	}
 	retained := d.inputWork() + d.retainedHeaderWork()

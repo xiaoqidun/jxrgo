@@ -163,6 +163,237 @@ func syncJXRWarning(warning func(Diagnostic)) func(Diagnostic) {
 	}
 }
 
+// readDecoderInput 在增长缓冲区前检查新旧容量及读取缓冲的总内存，不无限等待无进展输入
+// 入参: source 输入流, limits 输入及内存上限
+// 返回: []byte 独立输入数据, error 读取、资源或无进展错误
+func readDecoderInput(source io.Reader, limits Limits) ([]byte, error) {
+	limit := min(limits.MaxInputBytes, uint64(^uint(0)>>1)-1)
+	bufferSize := min(uint64(32<<10), limit+1, limits.MaxMemoryBytes/2)
+	if bufferSize == 0 {
+		return nil, &LimitError{Resource: "max memory bytes", Limit: limits.MaxMemoryBytes, Required: 2, Detail: "input buffer memory"}
+	}
+	buffer, bufPool := getJXRByteBuf(int(bufferSize))
+	defer putJXRByteBuf(bufPool)
+	var data []byte
+	idle := 0
+	for {
+		remaining := limit - uint64(len(data))
+		requested := buffer[:min(uint64(len(buffer)), remaining+1)]
+		n, err := source.Read(requested)
+		if n < 0 || n > len(requested) {
+			return nil, fmt.Errorf("%w: input read count", ErrInvalid)
+		}
+		if err != nil && err != io.EOF {
+			return nil, err
+		}
+		if uint64(n) > remaining {
+			return nil, &LimitError{Resource: "max input bytes", Limit: limit, Required: uint64(len(data)) + uint64(n), Detail: "input byte budget"}
+		}
+		if n != 0 {
+			idle = 0
+			required := uint64(len(data) + n)
+			if required > uint64(cap(data)) {
+				capacity := max(required, min(limit, max(uint64(512), uint64(cap(data))*2)))
+				available := limits.MaxMemoryBytes - bufferSize - uint64(cap(data))
+				if capacity > available {
+					capacity = required
+				}
+				if capacity > available {
+					return nil, &LimitError{Resource: "max memory bytes", Limit: limits.MaxMemoryBytes, Required: jxrSaturatedAdd(jxrSaturatedAdd(bufferSize, uint64(cap(data))), required), Detail: "input growth memory"}
+				}
+				next := make([]byte, len(data), int(capacity))
+				copy(next, data)
+				data = next
+			}
+			data = append(data, buffer[:n]...)
+		} else {
+			idle++
+		}
+		if err == io.EOF {
+			return data, nil
+		}
+		if idle >= 100 {
+			return nil, io.ErrNoProgress
+		}
+	}
+}
+
+// jxrRasterSampleComponents 从扩展样本视图取得可见像素，色度在输出格式要求时按示例滤波器上采样
+// 入参: views 主平面分量视图, h 图像头, p 主平面参数, x, y 可见坐标, values 颜色转换前的样本目标
+// 返回: error 分量或目标容量错误
+func jxrRasterSampleComponents(views []jxrComponentView, h *jxrHeader, p *jxrPlane, x, y int, values []int64) error {
+	switch p.color {
+	case 0:
+		if p.channels == 1 && len(views) == 1 && len(values) >= 1 {
+			values[0] = views[0].at(x+int(h.left), y+int(h.top))
+			return nil
+		}
+	case 3:
+		if p.channels == 3 && len(views) == 3 && len(values) >= 3 {
+			sx, sy := x+int(h.left), y+int(h.top)
+			values[0] = views[0].at(sx, sy)
+			values[1] = views[1].at(sx, sy)
+			values[2] = views[2].at(sx, sy)
+			return nil
+		}
+	case 4:
+		if p.channels == 4 && len(views) == 4 && len(values) >= 4 {
+			sx, sy := x+int(h.left), y+int(h.top)
+			values[0] = views[0].at(sx, sy)
+			values[1] = views[1].at(sx, sy)
+			values[2] = views[2].at(sx, sy)
+			values[3] = views[3].at(sx, sy)
+			return nil
+		}
+	}
+	if err := checkJXRPlaneComponents(p); err != nil {
+		return err
+	}
+	if len(views) != p.channels || len(values) < p.channels {
+		return fmt.Errorf("%w: JPEG XR sample component storage", ErrInvalid)
+	}
+	x, y = x+int(h.left), y+int(h.top)
+	upsample := (p.color == 1 || p.color == 2) && (h.color == 3 || h.color == 7)
+	if !upsample {
+		for i := range views {
+			values[i] = views[i].at(x, y)
+		}
+		return nil
+	}
+	values[0] = views[0].at(x, y)
+	for i := 1; i < len(views); i++ {
+		values[i] = sampleJXRChroma(&views[i], p, x, y)
+	}
+	return nil
+}
+
+// jxrHalfValue 按IEEE半精度位模式取得精确数值，保留符号零、非规格化数和非有限数
+// 入参: bits 半精度位模式
+// 返回: float64 对应数值
+func jxrHalfValue(bits uint16) float64 {
+	sign := uint64(bits>>15) << 63
+	exponent, fraction := bits>>10&31, bits&1023
+	if exponent == 31 {
+		return math.Float64frombits(sign | 0x7ff0000000000000 | uint64(fraction)<<42)
+	}
+	value := math.Ldexp(float64(fraction), -24)
+	if exponent != 0 {
+		value = math.Ldexp(float64(1024+fraction), int(exponent)-25)
+	}
+	if sign != 0 {
+		value = -value
+	}
+	return value
+}
+
+// jxrRasterPosition 按方向枚举映射坐标，文件容器中的从属方向不参与变换
+// 入参: x, y 可见源坐标, width, height 源尺寸, transform 容器方向
+// 返回: int 目标横坐标, int 目标纵坐标
+func jxrRasterPosition(x, y, width, height int, transform uint8) (int, int) {
+	if transform&4 != 0 {
+		x, y, width, height = height-1-y, x, height, width
+	}
+	if transform&2 != 0 {
+		x = width - 1 - x
+	}
+	if transform&1 != 0 {
+		y = height - 1 - y
+	}
+	return x, y
+}
+
+// Decode 解码为标准图像，八位无符号灰度、RGB及非预乘RGBA直出紧凑八位图像，高位深、浮点、CMYK及色彩管理图像输出十六位NRGBA64
+// 入参: r 输入流
+// 返回: image.Image 标准图像, error 输入、解码或颜色解释错误
+func Decode(r io.Reader) (image.Image, error) {
+	img, err := decodeContextImage(context.Background(), r, nil)
+	if err != nil {
+		return nil, wrapJXRError("Decode", err)
+	}
+	return img, nil
+}
+
+// DecodeContext 在资源上限内解码为标准sRGB图像，不关闭调用方输入流
+// 八位无符号灰度、RGB与非预乘RGBA直出*image.Gray、*image.RGBA或*image.NRGBA；高位深、浮点、预乘、CMYK、ICC、CICP及HDR按十六位*image.NRGBA64输出
+// 入参: ctx Context，nil采用Background, r 输入流, opts 解码选项，nil采用默认上限
+// 返回: image.Image 标准图像, error 输入、颜色、资源或取消错误
+func DecodeContext(ctx context.Context, r io.Reader, opts *DecodeOptions) (image.Image, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	img, err := decodeContextImage(ctx, r, opts)
+	if err != nil {
+		return nil, wrapJXRError("DecodeContext", err)
+	}
+	return img, nil
+}
+
+// decodeContextImage 执行标准sRGB图像解码及显示映射，不修改解码器资源上限
+// 入参: ctx 已规范化Context, r 输入流, opts 解码选项
+// 返回: image.Image 标准图像, error 输入、颜色、资源或取消错误
+func decodeContextImage(ctx context.Context, r io.Reader, opts *DecodeOptions) (image.Image, error) {
+	d, err := newDecoder(ctx, r, opts)
+	if err != nil {
+		return nil, err
+	}
+	defer d.Close()
+	return d.decodeDisplayImage(ctx)
+}
+
+// DecodeConfig 读取方向变换后的标准显示尺寸与颜色模型，不重建像素
+// 入参: r 输入流
+// 返回: image.Config 标准显示配置, error 输入或头部错误
+func DecodeConfig(r io.Reader) (image.Config, error) {
+	cfg, err := decodeConfigContext(context.Background(), r, nil)
+	if err != nil {
+		return image.Config{}, wrapJXRError("DecodeConfig", err)
+	}
+	return cfg, nil
+}
+
+// DecodeConfigContext 在资源上限内校验头部并返回与DecodeContext一致的显示配置，不校验ICC或多通道显示转换支持
+// 入参: ctx Context，nil采用Background, r 输入流, opts 解码选项，nil采用默认上限
+// 返回: image.Config 标准显示配置, error 输入、头部、资源或取消错误
+func DecodeConfigContext(ctx context.Context, r io.Reader, opts *DecodeOptions) (image.Config, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	cfg, err := decodeConfigContext(ctx, r, opts)
+	if err != nil {
+		return image.Config{}, wrapJXRError("DecodeConfigContext", err)
+	}
+	return cfg, nil
+}
+
+// decodeConfigContext 执行头部校验与显示配置提取，由公开入口唯一归一化错误
+// 入参: ctx 已规范化Context, r 输入流, opts 解码选项
+// 返回: image.Config 标准显示配置, error 输入、头部、资源或取消错误
+func decodeConfigContext(ctx context.Context, r io.Reader, opts *DecodeOptions) (image.Config, error) {
+	d, err := newDecoder(ctx, r, opts)
+	if err != nil {
+		return image.Config{}, err
+	}
+	defer d.Close()
+	return d.Config(), nil
+}
+
+// displayLinear 将线性颜色分量转换为sRGB显示值，不修改原始分量
+// 入参: value 线性分量
+// 返回: float64 显示分量
+func displayLinear(value float64) float64 {
+	if value <= 0.0031308 {
+		return value * 12.92
+	}
+	return 1.055*math.Pow(value, 1/2.4) - 0.055
+}
+
+// displayWord 将显示分量转换为十六位值，非数值采用零，扩展范围在显示阶段裁剪
+// 入参: value 显示分量
+// 返回: uint16 十六位值
+func displayWord(value float64) uint16 {
+	return uint16(math.Floor(colorClamp(value)*65535 + 0.5))
+}
+
 // emitWarnings 向当前解码器绑定的警告回调按序发送非标准恢复诊断
 func (d *Decoder) emitWarnings() {
 	if d.warning == nil {
@@ -334,61 +565,6 @@ func (r *decoderInput) Read(data []byte) (int, error) {
 		}
 	}
 	return n, err
-}
-
-// readDecoderInput 在增长缓冲区前检查新旧容量及读取缓冲的总内存，不无限等待无进展输入
-// 入参: source 输入流, limits 输入及内存上限
-// 返回: []byte 独立输入数据, error 读取、资源或无进展错误
-func readDecoderInput(source io.Reader, limits Limits) ([]byte, error) {
-	limit := min(limits.MaxInputBytes, uint64(^uint(0)>>1)-1)
-	bufferSize := min(uint64(32<<10), limit+1, limits.MaxMemoryBytes/2)
-	if bufferSize == 0 {
-		return nil, &LimitError{Resource: "max memory bytes", Limit: limits.MaxMemoryBytes, Required: 2, Detail: "input buffer memory"}
-	}
-	buffer, bufPool := getJXRByteBuf(int(bufferSize))
-	defer putJXRByteBuf(bufPool)
-	var data []byte
-	idle := 0
-	for {
-		remaining := limit - uint64(len(data))
-		requested := buffer[:min(uint64(len(buffer)), remaining+1)]
-		n, err := source.Read(requested)
-		if n < 0 || n > len(requested) {
-			return nil, fmt.Errorf("%w: input read count", ErrInvalid)
-		}
-		if err != nil && err != io.EOF {
-			return nil, err
-		}
-		if uint64(n) > remaining {
-			return nil, &LimitError{Resource: "max input bytes", Limit: limit, Required: uint64(len(data)) + uint64(n), Detail: "input byte budget"}
-		}
-		if n != 0 {
-			idle = 0
-			required := uint64(len(data) + n)
-			if required > uint64(cap(data)) {
-				capacity := max(required, min(limit, max(uint64(512), uint64(cap(data))*2)))
-				available := limits.MaxMemoryBytes - bufferSize - uint64(cap(data))
-				if capacity > available {
-					capacity = required
-				}
-				if capacity > available {
-					return nil, &LimitError{Resource: "max memory bytes", Limit: limits.MaxMemoryBytes, Required: jxrSaturatedAdd(jxrSaturatedAdd(bufferSize, uint64(cap(data))), required), Detail: "input growth memory"}
-				}
-				next := make([]byte, len(data), int(capacity))
-				copy(next, data)
-				data = next
-			}
-			data = append(data, buffer[:n]...)
-		} else {
-			idle++
-		}
-		if err == io.EOF {
-			return data, nil
-		}
-		if idle >= 100 {
-			return nil, io.ErrNoProgress
-		}
-	}
 }
 
 // setWorkers 将并发上限同步至主码流及可选独立透明度码流
@@ -1542,116 +1718,6 @@ func (source *jxrRasterSource) decodeFloat32Fast(ctx context.Context, state *jxr
 	return true, ctx.Err()
 }
 
-// jxrRasterSampleComponents 从扩展样本视图取得可见像素，色度在输出格式要求时按示例滤波器上采样
-// 入参: views 主平面分量视图, h 图像头, p 主平面参数, x, y 可见坐标, values 颜色转换前的样本目标
-// 返回: error 分量或目标容量错误
-func jxrRasterSampleComponents(views []jxrComponentView, h *jxrHeader, p *jxrPlane, x, y int, values []int64) error {
-	switch p.color {
-	case 0:
-		if p.channels == 1 && len(views) == 1 && len(values) >= 1 {
-			values[0] = views[0].at(x+int(h.left), y+int(h.top))
-			return nil
-		}
-	case 3:
-		if p.channels == 3 && len(views) == 3 && len(values) >= 3 {
-			sx, sy := x+int(h.left), y+int(h.top)
-			values[0] = views[0].at(sx, sy)
-			values[1] = views[1].at(sx, sy)
-			values[2] = views[2].at(sx, sy)
-			return nil
-		}
-	case 4:
-		if p.channels == 4 && len(views) == 4 && len(values) >= 4 {
-			sx, sy := x+int(h.left), y+int(h.top)
-			values[0] = views[0].at(sx, sy)
-			values[1] = views[1].at(sx, sy)
-			values[2] = views[2].at(sx, sy)
-			values[3] = views[3].at(sx, sy)
-			return nil
-		}
-	}
-	if err := checkJXRPlaneComponents(p); err != nil {
-		return err
-	}
-	if len(views) != p.channels || len(values) < p.channels {
-		return fmt.Errorf("%w: JPEG XR sample component storage", ErrInvalid)
-	}
-	x, y = x+int(h.left), y+int(h.top)
-	upsample := (p.color == 1 || p.color == 2) && (h.color == 3 || h.color == 7)
-	if !upsample {
-		for i := range views {
-			values[i] = views[i].at(x, y)
-		}
-		return nil
-	}
-	values[0] = views[0].at(x, y)
-	for i := 1; i < len(views); i++ {
-		values[i] = sampleJXRChroma(&views[i], p, x, y)
-	}
-	return nil
-}
-
-// jxrHalfValue 按IEEE半精度位模式取得精确数值，保留符号零、非规格化数和非有限数
-// 入参: bits 半精度位模式
-// 返回: float64 对应数值
-func jxrHalfValue(bits uint16) float64 {
-	sign := uint64(bits>>15) << 63
-	exponent, fraction := bits>>10&31, bits&1023
-	if exponent == 31 {
-		return math.Float64frombits(sign | 0x7ff0000000000000 | uint64(fraction)<<42)
-	}
-	value := math.Ldexp(float64(fraction), -24)
-	if exponent != 0 {
-		value = math.Ldexp(float64(1024+fraction), int(exponent)-25)
-	}
-	if sign != 0 {
-		value = -value
-	}
-	return value
-}
-
-// jxrRasterPosition 按方向枚举映射坐标，文件容器中的从属方向不参与变换
-// 入参: x, y 可见源坐标, width, height 源尺寸, transform 容器方向
-// 返回: int 目标横坐标, int 目标纵坐标
-func jxrRasterPosition(x, y, width, height int, transform uint8) (int, int) {
-	if transform&4 != 0 {
-		x, y, width, height = height-1-y, x, height, width
-	}
-	if transform&2 != 0 {
-		x = width - 1 - x
-	}
-	if transform&1 != 0 {
-		y = height - 1 - y
-	}
-	return x, y
-}
-
-// Decode 解码为标准图像，八位无符号灰度、RGB及非预乘RGBA直出紧凑八位图像，高位深、浮点、CMYK及色彩管理图像输出十六位NRGBA64
-// 入参: r 输入流
-// 返回: image.Image 标准图像, error 输入、解码或颜色解释错误
-func Decode(r io.Reader) (image.Image, error) {
-	img, err := decodeContextImage(context.Background(), r, nil)
-	if err != nil {
-		return nil, wrapJXRError("Decode", err)
-	}
-	return img, nil
-}
-
-// DecodeContext 在资源上限内解码为标准sRGB图像，不关闭调用方输入流
-// 八位无符号灰度、RGB与非预乘RGBA直出*image.Gray、*image.RGBA或*image.NRGBA；高位深、浮点、预乘、CMYK、ICC、CICP及HDR按十六位*image.NRGBA64输出
-// 入参: ctx Context，nil采用Background, r 输入流, opts 解码选项，nil采用默认上限
-// 返回: image.Image 标准图像, error 输入、颜色、资源或取消错误
-func DecodeContext(ctx context.Context, r io.Reader, opts *DecodeOptions) (image.Image, error) {
-	if ctx == nil {
-		ctx = context.Background()
-	}
-	img, err := decodeContextImage(ctx, r, opts)
-	if err != nil {
-		return nil, wrapJXRError("DecodeContext", err)
-	}
-	return img, nil
-}
-
 // Config 返回方向变换后的标准显示尺寸与颜色模型，与DecodeDisplay及DecodeConfigContext一致
 // 返回: image.Config 标准显示配置
 func (d *Decoder) Config() image.Config {
@@ -1710,72 +1776,6 @@ func (d *Decoder) decodeDisplayImage(ctx context.Context) (image.Image, error) {
 		return renderJXRDisplay8(ctx, raster, info, target)
 	}
 	return renderJXRDisplay(ctx, raster, info, mapping, ResampleNearest, nil)
-}
-
-// decodeContextImage 执行标准sRGB图像解码及显示映射，不修改解码器资源上限
-// 入参: ctx 已规范化Context, r 输入流, opts 解码选项
-// 返回: image.Image 标准图像, error 输入、颜色、资源或取消错误
-func decodeContextImage(ctx context.Context, r io.Reader, opts *DecodeOptions) (image.Image, error) {
-	d, err := newDecoder(ctx, r, opts)
-	if err != nil {
-		return nil, err
-	}
-	defer d.Close()
-	return d.decodeDisplayImage(ctx)
-}
-
-// DecodeConfig 读取方向变换后的标准显示尺寸与颜色模型，不重建像素
-// 入参: r 输入流
-// 返回: image.Config 标准显示配置, error 输入或头部错误
-func DecodeConfig(r io.Reader) (image.Config, error) {
-	cfg, err := decodeConfigContext(context.Background(), r, nil)
-	if err != nil {
-		return image.Config{}, wrapJXRError("DecodeConfig", err)
-	}
-	return cfg, nil
-}
-
-// DecodeConfigContext 在资源上限内校验头部并返回与DecodeContext一致的显示配置，不校验ICC或多通道显示转换支持
-// 入参: ctx Context，nil采用Background, r 输入流, opts 解码选项，nil采用默认上限
-// 返回: image.Config 标准显示配置, error 输入、头部、资源或取消错误
-func DecodeConfigContext(ctx context.Context, r io.Reader, opts *DecodeOptions) (image.Config, error) {
-	if ctx == nil {
-		ctx = context.Background()
-	}
-	cfg, err := decodeConfigContext(ctx, r, opts)
-	if err != nil {
-		return image.Config{}, wrapJXRError("DecodeConfigContext", err)
-	}
-	return cfg, nil
-}
-
-// decodeConfigContext 执行头部校验与显示配置提取，由公开入口唯一归一化错误
-// 入参: ctx 已规范化Context, r 输入流, opts 解码选项
-// 返回: image.Config 标准显示配置, error 输入、头部、资源或取消错误
-func decodeConfigContext(ctx context.Context, r io.Reader, opts *DecodeOptions) (image.Config, error) {
-	d, err := newDecoder(ctx, r, opts)
-	if err != nil {
-		return image.Config{}, err
-	}
-	defer d.Close()
-	return d.Config(), nil
-}
-
-// displayLinear 将线性颜色分量转换为sRGB显示值，不修改原始分量
-// 入参: value 线性分量
-// 返回: float64 显示分量
-func displayLinear(value float64) float64 {
-	if value <= 0.0031308 {
-		return value * 12.92
-	}
-	return 1.055*math.Pow(value, 1/2.4) - 0.055
-}
-
-// displayWord 将显示分量转换为十六位值，非数值采用零，扩展范围在显示阶段裁剪
-// 入参: value 显示分量
-// 返回: uint16 十六位值
-func displayWord(value float64) uint16 {
-	return uint16(math.Floor(colorClamp(value)*65535 + 0.5))
 }
 
 // decodeUncompressedLocked 在持有锁时按指定显示区域解码无压缩容器图像，并严格计入常驻、输出及行缓冲预算
