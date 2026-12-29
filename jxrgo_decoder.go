@@ -15,6 +15,7 @@
 package jxrgo
 
 import (
+	"bytes"
 	"context"
 	"fmt"
 	"image"
@@ -94,7 +95,20 @@ func newDecoder(ctx context.Context, r io.Reader, opts *DecodeOptions) (*Decoder
 	if err != nil {
 		return nil, err
 	}
-	data, err := readDecoderInput(&decoderInput{ctx: ctx, source: r}, resolved.Limits)
+	return newDecoderStreamResolved(ctx, r, resolved, warning)
+}
+
+// newDecoderStreamResolved 从流式输入独立复制数据并构建解码器，对已知长度字节读取器执行单次精确分配以避免扩容拷贝
+// 入参: ctx 已规范化Context, r 输入流, resolved 已规范化解码选项, warning 并发安全警告回调
+// 返回: *Decoder 解码器, error 输入、结构、能力、资源或取消错误
+func newDecoderStreamResolved(ctx context.Context, r io.Reader, resolved DecodeOptions, warning func(Diagnostic)) (*Decoder, error) {
+	var data []byte
+	var err error
+	if src, ok := jxrInspectSliceReader(r); ok {
+		data, err = copyDecoderSlice(ctx, src, resolved.Limits)
+	} else {
+		data, err = readDecoderInput(&decoderInput{ctx: ctx, source: r}, resolved.Limits)
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -128,6 +142,73 @@ func newDecoder(ctx context.Context, r io.Reader, opts *DecodeOptions) (*Decoder
 	}
 	parser.emitWarnings()
 	return decoder, nil
+}
+
+// jxrInspectSliceReader 识别*bytes.Reader与*bytes.Buffer并在不改变原读取器游标的前提下零拷贝返回未读字节切片
+// 入参: r 输入流
+// 返回: []byte 未读字节切片, bool 是否支持零拷贝底层切片访问
+func jxrInspectSliceReader(r io.Reader) ([]byte, bool) {
+	switch v := r.(type) {
+	case *bytes.Reader:
+		if v == nil {
+			return nil, false
+		}
+		return jxrBytesReaderRemainingSlice(v), true
+	case *bytes.Buffer:
+		if v == nil {
+			return nil, false
+		}
+		return v.Bytes(), true
+	default:
+		return nil, false
+	}
+}
+
+// jxrInspectRandomReader 探测同时实现io.ReaderAt与io.Seeker的随机输入，在不改动游标的前提下返回起始偏移与剩余长度
+// 入参: r 输入流
+// 返回: io.ReaderAt 随机读取接口, uint64 起始字节偏移, int64 剩余长度, bool 是否满足随机读窗条件
+func jxrInspectRandomReader(r io.Reader) (io.ReaderAt, uint64, int64, bool) {
+	ra, okRA := r.(io.ReaderAt)
+	sk, okSk := r.(io.Seeker)
+	if !okRA || !okSk {
+		return nil, 0, 0, false
+	}
+	cur, err := sk.Seek(0, io.SeekCurrent)
+	if err != nil || cur < 0 {
+		return nil, 0, 0, false
+	}
+	end, err := sk.Seek(0, io.SeekEnd)
+	if err != nil || end < cur {
+		_, _ = sk.Seek(cur, io.SeekStart)
+		return nil, 0, 0, false
+	}
+	if _, err := sk.Seek(cur, io.SeekStart); err != nil {
+		return nil, 0, 0, false
+	}
+	return ra, uint64(cur), end - cur, true
+}
+
+// copyDecoderSlice 在输入及内存预算内一次性精确复制只读切片，消除流式读取的多次扩容拷贝
+// 入参: ctx 已规范化Context, src 原始未读字节切片, limits 输入与内存上限
+// 返回: []byte 独立字节副本, error 超限或取消错误
+func copyDecoderSlice(ctx context.Context, src []byte, limits Limits) ([]byte, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	n := uint64(len(src))
+	limit := min(limits.MaxInputBytes, uint64(^uint(0)>>1)-1)
+	if n > limit {
+		return nil, &LimitError{Resource: "max input bytes", Limit: limit, Required: n, Detail: "input byte budget"}
+	}
+	if n > limits.MaxMemoryBytes {
+		return nil, &LimitError{Resource: "max memory bytes", Limit: limits.MaxMemoryBytes, Required: n, Detail: "input copy memory"}
+	}
+	if n == 0 {
+		return nil, nil
+	}
+	dst := make([]byte, len(src))
+	copy(dst, src)
+	return dst, nil
 }
 
 // parseJXRDecodeOptions 校验并规范化公开解码选项，未提供时填充默认上限与全频带配置
@@ -328,11 +409,28 @@ func DecodeContext(ctx context.Context, r io.Reader, opts *DecodeOptions) (image
 	return img, nil
 }
 
-// decodeContextImage 执行标准sRGB图像解码及显示映射，不修改解码器资源上限
+// decodeContextImage 执行标准sRGB图像解码及显示映射，优先复用底层只读切片零拷贝或固定4KiB随机读窗
 // 入参: ctx 已规范化Context, r 输入流, opts 解码选项
 // 返回: image.Image 标准图像, error 输入、颜色、资源或取消错误
 func decodeContextImage(ctx context.Context, r io.Reader, opts *DecodeOptions) (image.Image, error) {
-	d, err := newDecoder(ctx, r, opts)
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if r == nil {
+		return nil, fmt.Errorf("%w: nil input", ErrInvalid)
+	}
+	resolved, warning, err := parseJXRDecodeOptions(opts)
+	if err != nil {
+		return nil, err
+	}
+	var d *Decoder
+	if slice, ok := jxrInspectSliceReader(r); ok {
+		d, err = newDecoderBytesResolved(ctx, slice, resolved, warning)
+	} else if ra, base, size, ok := jxrInspectRandomReader(r); ok {
+		d, err = newDecoderAtResolved(ctx, ra, base, size, resolved, warning)
+	} else {
+		d, err = newDecoderStreamResolved(ctx, r, resolved, warning)
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -365,16 +463,49 @@ func DecodeConfigContext(ctx context.Context, r io.Reader, opts *DecodeOptions) 
 	return cfg, nil
 }
 
-// decodeConfigContext 执行头部校验与显示配置提取，由公开入口唯一归一化错误
+// decodeConfigContext 以轻量头模式执行头部校验与显示配置提取，优先走零拷贝切片或4KiB读窗并跳过EXIF/XMP/ICC等无关元数据
 // 入参: ctx 已规范化Context, r 输入流, opts 解码选项
 // 返回: image.Config 标准显示配置, error 输入、头部、资源或取消错误
 func decodeConfigContext(ctx context.Context, r io.Reader, opts *DecodeOptions) (image.Config, error) {
-	d, err := newDecoder(ctx, r, opts)
+	if err := ctx.Err(); err != nil {
+		return image.Config{}, err
+	}
+	if r == nil {
+		return image.Config{}, fmt.Errorf("%w: nil input", ErrInvalid)
+	}
+	resolved, warning, err := parseJXRDecodeOptions(opts)
 	if err != nil {
 		return image.Config{}, err
 	}
-	defer d.Close()
-	return d.Config(), nil
+	if slice, ok := jxrInspectSliceReader(r); ok {
+		return decodeConfigBytesResolved(ctx, slice, resolved, warning)
+	}
+	if ra, base, size, ok := jxrInspectRandomReader(r); ok {
+		return decodeConfigAtResolved(ctx, ra, base, size, resolved, warning)
+	}
+	data, err := readDecoderInput(&decoderInput{ctx: ctx, source: r}, resolved.Limits)
+	if err != nil {
+		return image.Config{}, err
+	}
+	if err := ctx.Err(); err != nil {
+		return image.Config{}, err
+	}
+	if uint64(cap(data)) > resolved.Limits.MaxMemoryBytes {
+		return image.Config{}, &LimitError{Resource: "max memory bytes", Limit: resolved.Limits.MaxMemoryBytes, Required: uint64(cap(data)), Detail: "decoder retained input memory"}
+	}
+	parser := jxrParser{ctx: ctx, limit: resolved.Limits.MaxMemoryBytes - uint64(cap(data)), legacyHighpassPrediction: resolved.LegacyHighpassPrediction, configOnly: true, warning: warning}
+	source, err := parser.rasterSource(data, resolved.Limits.MaxPixels)
+	if err != nil {
+		return image.Config{}, err
+	}
+	if resolved.KeepOrientation {
+		source.container.transform = 0
+	}
+	if err := ctx.Err(); err != nil {
+		return image.Config{}, err
+	}
+	parser.emitWarnings()
+	return source.config(), nil
 }
 
 // displayLinear 将线性颜色分量转换为sRGB显示值，不修改原始分量

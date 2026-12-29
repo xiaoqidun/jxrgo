@@ -566,6 +566,36 @@ func newDecoderBytesResolved(ctx context.Context, data []byte, resolved DecodeOp
 	return decoder, nil
 }
 
+// decodeConfigBytesResolved 在已校验解码选项前提下以轻量头模式零拷贝解析字节切片显示配置，跳过EXIF/XMP/ICC等无关元数据
+// 入参: ctx 已规范化Context, data 只读输入字节切片, resolved 已规范化解码选项, warning 并发安全警告回调
+// 返回: image.Config 标准显示配置, error 输入、结构、能力、资源或取消错误
+func decodeConfigBytesResolved(ctx context.Context, data []byte, resolved DecodeOptions, warning func(Diagnostic)) (image.Config, error) {
+	limits := resolved.Limits
+	if uint64(len(data)) > limits.MaxInputBytes {
+		return image.Config{}, &LimitError{Resource: "max input bytes", Limit: limits.MaxInputBytes, Required: uint64(len(data)), Detail: "input byte budget"}
+	}
+	if uint64(len(data)) > ^uint64(0)/8 {
+		return image.Config{}, &LimitError{Resource: "JPEG XR input bit capacity", Limit: ^uint64(0) / 8, Required: uint64(len(data))}
+	}
+	if len(data) < 8 {
+		return image.Config{}, fmt.Errorf("%w: JPEG XR file header", ErrInvalid)
+	}
+	data = data[:len(data):len(data)]
+	parser := jxrParser{ctx: ctx, limit: limits.MaxMemoryBytes, legacyHighpassPrediction: resolved.LegacyHighpassPrediction, configOnly: true, warning: warning}
+	source, err := parser.rasterSource(data, limits.MaxPixels)
+	if err != nil {
+		return image.Config{}, err
+	}
+	if resolved.KeepOrientation {
+		source.container.transform = 0
+	}
+	if err := ctx.Err(); err != nil {
+		return image.Config{}, err
+	}
+	parser.emitWarnings()
+	return source.config(), nil
+}
+
 // cloneBytes 按精确容量复制可选字节切片，空切片统一返回nil
 // 入参: src 原始字节切片
 // 返回: []byte 独立副本

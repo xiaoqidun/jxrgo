@@ -79,6 +79,7 @@ type jxrParser struct {
 	limit, used              uint64
 	imageOffset, alphaOffset uint64
 	legacyHighpassPrediction bool
+	configOnly               bool
 	warning                  func(Diagnostic)
 	diagnostics              []Diagnostic
 }

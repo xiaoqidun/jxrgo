@@ -21,6 +21,7 @@ import (
 	"encoding/binary"
 	"fmt"
 	"image"
+	"image/color"
 	"io"
 	"math"
 	"slices"
@@ -79,6 +80,7 @@ type jxrContainer struct {
 	imageType       ImageType
 	uncompressed    bool
 	imageRemainder  bool
+	hasProfile      bool
 	imageInput      *jxrReaderAt
 	alphaInput      *jxrReaderAt
 }
@@ -228,6 +230,39 @@ func validateJXRDirectoryEntries(entries []byte, next uint32) error {
 		return fmt.Errorf("%w: JPEG XR next directory alignment", ErrInvalid)
 	}
 	return nil
+}
+
+// jxrHasContainerBlob 轻量校验可变长容器元数据标签的类型、非空长度与文件偏移，不读取也不分配负载字节
+// 入参: d 已校验目录, tag 字段标识, types 允许的TIFF字段类型
+// 返回: bool 标签存在且类型合法时为真, error 空字段或偏移越界错误
+func jxrHasContainerBlob(d *jxrDirectory, tag uint16, types ...uint16) (bool, error) {
+	entry := d.entryFor(tag)
+	if entry == nil {
+		return false, nil
+	}
+	typ := d.order.Uint16(entry[2:])
+	allowed := false
+	for _, candidate := range types {
+		allowed = allowed || typ == candidate
+	}
+	if !allowed || typ > 12 || typ == 0 {
+		return false, nil
+	}
+	n := d.order.Uint32(entry[4:])
+	if n == 0 {
+		return false, fmt.Errorf("%w: empty JPEG XR metadata field %x", ErrInvalid, tag)
+	}
+	size := uint64(n) * jxrTIFFTypeWidth[typ]
+	if size > math.MaxUint32 {
+		return false, &LimitError{Resource: fmt.Sprintf("JPEG XR field %x budget", tag), Limit: math.MaxUint32, Required: size}
+	}
+	if size > 4 {
+		offset := uint64(d.order.Uint32(entry[8:]))
+		if offset&1 != 0 || offset > d.dataSize() || size > d.dataSize()-offset {
+			return false, fmt.Errorf("%w: JPEG XR field %x offset", ErrInvalid, tag)
+		}
+	}
+	return true, nil
 }
 
 // jxrReadContainerBlob 读取可选可变长容器元数据并在随机输入内联值时独立计费拷贝
@@ -1061,6 +1096,16 @@ func newDecoderAt(ctx context.Context, r io.ReaderAt, size int64, opts *DecodeOp
 	if err != nil {
 		return nil, err
 	}
+	return newDecoderAtResolved(ctx, r, 0, size, resolved, warning)
+}
+
+// newDecoderAtResolved 在已校验选项前提下以固定4KiB读窗或零拷贝切片构造解码器，支持非零起始偏移
+// 入参: ctx 已规范化Context, r 随机输入, base 码流在r中的起始字节偏移, size 码流长度, resolved 已规范化选项, warning 并发安全警告回调
+// 返回: *Decoder 解码器, error 解析、读取或资源错误
+func newDecoderAtResolved(ctx context.Context, r io.ReaderAt, base uint64, size int64, resolved DecodeOptions, warning func(Diagnostic)) (*Decoder, error) {
+	if r == nil || size < 8 {
+		return nil, fmt.Errorf("%w: JPEG XR random input", ErrInvalid)
+	}
 	limits := resolved.Limits
 	if uint64(size) > limits.MaxInputBytes {
 		return nil, &LimitError{Resource: "JPEG XR random input bytes", Limit: limits.MaxInputBytes, Required: uint64(size)}
@@ -1071,14 +1116,16 @@ func newDecoderAt(ctx context.Context, r io.ReaderAt, size int64, opts *DecodeOp
 	if limits.MaxMemoryBytes < 8 {
 		return nil, &LimitError{Resource: "JPEG XR random input memory", Limit: limits.MaxMemoryBytes, Required: 8}
 	}
-	if raw, ok := jxrBytesReaderSlice(r, size); ok {
-		return newDecoderBytesResolved(ctx, raw, resolved, warning)
+	if base == 0 {
+		if raw, ok := jxrBytesReaderSlice(r, size); ok {
+			return newDecoderBytesResolved(ctx, raw, resolved, warning)
+		}
 	}
 	parser := jxrParser{ctx: ctx, limit: limits.MaxMemoryBytes - 8, legacyHighpassPrediction: resolved.LegacyHighpassPrediction, warning: warning}
 	if err := parser.reserve(jxrReaderAtWork); err != nil {
 		return nil, err
 	}
-	input := &jxrReaderAt{source: r, ctx: ctx, size: uint64(size)}
+	input := &jxrReaderAt{source: r, ctx: ctx, base: base, size: uint64(size)}
 	defer func() { input.ctx = nil }()
 	var signature [8]byte
 	if err := input.copy(0, signature[:4]); err != nil {
@@ -1131,6 +1178,99 @@ func newDecoderAt(ctx context.Context, r io.ReaderAt, size int64, opts *DecodeOp
 	}
 	parser.emitWarnings()
 	return decoder, nil
+}
+
+// decodeConfigAtResolved 以固定4KiB读窗和轻量头模式解析随机输入，跳过EXIF/XMP/ICC等无关元数据
+// 入参: ctx 已规范化Context, r 随机输入, base 起始字节偏移, size 码流长度, resolved 已规范化选项, warning 并发安全警告回调
+// 返回: image.Config 标准显示配置, error 解析、读取或资源错误
+func decodeConfigAtResolved(ctx context.Context, r io.ReaderAt, base uint64, size int64, resolved DecodeOptions, warning func(Diagnostic)) (image.Config, error) {
+	if r == nil || size < 8 {
+		return image.Config{}, fmt.Errorf("%w: JPEG XR random input", ErrInvalid)
+	}
+	limits := resolved.Limits
+	if uint64(size) > limits.MaxInputBytes {
+		return image.Config{}, &LimitError{Resource: "JPEG XR random input bytes", Limit: limits.MaxInputBytes, Required: uint64(size)}
+	}
+	if uint64(size) > ^uint64(0)/8 {
+		return image.Config{}, &LimitError{Resource: "JPEG XR random input bit capacity", Limit: ^uint64(0) / 8, Required: uint64(size)}
+	}
+	if limits.MaxMemoryBytes < 8 {
+		return image.Config{}, &LimitError{Resource: "JPEG XR random input memory", Limit: limits.MaxMemoryBytes, Required: 8}
+	}
+	parser := jxrParser{ctx: ctx, limit: limits.MaxMemoryBytes - 8, legacyHighpassPrediction: resolved.LegacyHighpassPrediction, configOnly: true, warning: warning}
+	if err := parser.reserve(jxrReaderAtWork); err != nil {
+		return image.Config{}, err
+	}
+	input := &jxrReaderAt{source: r, ctx: ctx, base: base, size: uint64(size)}
+	defer func() { input.ctx = nil }()
+	var signature [8]byte
+	if err := input.copy(0, signature[:4]); err != nil {
+		return image.Config{}, err
+	}
+	first := binary.BigEndian.Uint32(signature[:4])
+	var source jxrRasterSource
+	if first>>8 == 0x4949bc {
+		if first&255 != 1 {
+			return image.Config{}, fmt.Errorf("%w: JPEG XR file version", ErrUnsupported)
+		}
+		if input.size > math.MaxUint32 {
+			return image.Config{}, fmt.Errorf("%w: JPEG XR file size", ErrLimit)
+		}
+		field, err := input.bytes(4, 4)
+		if err != nil {
+			return image.Config{}, err
+		}
+		directory, err := parser.directoryAt(input, uint64(binary.LittleEndian.Uint32(field)))
+		if err != nil {
+			return image.Config{}, err
+		}
+		container, err := parser.directoryContainer(&directory, limits.MaxPixels)
+		if err != nil {
+			return image.Config{}, err
+		}
+		source, err = parser.containerSource(&container, limits.MaxPixels)
+		if err != nil {
+			return image.Config{}, err
+		}
+	} else {
+		if err := input.copy(4, signature[4:]); err != nil {
+			return image.Config{}, err
+		}
+		second := binary.BigEndian.Uint32(signature[4:])
+		if first != 0x574d5048 || second != 0x4f544f00 {
+			return image.Config{}, fmt.Errorf("%w: JPEG XR signature", ErrInvalid)
+		}
+		window := min(uint64(len(input.buffer)), input.size)
+		copy(input.buffer[:8], signature[:])
+		if err := input.copy(8, input.buffer[8:window]); err != nil {
+			return image.Config{}, err
+		}
+		input.count = int(window)
+		b := jxrBits{input: input, parser: &parser}
+		stream, err := parser.streamReader(b, limits.MaxPixels)
+		if err != nil {
+			return image.Config{}, err
+		}
+		source = jxrCodedSource(stream, nil)
+	}
+	if resolved.KeepOrientation {
+		source.container.transform = 0
+	}
+	if err := ctx.Err(); err != nil {
+		return image.Config{}, err
+	}
+	parser.emitWarnings()
+	return source.config(), nil
+}
+
+// jxrBytesReaderRemainingSlice 在不修改原*bytes.Reader游标的前提下零拷贝提取从当前偏移至末尾的只读切片
+// 入参: br 标准库字节切片读取器
+// 返回: []byte 剩余未读只读字节切片
+func jxrBytesReaderRemainingSlice(br *bytes.Reader) []byte {
+	clone := *br
+	var sink jxrBytesSink
+	_, _ = clone.WriteTo(&sink)
+	return sink.data
 }
 
 // jxrBytesReaderSlice 识别*bytes.Reader并在不修改原读取器游标的前提下零拷贝取得[0,size)底层只读切片
@@ -1442,18 +1582,20 @@ func (parser *jxrParser) directoryContainer(d *jxrDirectory, maxPixels uint64) (
 	if err := checkJXRDimensions(c.width, c.height, maxPixels); err != nil {
 		return c, err
 	}
-	for i, tag := range []uint16{0xbc82, 0xbc83} {
-		field, e := d.jxrField(tag, 1, 4, 11)
-		if e != nil {
-			return c, e
-		}
-		if field != nil {
-			value := float64(math.Float32frombits(d.order.Uint32(field)))
-			if value > 0 && geometryFinite(value) {
-				if i == 0 {
-					c.dpi.X = value
-				} else {
-					c.dpi.Y = value
+	if !parser.configOnly {
+		for i, tag := range []uint16{0xbc82, 0xbc83} {
+			field, e := d.jxrField(tag, 1, 4, 11)
+			if e != nil {
+				return c, e
+			}
+			if field != nil {
+				value := float64(math.Float32frombits(d.order.Uint32(field)))
+				if value > 0 && geometryFinite(value) {
+					if i == 0 {
+						c.dpi.X = value
+					} else {
+						c.dpi.Y = value
+					}
 				}
 			}
 		}
@@ -1474,12 +1616,14 @@ func (parser *jxrParser) directoryContainer(d *jxrDirectory, maxPixels uint64) (
 		return c, fmt.Errorf("%w: JPEG XR uncompressed mode value", ErrInvalid)
 	}
 	c.uncompressed = uncompressed == 1
-	imageType, err := d.jxrField(0xbc04, 1, 4, 4)
-	if err != nil {
-		return c, err
-	}
-	if imageType != nil {
-		c.imageType = ImageType(d.order.Uint32(imageType) & 3)
+	if !parser.configOnly {
+		imageType, err := d.jxrField(0xbc04, 1, 4, 4)
+		if err != nil {
+			return c, err
+		}
+		if imageType != nil {
+			c.imageType = ImageType(d.order.Uint32(imageType) & 3)
+		}
 	}
 	minStreamSize := uint64(8)
 	if c.uncompressed {
@@ -1524,39 +1668,46 @@ func (parser *jxrParser) directoryContainer(d *jxrDirectory, maxPixels uint64) (
 			}
 		}
 	}
-	c.description, err = jxrReadDescription(d, parser)
-	if err != nil {
-		return c, err
-	}
-	c.xmp, err = jxrReadContainerBlob(d, parser, 0x02bc, 1, 7)
-	if err != nil {
-		return c, err
-	}
-	c.iptc, err = jxrReadContainerBlob(d, parser, 0x83bb, 1, 7, 4)
-	if err != nil {
-		return c, err
-	}
-	if entry := d.entryFor(0x8769); entry != nil {
-		typ, count := d.order.Uint16(entry[2:]), d.order.Uint32(entry[4:])
-		if typ == 4 && count == 1 {
-			c.exif, err = jxrReadSubIFD(d, parser, uint64(d.order.Uint32(entry[8:])), true)
-			if err != nil {
-				return c, err
+	if !parser.configOnly {
+		c.description, err = jxrReadDescription(d, parser)
+		if err != nil {
+			return c, err
+		}
+		c.xmp, err = jxrReadContainerBlob(d, parser, 0x02bc, 1, 7)
+		if err != nil {
+			return c, err
+		}
+		c.iptc, err = jxrReadContainerBlob(d, parser, 0x83bb, 1, 7, 4)
+		if err != nil {
+			return c, err
+		}
+		if entry := d.entryFor(0x8769); entry != nil {
+			typ, count := d.order.Uint16(entry[2:]), d.order.Uint32(entry[4:])
+			if typ == 4 && count == 1 {
+				c.exif, err = jxrReadSubIFD(d, parser, uint64(d.order.Uint32(entry[8:])), true)
+				if err != nil {
+					return c, err
+				}
 			}
 		}
-	}
-	if entry := d.entryFor(0x8825); entry != nil {
-		typ, count := d.order.Uint16(entry[2:]), d.order.Uint32(entry[4:])
-		if typ == 4 && count == 1 {
-			c.gps, err = jxrReadSubIFD(d, parser, uint64(d.order.Uint32(entry[8:])), false)
-			if err != nil {
-				return c, err
+		if entry := d.entryFor(0x8825); entry != nil {
+			typ, count := d.order.Uint16(entry[2:]), d.order.Uint32(entry[4:])
+			if typ == 4 && count == 1 {
+				c.gps, err = jxrReadSubIFD(d, parser, uint64(d.order.Uint32(entry[8:])), false)
+				if err != nil {
+					return c, err
+				}
 			}
 		}
-	}
-	c.profile, err = jxrReadContainerBlob(d, parser, 0x8773, 7)
-	if err != nil {
-		return c, err
+		c.profile, err = jxrReadContainerBlob(d, parser, 0x8773, 7)
+		if err != nil {
+			return c, err
+		}
+	} else {
+		c.hasProfile, err = jxrHasContainerBlob(d, 0x8773, 7)
+		if err != nil {
+			return c, err
+		}
 	}
 	colorSpace, err := d.jxrField(0xa001, 1, 2, 3)
 	if err != nil {
@@ -2109,6 +2260,40 @@ func (parser *jxrParser) codedSource(data []byte, maxPixels uint64) (jxrRasterSo
 		return jxrRasterSource{}, err
 	}
 	return jxrCodedSource(s, data), nil
+}
+
+// config 按方向变换后的尺寸与像素格式直接计算标准显示配置，不分配完整Info与无关元数据切片
+// 返回: image.Config 标准显示配置
+func (s *jxrRasterSource) config() image.Config {
+	c := &s.container
+	width, height := int(c.width), int(c.height)
+	if c.transform&4 != 0 {
+		width, height = height, width
+	}
+	if c.hasProfile || len(c.profile) != 0 || c.encoding != nil || jxrInfoLinear(c.format) || c.format.premultiply || c.colorHint == ColorHintUnspecified {
+		return image.Config{ColorModel: color.NRGBA64Model, Width: width, Height: height}
+	}
+	bounds := image.Rect(0, 0, width, height)
+	count := c.format.channels
+	if c.format.alpha {
+		count++
+	}
+	if count > rasterMaxComponents+1 {
+		return image.Config{ColorModel: color.NRGBA64Model, Width: width, Height: height}
+	}
+	var comps [rasterMaxComponents + 1]ComponentInfo
+	for index := range count {
+		comps[index] = s.componentInfo(index)
+	}
+	info := Info{
+		Bounds:     bounds,
+		Channels:   c.format.channels,
+		ColorSpace: jxrColorSpace(c.format.color),
+		Alpha:      c.format.alpha,
+		ColorHint:  c.colorHint,
+		Components: comps[:count],
+	}
+	return image.Config{ColorModel: jxrConfigColorModel(info), Width: width, Height: height}
 }
 
 // info 根据输出采样、裁剪及方向生成图像与分量网格，不推断未指定的色度中心
