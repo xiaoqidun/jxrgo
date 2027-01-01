@@ -1,4 +1,4 @@
-// Copyright 2026 肖其顿 (XIAO QI DUN)
+// Copyright 2026-2027 肖其顿 (XIAO QI DUN)
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -1343,9 +1343,9 @@ func makeJXRHighPattern(p *jxrPlane, values []int64, widths [2]uint8, pattern []
 }
 
 // makeJXRHighPatternChecked 在平面布局与三十二位残差范围已由准备阶段校验前提下生成非零块标志，保留块首零位与逃逸上限检查
-// 入参: p 已校验平面格式, values 已校验完整高通残差, widths 亮度及其他分量细化位数, pattern 调用方提供的逐分量标志缓冲
+// 入参: p 已校验平面格式, values 已校验完整三十二位高通残差, widths 亮度及其他分量细化位数, pattern 调用方提供的逐分量标志缓冲
 // 返回: error 保留位或逃逸范围错误
-func makeJXRHighPatternChecked(p *jxrPlane, values []int64, widths [2]uint8, pattern []uint16) error {
+func makeJXRHighPatternChecked(p *jxrPlane, values []int32, widths [2]uint8, pattern []uint16) error {
 	for n := range p.channels {
 		group, blocks := 0, 16
 		if n != 0 {
@@ -1371,7 +1371,7 @@ func makeJXRHighPatternChecked(p *jxrPlane, values []int64, widths [2]uint8, pat
 			}
 			if width == 0 {
 				for k := 1; k < 16; k++ {
-					value := blockValues[k]
+					value := int64(blockValues[k])
 					if value == 0 {
 						continue
 					}
@@ -1387,7 +1387,7 @@ func makeJXRHighPatternChecked(p *jxrPlane, values []int64, widths [2]uint8, pat
 				continue
 			}
 			for k := 1; k < 16; k++ {
-				value := blockValues[k]
+				value := int64(blockValues[k])
 				if value >= threshold || value <= -threshold {
 					pat |= 1 << block
 					break
@@ -1616,8 +1616,8 @@ func writeJXRRun(b *jxrBitWriter, maximum int, run uint8) {
 }
 
 // writeJXRHighFlexChecked 在平面与系数缓冲静态布局已校验前提下写入宏块精细位，保留全部字长与精度检查
-// 入参: b 位写入器, p 已校验平面格式, bits 当前宏块的双组细化位数, trim 包截断量, values 完整高通残差, exact 是否要求精确恢复
-func writeJXRHighFlexChecked(b *jxrBitWriter, p *jxrPlane, bits [2]uint8, trim uint8, values []int64, exact bool) {
+// 入参: b 位写入器, p 已校验平面格式, bits 当前宏块的双组细化位数, trim 包截断量, values 完整三十二位高通残差, exact 是否要求精确恢复
+func writeJXRHighFlexChecked(b *jxrBitWriter, p *jxrPlane, bits [2]uint8, trim uint8, values []int32, exact bool) {
 	if b.err != nil {
 		return
 	}
@@ -1646,8 +1646,7 @@ func writeJXRHighFlexChecked(b *jxrBitWriter, p *jxrPlane, bits [2]uint8, trim u
 				blockValues := values[chBase+mapped*16 : chBase+mapped*16+16]
 				if truncMask == 0 {
 					for k := 1; k < 16; k++ {
-						value := blockValues[k]
-						if value < jxrLongWordMin || value > jxrLongWordMax {
+						if blockValues[k] == -1<<31 {
 							b.err = fmt.Errorf("%w: JPEG XR 32-bit coefficient range", ErrInvalid)
 							return
 						}
@@ -1655,7 +1654,7 @@ func writeJXRHighFlexChecked(b *jxrBitWriter, p *jxrPlane, bits [2]uint8, trim u
 					continue
 				}
 				for k := 1; k < 16; k++ {
-					value := blockValues[jxrLPTranspose[0][k]]
+					value := int64(blockValues[jxrLPTranspose[0][k]])
 					if value < jxrLongWordMin || value > jxrLongWordMax {
 						b.err = fmt.Errorf("%w: JPEG XR 32-bit coefficient range", ErrInvalid)
 						return
@@ -1681,7 +1680,7 @@ func writeJXRHighFlexChecked(b *jxrBitWriter, p *jxrPlane, bits [2]uint8, trim u
 			}
 			blockValues := values[chBase+mapped*16 : chBase+mapped*16+16]
 			for k := 1; k < 16; k++ {
-				value := blockValues[jxrLPTranspose[0][k]]
+				value := int64(blockValues[jxrLPTranspose[0][k]])
 				if value < jxrLongWordMin || value > jxrLongWordMax {
 					b.err = fmt.Errorf("%w: JPEG XR 32-bit coefficient range", ErrInvalid)
 					return
@@ -2520,10 +2519,10 @@ func (c *jxrHP) readChecked(b *jxrBits, p *jxrPlane, pattern []uint16, control j
 	return bits
 }
 
-// writeChecked 在平面、模型与刚生成的非零块标志已校验前提下写入宏块高通残差，跳过重复全量重扫
-// 入参: b 位写入器, p 已校验平面格式, pattern 已校验逐分量非零块标志, control 扫描及空间模式控制, values 完整高通残差, exact 是否拒绝细化位截断造成的精度损失
+// writeChecked 在平面、模型与刚生成的非零块标志已校验前提下写入宏块三十二位高通残差，跳过重复全量重扫
+// 入参: b 位写入器, p 已校验平面格式, pattern 已校验逐分量非零块标志, control 扫描及空间模式控制, values 完整三十二位高通残差, exact 是否拒绝细化位截断造成的精度损失
 // 返回: [2]uint8 当前宏块的亮度及其他分量细化位数，错误保存在写入器中
-func (c *jxrHP) writeChecked(b *jxrBitWriter, p *jxrPlane, pattern []uint16, control jxrHPControl, values []int64, exact bool) [2]uint8 {
+func (c *jxrHP) writeChecked(b *jxrBitWriter, p *jxrPlane, pattern []uint16, control jxrHPControl, values []int32, exact bool) [2]uint8 {
 	modelBits := c.model.bits
 	if b.err != nil {
 		return modelBits
@@ -2538,7 +2537,7 @@ func (c *jxrHP) writeChecked(b *jxrBitWriter, p *jxrPlane, pattern []uint16, con
 			if n != 0 {
 				group = 1
 			}
-			mask := int64(1)<<min(modelBits[group], trim) - 1
+			mask := int32(1)<<min(modelBits[group], trim) - 1
 			if mask == 0 {
 				continue
 			}
@@ -2599,7 +2598,7 @@ func (c *jxrHP) writeChecked(b *jxrBitWriter, p *jxrPlane, pattern []uint16, con
 					}
 					coefficients := values[chBase+mapped*16 : chBase+mapped*16+16]
 					if pat>>block&1 != 0 {
-						count := scan.gatherInto(coefficients, width, &runs)
+						count := scan.gatherInto32(coefficients, width, &runs)
 						if count == 0 {
 							fb.commit(b)
 							c.block.write(b, n != 0, 1, runs[:0])
@@ -2612,7 +2611,7 @@ func (c *jxrHP) writeChecked(b *jxrBitWriter, p *jxrPlane, pattern []uint16, con
 						_ = coefficients[15]
 						acc, used, bytePos, buf := fb.acc, fb.used, fb.bytePos, fb.buf
 						for k := 1; k < 16; k++ {
-							value := coefficients[jxrLPTranspose[0][k]]
+							value := int64(coefficients[jxrLPTranspose[0][k]])
 							sign := value >> 63
 							mag := (value ^ sign) - sign
 							ref := uint64((mag & refMask) >> trim)
@@ -2652,7 +2651,7 @@ func (c *jxrHP) writeChecked(b *jxrBitWriter, p *jxrPlane, pattern []uint16, con
 			}
 			count := 0
 			if hasNZ {
-				count = scan.gatherInto(coefficients, width, &runs)
+				count = scan.gatherInto32(coefficients, width, &runs)
 			}
 			if fastBlockOK && (!hasNZ || count > 0) {
 				blkMaxBytes := uint64(count)*8 + flexBytes + 1
@@ -2665,7 +2664,7 @@ func (c *jxrHP) writeChecked(b *jxrBitWriter, p *jxrPlane, pattern []uint16, con
 						_ = coefficients[15]
 						acc, used, bytePos, buf := fb.acc, fb.used, fb.bytePos, fb.buf
 						for k := 1; k < 16; k++ {
-							value := coefficients[jxrLPTranspose[0][k]]
+							value := int64(coefficients[jxrLPTranspose[0][k]])
 							sign := value >> 63
 							mag := (value ^ sign) - sign
 							ref := uint64((mag & refMask) >> trim)
@@ -2698,7 +2697,7 @@ func (c *jxrHP) writeChecked(b *jxrBitWriter, p *jxrPlane, pattern []uint16, con
 			}
 			if writeFlex {
 				for k := 1; k < 16; k++ {
-					value := coefficients[jxrLPTranspose[0][k]]
+					value := int64(coefficients[jxrLPTranspose[0][k]])
 					magnitude := value
 					if magnitude < 0 {
 						magnitude = -magnitude

@@ -1,4 +1,4 @@
-// Copyright 2026 肖其顿 (XIAO QI DUN)
+// Copyright 2026-2027 肖其顿 (XIAO QI DUN)
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -1121,6 +1121,21 @@ func (v *jxrComponentView) filterRegionBand(left, right, y int, pre bool) error 
 				}
 			}
 		}
+		if right-left >= 4 && right&3 == 0 {
+			leftMB, leftSub := left>>xs, (left&xMask)>>2
+			rightMB, rightSub := (right-2)>>xs, ((right-2)&xMask)>>2
+			tl := topBase + leftMB*stride + leftSub*16
+			bl := botBase + leftMB*stride + leftSub*16
+			tr := topBase + rightMB*stride + rightSub*16 + 2
+			br := botBase + rightMB*stride + rightSub*16 + 2
+			if pre {
+				if jxrPrefilter4V4Int32(data[tl:], data[bl:], data[tr:], data[br:], safeLong) {
+					return nil
+				}
+			} else if jxrOverlap4V4Int32(data[tl:], data[bl:], data[tr:], data[br:], safeLong) {
+				return nil
+			}
+		}
 	} else {
 		for x := left + 2; x < right-2; x += 4 {
 			if err := v.filterPatch4x4(x, y, pre); err != nil {
@@ -1140,15 +1155,58 @@ func (v *jxrComponentView) filterRegionBand(left, right, y int, pre bool) error 
 // 入参: ctx Context, left, top, right, bottom 滤波区域边界, pre 是否执行预滤波
 // 返回: error 数值范围、容量或取消错误
 func (v *jxrComponentView) filterRegionBorders(ctx context.Context, left, top, right, bottom int, pre bool) error {
-	for x := left + 2; x < right-2; x += 4 {
-		if (x-left-2)&255 == 0 {
-			if err := ctx.Err(); err != nil {
-				return err
+	if xs := v.xShift; xs > 2 && v.micro == 4 && left >= 0 && top >= 0 && left&3 == 0 && top&3 == 0 && bottom-top >= 4 && bottom&3 == 0 {
+		xStart, xEnd := left+2, right-2
+		if xStart < xEnd {
+			data := v.data
+			xMask, yMask := int(v.masks&15), int(v.masks>>4)
+			stride := v.stride
+			safeLong := v.wordBits == 0 || v.wordBits == 32
+			count := (xEnd - xStart + 3) / 4
+			blocksPerMB := 1 << (xs - 2)
+			for _, pair := range [2][2]int{
+				{top, (top>>v.yShift)*v.columns*stride + v.offset + (top&yMask&^3)<<xs},
+				{bottom - 2, ((bottom-2)>>v.yShift)*v.columns*stride + v.offset + ((bottom-2)&yMask&^3)<<xs + 8},
+			} {
+				if err := ctx.Err(); err != nil {
+					return err
+				}
+				y0, rowBase := pair[0], pair[1]
+				for pos := 0; pos < count; {
+					x := xStart + pos*4
+					firstMB := x >> xs
+					startSub := (x & xMask) >> 2
+					var done int
+					if pre {
+						done = jxrPrefilter4H2RowInt32(data[rowBase+firstMB*stride:], stride, startSub, blocksPerMB, count-pos, safeLong)
+					} else {
+						done = jxrOverlap4H2RowInt32(data[rowBase+firstMB*stride:], stride, startSub, blocksPerMB, count-pos, safeLong)
+					}
+					pos += done
+					if pos < count {
+						fx := xStart + pos*4
+						if err := v.filterPatch4(fx, y0, 4, 1, pre); err != nil {
+							return err
+						}
+						if err := v.filterPatch4(fx, y0+1, 4, 1, pre); err != nil {
+							return err
+						}
+						pos++
+					}
+				}
 			}
 		}
-		for _, y := range [4]int{top, top + 1, bottom - 2, bottom - 1} {
-			if err := v.filterPatch4(x, y, 4, 1, pre); err != nil {
-				return err
+	} else {
+		for x := left + 2; x < right-2; x += 4 {
+			if (x-left-2)&255 == 0 {
+				if err := ctx.Err(); err != nil {
+					return err
+				}
+			}
+			for _, y := range [4]int{top, top + 1, bottom - 2, bottom - 1} {
+				if err := v.filterPatch4(x, y, 4, 1, pre); err != nil {
+					return err
+				}
 			}
 		}
 	}

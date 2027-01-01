@@ -1,4 +1,4 @@
-// Copyright 2026 肖其顿 (XIAO QI DUN)
+// Copyright 2026-2027 肖其顿 (XIAO QI DUN)
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -17,10 +17,13 @@ package jxrgo
 import (
 	"context"
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"image"
 	"io"
 	"math"
+	"sync"
+	"sync/atomic"
 )
 
 // jxrHardTileReserve 为局部构造描述及可复用宏块容量保留固定工作空间
@@ -98,6 +101,22 @@ type jxrTileCoder struct {
 type jxrTileJob struct {
 	tile int
 	plan jxrHardTileInput
+}
+
+// jxrTileSlotTask 描述派发给单个常驻编码工作槽的分块计划与输出上限
+type jxrTileSlotTask struct {
+	ordinal   int
+	tile      int
+	plan      jxrHardTileInput
+	packetMax uint64
+}
+
+// jxrTileSlotResult 描述单个常驻编码工作槽的执行错误或panic状态
+type jxrTileSlotResult struct {
+	ordinal  int
+	err      error
+	hasPanic bool
+	panicVal any
 }
 
 // planJXRHardTile 计算独立分块或软重叠邻域的局部几何及有界存储，不读取或复制原始像素
@@ -465,21 +484,34 @@ func planJXRHardTileStream(ctx context.Context, info Info, source *jxrStream, ma
 	return jxrHardTileStreamPlan{tiles: tiles, bands: bands, largest: largest, template: template, tileMax: tileMax, retained: retained}, nil
 }
 
-// jxrTileCoderSlots 根据请求并发数、单批最大可并发分块数、单槽开销与剩余包内存计算安全的并发工作槽数
-// 入参: workers 请求并发上限, maxBatch 单批最多可并行分块数, tileMax 单工作槽固定字节开销, packetLimit 可用包写缓冲上限
+// jxrTileCoderSlots 根据请求并发数、最大可并发分块数、单槽固定开销、单块包上限与剩余包内存精确核算安全的并发工作槽数
+// 入参: workers 请求并发上限, maxBatch 最多可并行分块数, tileMax 单工作槽固定字节开销, tilePacketBound 单块输出包上限估计, packetLimit 可用包写缓冲上限, memStage 输出是否为内存暂存流
 // 返回: int 至少为一的安全并发工作槽数
-func jxrTileCoderSlots(workers, maxBatch int, tileMax, packetLimit uint64) int {
+func jxrTileCoderSlots(workers, maxBatch int, tileMax, tilePacketBound, packetLimit uint64, memStage bool) int {
 	if workers <= 1 || maxBatch <= 1 || tileMax == 0 || packetLimit <= 65536 {
 		return 1
 	}
-	extra := (packetLimit / 2) / tileMax
+	target := resolveJXRWorkers(workers, maxBatch)
+	if target <= 1 {
+		return 1
+	}
+	slotPacket := max(min(tilePacketBound, jxrSaturatedAdd(tileMax, 8192)), uint64(8192))
+	usable := packetLimit
+	if memStage {
+		usable /= 2
+	}
+	if usable <= slotPacket {
+		return 1
+	}
+	step := jxrSaturatedAdd(tileMax, slotPacket)
+	extra := (usable - slotPacket) / step
 	if extra == 0 {
 		return 1
 	}
-	return min(resolveJXRWorkers(workers, maxBatch), 1+int(min(extra, uint64(maxBatch-1))))
+	return min(target, 1+int(min(extra, uint64(maxBatch-1))))
 }
 
-// encodeJXRHardTileSourceTo 共用完整原图与逐块提供器的局部变换，预算充足时按同分块行多列并发正变换与熵编码并按序提交
+// encodeJXRHardTileSourceTo 共用完整原图与逐块提供器的局部变换，预算充足时以有界滑动窗口环形流水线并发正变换与熵编码并严格按序提交
 // 入参: ctx Context, w 可定位输出, info 完整原生元数据, source 完整编码头, options 除源元数据外的工作上限, concurrentLoad 装载器是否支持多槽只读并发调用, load 当前分块装载器
 // 返回: error 预检、样本提供、变换、编码、取消或I/O错误
 func encodeJXRHardTileSourceTo(ctx context.Context, w io.WriteSeeker, info Info, source *jxrStream, options jxrStreamOutput, concurrentLoad bool, load func(context.Context, jxrHardTileInput, uint64, *Raster) (*Raster, error)) error {
@@ -492,29 +524,37 @@ func encodeJXRHardTileSourceTo(ctx context.Context, w io.WriteSeeker, info Info,
 		return err
 	}
 	defer cleanup()
-	rowTiles := len(source.header.columns) - 1
-	if source.header.transform&4 != 0 {
-		rowTiles = len(source.header.rows) - 1
-	}
-	totalMB := uint64(source.header.columns[len(source.header.columns)-1]) * uint64(source.header.rows[len(source.header.rows)-1])
-	crossRow := !options.rowOrder && (rowTiles <= 1 || totalMB >= 64)
-	maxBatch := rowTiles
-	if crossRow {
-		maxBatch = streamPlan.tiles
-	}
 	freePacket := ps.budget.limit
 	if ps.budget.used < freePacket {
 		freePacket -= ps.budget.used
 	} else {
 		freePacket = 0
 	}
-	slots := jxrTileCoderSlots(options.workers, maxBatch, streamPlan.tileMax, freePacket)
-	var shared jxrSharedWriteBudget
 	memStage, _ := w.(*jxrMemWriteSeeker)
+	rowTiles := len(source.header.columns) - 1
+	if source.header.transform&4 != 0 {
+		rowTiles = len(source.header.rows) - 1
+	}
+	totalMB := uint64(source.header.columns[len(source.header.columns)-1]) * uint64(source.header.rows[len(source.header.rows)-1])
+	maxBatch := streamPlan.tiles
+	if totalMB < 32 {
+		maxBatch = 1
+	} else if totalMB < 64 {
+		maxBatch = min(maxBatch, max(rowTiles, 4))
+	}
+	tilePacketBound := min(ps.maximum-ps.total, jxrSaturatedAdd(streamPlan.largest.rawWork, jxrSaturatedAdd(streamPlan.largest.rawWork/2, 8192)))
+	slots := jxrTileCoderSlots(options.workers, maxBatch, streamPlan.tileMax, tilePacketBound, freePacket, memStage != nil)
+	var shared jxrSharedWriteBudget
 	if slots > 1 {
 		ps.budget.limit -= uint64(slots-1) * streamPlan.tileMax
 		shared.limit = ps.budget.limit
 		if memStage != nil {
+			memCap := uint64(cap(memStage.data))
+			if memCap >= ps.budget.limit {
+				return &LimitError{Resource: "max memory bytes", Limit: ps.budget.limit, Required: jxrSaturatedAdd(memCap, 1), Detail: "incremental output stage memory"}
+			}
+			shared.used.Store(memCap)
+			ps.budget.shared = &shared
 			memStage.maxMemory = min(memStage.maxMemory, ps.budget.limit)
 		}
 	}
@@ -535,111 +575,170 @@ func encodeJXRHardTileSourceTo(ctx context.Context, w io.WriteSeeker, info Info,
 			return err
 		}
 	}
-	batch := make([]jxrTileJob, 0, slots)
-	for ordinal := 0; ordinal < streamPlan.tiles; {
-		if err := ctx.Err(); err != nil {
-			return err
-		}
-		batch = batch[:0]
-		firstTile := ordinal
-		if options.rowOrder && ps.stream.header.transform&5 != 0 {
-			firstTile = jxrDisplayTileIndex(&ps.stream.header, ordinal)
-		}
-		firstPlan, err := planJXRHardTile(info, &ps.stream, firstTile)
-		if err != nil {
-			return err
-		}
-		batch = append(batch, jxrTileJob{tile: firstTile, plan: firstPlan})
-		for len(batch) < slots && ordinal+len(batch) < streamPlan.tiles {
-			nextOrd := ordinal + len(batch)
-			nextTile := nextOrd
-			if options.rowOrder && ps.stream.header.transform&5 != 0 {
-				nextTile = jxrDisplayTileIndex(&ps.stream.header, nextOrd)
+	if slots == 1 || streamPlan.tiles <= 1 {
+		for ordinal := range streamPlan.tiles {
+			if err := ctx.Err(); err != nil {
+				return err
 			}
-			nextPlan, err := planJXRHardTile(info, &ps.stream, nextTile)
+			tile := ordinal
+			if options.rowOrder && ps.stream.header.transform&5 != 0 {
+				tile = jxrDisplayTileIndex(&ps.stream.header, ordinal)
+			}
+			plan, err := planJXRHardTile(info, &ps.stream, tile)
 			if err != nil {
 				return err
 			}
-			if !crossRow && nextPlan.region.Max.Y != firstPlan.region.Max.Y {
+			local, err := load(ctx, plan, streamPlan.largest.rawWork, coders[0].local)
+			if err != nil {
+				return err
+			}
+			coders[0].local = local
+			if err := coders[0].encodeLocal(ctx, &ps.stream, &options, &streamPlan, tile, &plan, ps.maximum-ps.total); err != nil {
+				return err
+			}
+			if err := ps.commitTile(ctx, w, tile, &coders[0].packets); err != nil {
+				return err
+			}
+		}
+		return ps.finish(ctx, w)
+	}
+	var runCtx jxrRunCtx
+	runCtx.init(ctx)
+	jobs := make([]chan jxrTileSlotTask, slots)
+	results := make([]chan jxrTileSlotResult, slots)
+	var failed atomic.Bool
+	var wg sync.WaitGroup
+	wg.Add(slots)
+	for slot := range slots {
+		jobs[slot] = make(chan jxrTileSlotTask, 1)
+		results[slot] = make(chan jxrTileSlotResult, 1)
+		go func(slot int) {
+			defer wg.Done()
+			for task := range jobs[slot] {
+				res := jxrTileSlotResult{ordinal: task.ordinal}
+				func() {
+					completed := false
+					defer func() {
+						if !completed {
+							res.hasPanic = true
+							res.panicVal = recover()
+							failed.Store(true)
+							runCtx.cancel()
+						}
+					}()
+					if concurrentLoad {
+						local, loadErr := load(&runCtx, task.plan, streamPlan.largest.rawWork, coders[slot].local)
+						if loadErr != nil {
+							res.err = loadErr
+							failed.Store(true)
+							runCtx.cancel()
+							completed = true
+							return
+						}
+						coders[slot].local = local
+					}
+					if encErr := coders[slot].encodeLocal(&runCtx, &ps.stream, &options, &streamPlan, task.tile, &task.plan, task.packetMax); encErr != nil {
+						res.err = encErr
+						failed.Store(true)
+						runCtx.cancel()
+					}
+					completed = true
+				}()
+				results[slot] <- res
+			}
+		}(slot)
+	}
+	submitted := make([]int, slots)
+	nextSubmit, nextCommit := 0, 0
+	var pendingErr, commitErr error
+	var panicVal any
+	panicSet := false
+	for nextCommit < streamPlan.tiles {
+		for nextSubmit < streamPlan.tiles && nextSubmit-nextCommit < slots && pendingErr == nil && commitErr == nil && !panicSet && !failed.Load() {
+			if err := ctx.Err(); err != nil {
+				pendingErr = err
+				runCtx.cancel()
 				break
 			}
-			batch = append(batch, jxrTileJob{tile: nextTile, plan: nextPlan})
-		}
-		if len(batch) == 1 || !concurrentLoad {
-			for i := range batch {
-				local, err := load(ctx, batch[i].plan, streamPlan.largest.rawWork, coders[i].local)
+			slot := nextSubmit % slots
+			tile := nextSubmit
+			if options.rowOrder && ps.stream.header.transform&5 != 0 {
+				tile = jxrDisplayTileIndex(&ps.stream.header, nextSubmit)
+			}
+			plan, err := planJXRHardTile(info, &ps.stream, tile)
+			if err != nil {
+				pendingErr = err
+				runCtx.cancel()
+				break
+			}
+			if !concurrentLoad {
+				local, err := load(ctx, plan, streamPlan.largest.rawWork, coders[slot].local)
 				if err != nil {
-					return err
+					pendingErr = err
+					runCtx.cancel()
+					break
 				}
-				coders[i].local = local
+				coders[slot].local = local
 			}
+			submitted[slot] = tile
+			jobs[slot] <- jxrTileSlotTask{ordinal: nextSubmit, tile: tile, plan: plan, packetMax: ps.maximum - ps.total}
+			nextSubmit++
 		}
-		if slots > 1 && memStage != nil {
-			memCap := uint64(cap(memStage.data))
-			if memCap >= ps.budget.limit {
-				return &LimitError{Resource: "max memory bytes", Limit: ps.budget.limit, Required: jxrSaturatedAdd(memCap, 1), Detail: "incremental output stage memory"}
-			}
-			sharedLimit := ps.budget.limit - memCap
-			if shared.used.Load() > sharedLimit {
-				for slot := range slots {
-					coders[slot].resetPackets(streamPlan.bands)
-				}
-			}
-			shared.limit = sharedLimit
-			for slot := range slots {
-				coders[slot].setPacketLimit(streamPlan.bands, sharedLimit)
-			}
+		if nextCommit == nextSubmit {
+			break
 		}
-		packetMax := ps.maximum - ps.total
-		if len(batch) == 1 {
-			if err := coders[0].encodeLocal(ctx, &ps.stream, &options, &streamPlan, batch[0].tile, &batch[0].plan, packetMax); err != nil {
-				return err
+		slot := nextCommit % slots
+		res := <-results[slot]
+		nextCommit++
+		if res.hasPanic {
+			if !panicSet {
+				panicSet = true
+				panicVal = res.panicVal
 			}
-			if slots > 1 && memStage != nil {
-				ps.budget.used = uint64(cap(memStage.data)) + shared.used.Load()
-			}
-			if err := ps.commitTile(ctx, w, batch[0].tile, &coders[0].packets); err != nil {
-				return err
-			}
-		} else {
-			var batchErrs [16]error
-			var errs []error
-			if len(batch) > len(batchErrs) {
-				errs = make([]error, len(batch))
-			} else {
-				errs = batchErrs[:len(batch)]
-			}
-			runErr := runJXRWorkers(ctx, len(batch), len(batch), func(runCtx context.Context, i int) error {
-				if concurrentLoad {
-					local, loadErr := load(runCtx, batch[i].plan, streamPlan.largest.rawWork, coders[i].local)
-					if loadErr != nil {
-						errs[i] = loadErr
-						return nil
-					}
-					coders[i].local = local
-				}
-				errs[i] = coders[i].encodeLocal(runCtx, &ps.stream, &options, &streamPlan, batch[i].tile, &batch[i].plan, packetMax)
-				return nil
-			})
-			if slots > 1 && memStage != nil {
-				ps.budget.used = uint64(cap(memStage.data)) + shared.used.Load()
-			}
-			for i := range batch {
-				if errs[i] != nil {
-					return errs[i]
-				}
-				if runErr != nil {
-					continue
-				}
-				if err := ps.commitTile(ctx, w, batch[i].tile, &coders[i].packets); err != nil {
-					return err
-				}
-			}
-			if runErr != nil {
-				return runErr
-			}
+			continue
 		}
-		ordinal += len(batch)
+		if res.err != nil {
+			if commitErr == nil || (errors.Is(commitErr, context.Canceled) && ctx.Err() == nil && !errors.Is(res.err, context.Canceled)) {
+				commitErr = res.err
+			}
+			runCtx.cancel()
+			continue
+		}
+		if commitErr != nil || panicSet {
+			continue
+		}
+		if err := ps.commitTile(ctx, w, submitted[slot], &coders[slot].packets); err != nil {
+			commitErr = err
+			runCtx.cancel()
+			continue
+		}
+		if memStage != nil && shared.used.Load() > shared.limit/4 {
+			coders[slot].resetPackets(streamPlan.bands)
+		}
+	}
+	for slot := range slots {
+		close(jobs[slot])
+	}
+	wg.Wait()
+	runCtx.finish()
+	for slot := range slots {
+		coders[slot].resetPackets(streamPlan.bands)
+	}
+	if memStage != nil {
+		ps.budget.shared = nil
+		ps.budget.used = uint64(cap(memStage.data))
+	}
+	if panicSet {
+		panic(panicVal)
+	}
+	if commitErr != nil {
+		if errors.Is(commitErr, context.Canceled) && ctx.Err() == nil && pendingErr != nil && !errors.Is(pendingErr, context.Canceled) {
+			return pendingErr
+		}
+		return commitErr
+	}
+	if pendingErr != nil {
+		return pendingErr
 	}
 	return ps.finish(ctx, w)
 }
@@ -1664,7 +1763,7 @@ func (c *jxrTileCoder) init(ctx context.Context, codedInfo Info, streamPlan *jxr
 	}
 	for index, plane := range [2]*jxrPlane{&source.primary, source.alpha} {
 		if plane != nil {
-			c.output.macro[index].high = make([]int64, plane.channels*256)
+			c.output.macro[index].high = make([]int32, plane.channels*256)
 		}
 	}
 	local, err := resizeJXRHardTile(ctx, codedInfo, streamPlan.largest, streamPlan.largest.rawWork, nil)

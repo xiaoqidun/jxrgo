@@ -1,4 +1,4 @@
-// Copyright 2026 肖其顿 (XIAO QI DUN)
+// Copyright 2026-2027 肖其顿 (XIAO QI DUN)
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -581,6 +581,9 @@ func (output *jxrRegionRowOutput) copyMain(ctx context.Context, h *jxrHeader, vi
 	if done, err := output.copyFloat32Fast(ctx, h, views, alpha, macroY); err != nil || done {
 		return err
 	}
+	if done, err := output.copyFloat16Fast(ctx, h, views, alpha, macroY); err != nil || done {
+		return err
+	}
 	if done, err := output.copyUpsampledFast(ctx, h, views, alpha, macroY); err != nil || done {
 		return err
 	}
@@ -1035,6 +1038,8 @@ func (output *jxrRegionRowOutput) copyFloat32Fast(ctx context.Context, h *jxrHea
 	data, vStride, vCols, vOffset := layout.data, layout.stride, layout.cols, layout.offset
 	aData, aStride, aCols, aOffset := aLayout.data, aLayout.stride, aLayout.cols, aLayout.offset
 	mantissa, bias, scaled := s.primary.mantissa, s.primary.exponent, s.primary.scaled
+	f32Params := makeJXRFloat32PackParams(mantissa, bias, scaled, aMantissa, aBias, aScaled)
+	f32AlphaParams := makeJXRFloat32PackParams(aMantissa, aBias, aScaled, 0, 0, false)
 	xOff := origin.X - region.Min.X
 	for y := y0; y < y1; y++ {
 		if err := ctx.Err(); err != nil {
@@ -1071,9 +1076,15 @@ func (output *jxrRegionRowOutput) copyFloat32Fast(ctx context.Context, h *jxrHea
 					}
 					d0[i] = jxrFloat32BitsFast(v, mantissa, bias)
 				}
-				for ; i+4 <= n; i += 4 {
+				for i+4 <= n {
 					sx := xBase + i
 					idx := rowBase + (sx>>4)*vStride + (sx&12)<<2
+					if sx&7 == 0 && i+8 <= n {
+						if jxrPackFloat32Gray8(data[idx:], d0[i:i+8], &f32Params) {
+							i += 8
+							continue
+						}
+					}
 					src := data[idx : idx+4]
 					for k := range 4 {
 						v := int64(src[k])
@@ -1085,6 +1096,7 @@ func (output *jxrRegionRowOutput) copyFloat32Fast(ctx context.Context, h *jxrHea
 						}
 						d0[i+k] = jxrFloat32BitsFast(v, mantissa, bias)
 					}
+					i += 4
 				}
 				for ; i < n; i++ {
 					sx := xBase + i
@@ -1119,9 +1131,15 @@ func (output *jxrRegionRowOutput) copyFloat32Fast(ctx context.Context, h *jxrHea
 					}
 					d0[i], d1[i], d2[i] = jxrFloat32BitsFast(r, mantissa, bias), jxrFloat32BitsFast(g, mantissa, bias), jxrFloat32BitsFast(b, mantissa, bias)
 				}
-				for ; i+4 <= n; i += 4 {
+				for i+4 <= n {
 					sx := xBase + i
 					idx := rowBase + (sx>>4)*vStride + (sx&12)<<2
+					if sx&7 == 0 && i+8 <= n {
+						if jxrPackFloat32PlanarRGB8(data[idx:], d0[i:i+8], d1[i:i+8], d2[i:i+8], &f32Params) {
+							i += 8
+							continue
+						}
+					}
 					s0, s1, s2 := data[idx:idx+4], data[idx+256:idx+260], data[idx+512:idx+516]
 					for k := range 4 {
 						v0, v1, v2 := int64(s0[k]), int64(s1[k]), int64(s2[k])
@@ -1140,6 +1158,7 @@ func (output *jxrRegionRowOutput) copyFloat32Fast(ctx context.Context, h *jxrHea
 						}
 						d0[i+k], d1[i+k], d2[i+k] = jxrFloat32BitsFast(r, mantissa, bias), jxrFloat32BitsFast(g, mantissa, bias), jxrFloat32BitsFast(b, mantissa, bias)
 					}
+					i += 4
 				}
 				for ; i < n; i++ {
 					sx := xBase + i
@@ -1163,7 +1182,8 @@ func (output *jxrRegionRowOutput) copyFloat32Fast(ctx context.Context, h *jxrHea
 			}
 			if alpha != nil {
 				da := pAlpha[dOff : dOff+n]
-				for i := range n {
+				i := 0
+				for ; i < n && (xBase+i)&7 != 0; i++ {
 					ax := xBase + i
 					v := int64(aData[aRowBase+(ax>>4)*aStride+(ax&12)<<2+(ax&3)])
 					if aScaled {
@@ -1173,6 +1193,236 @@ func (output *jxrRegionRowOutput) copyFloat32Fast(ctx context.Context, h *jxrHea
 						return true, fmt.Errorf("%w: JPEG XR 32-bit coefficient range", ErrInvalid)
 					}
 					da[i] = jxrFloat32BitsFast(v, aMantissa, aBias)
+				}
+				for i+8 <= n {
+					ax := xBase + i
+					aIdx := aRowBase + (ax>>4)*aStride + (ax&12)<<2
+					if jxrPackFloat32Gray8(aData[aIdx:], da[i:i+8], &f32AlphaParams) {
+						i += 8
+						continue
+					}
+					for k := range 8 {
+						ak := ax + k
+						v := int64(aData[aRowBase+(ak>>4)*aStride+(ak&12)<<2+(ak&3)])
+						if aScaled {
+							v = (v + 3) >> 3
+						}
+						if v == -1<<31 {
+							return true, fmt.Errorf("%w: JPEG XR 32-bit coefficient range", ErrInvalid)
+						}
+						da[i+k] = jxrFloat32BitsFast(v, aMantissa, aBias)
+					}
+					i += 8
+				}
+				for ; i < n; i++ {
+					ax := xBase + i
+					v := int64(aData[aRowBase+(ax>>4)*aStride+(ax&12)<<2+(ax&3)])
+					if aScaled {
+						v = (v + 3) >> 3
+					}
+					if v == -1<<31 {
+						return true, fmt.Errorf("%w: JPEG XR 32-bit coefficient range", ErrInvalid)
+					}
+					da[i] = jxrFloat32BitsFast(v, aMantissa, aBias)
+				}
+			}
+		}
+	}
+	return true, ctx.Err()
+}
+
+// copyFloat16Fast 在无旋转无子采样的半精度浮点路径上将重建行向量化写入目标平面values切片
+// 入参: ctx Context, h 当前样本窗口及行偏移, views 主平面样本, alpha 透明度视图, macroY 原块宏块行号
+// 返回: bool 是否已由半精度浮点快路径完成, error 数值范围或取消错误
+func (output *jxrRegionRowOutput) copyFloat16Fast(ctx context.Context, h *jxrHeader, views []jxrComponentView, alpha *jxrComponentView, macroY int) (bool, error) {
+	if output.transform != 0 || output.alphaOnly {
+		return false, nil
+	}
+	source := output.source
+	s := &source.primary
+	format := &source.container.format
+	if format.number != jxrHalf || h.depth != 4 || format.alpha != (alpha != nil) {
+		return false, nil
+	}
+	if !((h.color == 0 && s.primary.color == 0 && s.primary.channels == 1 && format.channels == 1) || (h.color == 7 && s.primary.color == 3 && s.primary.channels == 3 && format.channels == 3)) {
+		return false, nil
+	}
+	y0 := max(0, int(s.header.top)-macroY*16)
+	y1 := min(16, int(s.header.top)+int(s.header.height)-macroY*16)
+	if y0 >= y1 {
+		return true, ctx.Err()
+	}
+	rowW := int(s.header.width)
+	origin, region := output.origin, output.region
+	py0 := macroY*16 + y0 - int(s.header.top) + origin.Y
+	py1 := macroY*16 + y1 - int(s.header.top) + origin.Y
+	if origin.X < region.Min.X || origin.X+rowW > region.Max.X || py0 < region.Min.Y || py1 > region.Max.Y {
+		return false, nil
+	}
+	hLeft, hTop := int(h.left), int(h.top)
+	layout, ok := checkJXRUnsignedViews(views, s.primary.channels, hLeft, hTop+y0, rowW, y1-y0)
+	if !ok {
+		return false, nil
+	}
+	var aLayout jxrUnsignedViewLayout
+	var aScaled bool
+	if alpha != nil {
+		if s.alpha == nil || s.alpha.color != 0 || s.alpha.channels != 1 {
+			return false, nil
+		}
+		var aOK bool
+		aLayout, aOK = checkJXRUnsignedViews([]jxrComponentView{*alpha}, 1, hLeft, hTop+y0, rowW, y1-y0)
+		if !aOK {
+			return false, nil
+		}
+		aScaled = s.alpha.scaled
+	}
+	target := output.target
+	regionW, regionPixels := region.Dx(), region.Dx()*region.Dy()
+	needPlanes := format.channels
+	if alpha != nil {
+		needPlanes++
+	}
+	if len(target.planes) < needPlanes {
+		return false, nil
+	}
+	for i := range needPlanes {
+		if target.planes[i].words != nil || len(target.planes[i].values) < regionPixels {
+			return false, nil
+		}
+	}
+	p0 := target.planes[0].values
+	var p1, p2, pAlpha []uint16
+	if format.channels == 3 {
+		p1, p2 = target.planes[1].values, target.planes[2].values
+	}
+	if alpha != nil {
+		pAlpha = target.planes[len(target.planes)-1].values
+	}
+	data, vStride, vCols, vOffset := layout.data, layout.stride, layout.cols, layout.offset
+	aData, aStride, aCols, aOffset := aLayout.data, aLayout.stride, aLayout.cols, aLayout.offset
+	scaled := s.primary.scaled
+	xOff := origin.X - region.Min.X
+	for y := y0; y < y1; y++ {
+		if err := ctx.Err(); err != nil {
+			return true, err
+		}
+		sy := y + hTop
+		py := macroY*16 + y - int(s.header.top) + origin.Y
+		dstBase := (py-region.Min.Y)*regionW + xOff
+		rowBase := (sy>>4)*vCols*vStride + vOffset + (sy&12)<<4 + (sy&3)<<2
+		aRowBase := 0
+		if alpha != nil {
+			aRowBase = (sy>>4)*aCols*aStride + aOffset + (sy&12)<<4 + (sy&3)<<2
+		}
+		for start := 0; start < rowW; start += 1024 {
+			if start > 0 {
+				if err := ctx.Err(); err != nil {
+					return true, err
+				}
+			}
+			n := min(1024, rowW-start)
+			dOff := dstBase + start
+			xBase := hLeft + start
+			if h.color == 0 {
+				d0 := p0[dOff : dOff+n]
+				i := 0
+				for ; i < n && (xBase+i)&7 != 0; i++ {
+					sx := xBase + i
+					d0[i] = jxrFloat16AssembleInt32(data[rowBase+(sx>>4)*vStride+(sx&12)<<2+(sx&3)], scaled)
+				}
+				for i+8 <= n {
+					sx := xBase + i
+					idx := rowBase + (sx>>4)*vStride + (sx&12)<<2
+					if jxrPackFloat16Gray8(data[idx:], d0[i:i+8], scaled) {
+						i += 8
+						continue
+					}
+					for k := range 8 {
+						sk := sx + k
+						d0[i+k] = jxrFloat16AssembleInt32(data[rowBase+(sk>>4)*vStride+(sk&12)<<2+(sk&3)], scaled)
+					}
+					i += 8
+				}
+				for ; i < n; i++ {
+					sx := xBase + i
+					d0[i] = jxrFloat16AssembleInt32(data[rowBase+(sx>>4)*vStride+(sx&12)<<2+(sx&3)], scaled)
+				}
+			} else {
+				d0, d1, d2 := p0[dOff:dOff+n], p1[dOff:dOff+n], p2[dOff:dOff+n]
+				i := 0
+				for ; i < n && (xBase+i)&7 != 0; i++ {
+					sx := xBase + i
+					idx := rowBase + (sx>>4)*vStride + (sx&12)<<2 + (sx & 3)
+					v0, v1, v2 := int64(data[idx]), int64(data[idx+256]), int64(data[idx+512])
+					t := -v1
+					g := v0 - (t >> 1)
+					r := t + g - ((v2 + 1) >> 1)
+					b := v2 + r
+					if ((uint64(t)+jxrInt32Bias)|(uint64(g)+jxrInt32Bias)|(uint64(r)+jxrInt32Bias)|(uint64(b)+jxrInt32Bias))>>32 != 0 {
+						return true, fmt.Errorf("%w: JPEG XR 32-bit coefficient range", ErrInvalid)
+					}
+					d0[i], d1[i], d2[i] = jxrFloat16AssembleInt32(int32(r), scaled), jxrFloat16AssembleInt32(int32(g), scaled), jxrFloat16AssembleInt32(int32(b), scaled)
+				}
+				for i+8 <= n {
+					sx := xBase + i
+					idx := rowBase + (sx>>4)*vStride + (sx&12)<<2
+					if jxrPackFloat16PlanarRGB8(data[idx:], d0[i:i+8], d1[i:i+8], d2[i:i+8], scaled) {
+						i += 8
+						continue
+					}
+					for k := range 8 {
+						sk := sx + k
+						kIdx := rowBase + (sk>>4)*vStride + (sk&12)<<2 + (sk & 3)
+						v0, v1, v2 := int64(data[kIdx]), int64(data[kIdx+256]), int64(data[kIdx+512])
+						t := -v1
+						g := v0 - (t >> 1)
+						r := t + g - ((v2 + 1) >> 1)
+						b := v2 + r
+						if ((uint64(t)+jxrInt32Bias)|(uint64(g)+jxrInt32Bias)|(uint64(r)+jxrInt32Bias)|(uint64(b)+jxrInt32Bias))>>32 != 0 {
+							return true, fmt.Errorf("%w: JPEG XR 32-bit coefficient range", ErrInvalid)
+						}
+						d0[i+k], d1[i+k], d2[i+k] = jxrFloat16AssembleInt32(int32(r), scaled), jxrFloat16AssembleInt32(int32(g), scaled), jxrFloat16AssembleInt32(int32(b), scaled)
+					}
+					i += 8
+				}
+				for ; i < n; i++ {
+					sx := xBase + i
+					idx := rowBase + (sx>>4)*vStride + (sx&12)<<2 + (sx & 3)
+					v0, v1, v2 := int64(data[idx]), int64(data[idx+256]), int64(data[idx+512])
+					t := -v1
+					g := v0 - (t >> 1)
+					r := t + g - ((v2 + 1) >> 1)
+					b := v2 + r
+					if ((uint64(t)+jxrInt32Bias)|(uint64(g)+jxrInt32Bias)|(uint64(r)+jxrInt32Bias)|(uint64(b)+jxrInt32Bias))>>32 != 0 {
+						return true, fmt.Errorf("%w: JPEG XR 32-bit coefficient range", ErrInvalid)
+					}
+					d0[i], d1[i], d2[i] = jxrFloat16AssembleInt32(int32(r), scaled), jxrFloat16AssembleInt32(int32(g), scaled), jxrFloat16AssembleInt32(int32(b), scaled)
+				}
+			}
+			if alpha != nil {
+				da := pAlpha[dOff : dOff+n]
+				i := 0
+				for ; i < n && (xBase+i)&7 != 0; i++ {
+					ax := xBase + i
+					da[i] = jxrFloat16AssembleInt32(aData[aRowBase+(ax>>4)*aStride+(ax&12)<<2+(ax&3)], aScaled)
+				}
+				for i+8 <= n {
+					ax := xBase + i
+					aIdx := aRowBase + (ax>>4)*aStride + (ax&12)<<2
+					if jxrPackFloat16Gray8(aData[aIdx:], da[i:i+8], aScaled) {
+						i += 8
+						continue
+					}
+					for k := range 8 {
+						ak := ax + k
+						da[i+k] = jxrFloat16AssembleInt32(aData[aRowBase+(ak>>4)*aStride+(ak&12)<<2+(ak&3)], aScaled)
+					}
+					i += 8
+				}
+				for ; i < n; i++ {
+					ax := xBase + i
+					da[i] = jxrFloat16AssembleInt32(aData[aRowBase+(ax>>4)*aStride+(ax&12)<<2+(ax&3)], aScaled)
 				}
 			}
 		}

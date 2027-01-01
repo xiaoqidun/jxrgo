@@ -1,4 +1,4 @@
-// Copyright 2026 肖其顿 (XIAO QI DUN)
+// Copyright 2026-2027 肖其顿 (XIAO QI DUN)
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -704,7 +704,19 @@ func (c *jxrCoefficients) inverseSecondRangeInto(ctx context.Context, h *jxrHead
 		low := c.lowMacro(at)
 		srcHigh := c.high[at*highStride : (at+1)*highStride]
 		outHigh := dstHigh[at*highStride : (at+1)*highStride]
-		for i := range channels {
+		for i := 0; i < channels; i++ {
+			if i == 1 && color == 1 && channels >= 3 {
+				if !jxrInverse4Batch4x2Int32(outHigh[256:320], srcHigh[256:320], low[16:20], outHigh[512:576], srcHigh[512:576], low[32:36], longWord) {
+					if err := jxrInverseSecondBlocksFallback(outHigh[256:], srcHigh[256:], low[16:], 4, longWord); err != nil {
+						return err
+					}
+					if err := jxrInverseSecondBlocksFallback(outHigh[512:], srcHigh[512:], low[32:], 4, longWord); err != nil {
+						return err
+					}
+				}
+				i++
+				continue
+			}
 			blocks := 16
 			if i != 0 && color == 1 {
 				blocks = 4

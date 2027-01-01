@@ -1,4 +1,4 @@
-// Copyright 2026 肖其顿 (XIAO QI DUN)
+// Copyright 2026-2027 肖其顿 (XIAO QI DUN)
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -554,9 +554,13 @@ func (e *RowEncoder) closeWithOp(ctx context.Context, op string) error {
 func (m *jxrMemWriteSeeker) availableLimit() uint64 {
 	limit := m.maxMemory
 	if m.budget != nil {
+		used := m.budget.used
+		if m.budget.shared != nil {
+			used = m.budget.shared.used.Load()
+		}
 		free := uint64(0)
-		if m.budget.limit > m.budget.used {
-			free = m.budget.limit - m.budget.used
+		if m.budget.limit > used {
+			free = m.budget.limit - used
 		}
 		limit = min(limit, jxrSaturatedAdd(uint64(cap(m.data)), free))
 	}
@@ -594,10 +598,19 @@ func (m *jxrMemWriteSeeker) Write(p []byte) (int, error) {
 		}
 		target = min(target, limit, m.maxBytes, maxInt)
 		oldCap := uint64(cap(m.data))
+		if m.budget != nil && m.budget.shared != nil {
+			reqDelta := end - oldCap
+			desDelta := target - oldCap
+			grant, ok := m.budget.shared.tryAcquire(reqDelta, desDelta)
+			if !ok {
+				return 0, &LimitError{Resource: "max memory bytes", Limit: m.budget.shared.limit, Required: jxrSaturatedAdd(oldCap, reqDelta), Detail: "sequential row output stage memory"}
+			}
+			target = oldCap + grant
+		}
 		grown := make([]byte, len(m.data), int(target))
 		copy(grown, m.data)
 		m.data = grown
-		if m.budget != nil {
+		if m.budget != nil && m.budget.shared == nil {
 			m.budget.used += uint64(cap(m.data)) - oldCap
 		}
 	}
@@ -987,7 +1000,8 @@ func (e *RowEncoder) initStreamState(ctx context.Context, codedInfo Info, source
 	} else {
 		freePacket = 0
 	}
-	slots := jxrTileCoderSlots(options.workers, rowTiles, streamPlan.tileMax, freePacket)
+	tilePacketBound := min(ps.maximum-ps.total, jxrSaturatedAdd(streamPlan.largest.rawWork, jxrSaturatedAdd(streamPlan.largest.rawWork/2, 8192)))
+	slots := jxrTileCoderSlots(options.workers, rowTiles, streamPlan.tileMax, tilePacketBound, freePacket, e.memStage != nil)
 	if slots > 1 {
 		ps.budget.limit -= uint64(slots-1) * streamPlan.tileMax
 		e.sharedBudget.limit = ps.budget.limit

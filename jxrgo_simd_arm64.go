@@ -1,4 +1,4 @@
-// Copyright 2026 肖其顿 (XIAO QI DUN)
+// Copyright 2026-2027 肖其顿 (XIAO QI DUN)
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -236,6 +236,188 @@ func jxrEvalCLUT3DRowNEON(p *jxrCLUTRowParams)
 //
 //go:noescape
 func jxrEvalCLUT4DRowNEON(p *jxrCLUTRowParams)
+
+// jxrPackFloat32Gray4NEON 使用ARM64 NEON指令将四像素常规灰度样本组装为单精度浮点位模式
+// 入参: src 源四像素首元素指针, dst 目标四元素浮点位指针, p 只读位域常量表指针
+// 返回: bool 全部四像素命中常规路径并完成写出时为真
+//
+//go:noescape
+func jxrPackFloat32Gray4NEON(src *int32, dst *uint32, p *jxrFloat32PackParams) bool
+
+// jxrPackFloat32GrayA4NEON 使用ARM64 NEON指令将四像素灰度与透明度单趟交织组装为单精度浮点位模式
+// 入参: src 主平面源指针, alpha 透明度源指针, dst 目标八元素交织指针, p 只读位域常量表指针
+// 返回: bool 全部四像素命中常规路径并完成写出时为真
+//
+//go:noescape
+func jxrPackFloat32GrayA4NEON(src, alpha *int32, dst *uint32, p *jxrFloat32PackParams) bool
+
+// jxrPackFloat32RGB4NEON 使用ARM64 NEON指令将四像素YCoCg逆变换并交织组装为RGB单精度浮点位模式
+// 入参: s0, s1, s2 三分量源指针, dst 目标十二元素交织指针, p 只读位域常量表指针
+// 返回: bool 全部四像素命中常规路径并完成写出时为真
+//
+//go:noescape
+func jxrPackFloat32RGB4NEON(s0, s1, s2 *int32, dst *uint32, p *jxrFloat32PackParams) bool
+
+// jxrPackFloat32RGBA4NEON 使用ARM64 NEON指令将四像素YCoCg与透明度单趟交织组装为RGBA单精度浮点位模式
+// 入参: s0, s1, s2, a 四分量源指针, dst 目标十六元素交织指针, p 只读位域常量表指针
+// 返回: bool 全部四像素命中常规路径并完成写出时为真
+//
+//go:noescape
+func jxrPackFloat32RGBA4NEON(s0, s1, s2, a *int32, dst *uint32, p *jxrFloat32PackParams) bool
+
+// jxrPackFloat32PlanarRGB4NEON 使用ARM64 NEON指令将四像素YCoCg逆变换并分平面组装为RGB单精度浮点位模式
+// 入参: s0, s1, s2 三分量源指针, d0, d1, d2 三个目标四元素浮点位指针, p 只读位域常量表指针
+// 返回: bool 全部四像素命中常规路径并完成写出时为真
+//
+//go:noescape
+func jxrPackFloat32PlanarRGB4NEON(s0, s1, s2 *int32, d0, d1, d2 *uint32, p *jxrFloat32PackParams) bool
+
+// jxrDisplayFloat32ToWord8NEON 使用ARM64 NEON指令将八个常规开区间单精度浮点位模式向量化查表转为十六位显示值
+// 入参: bits 八元素单精度浮点位指针, dst 目标八元素十六位显示指针, lut 线性转sRGB十六位查找表首元素指针, linear 非零时执行线性到sRGB转换
+// 返回: bool 全部八像素均处于常规非模糊区间并完成写出时为真
+//
+//go:noescape
+func jxrDisplayFloat32ToWord8NEON(bits *uint32, dst *uint16, lut *float64, linear uint32) bool
+
+// jxrPackFloat16Gray4NEON 使用ARM64 NEON指令将四像素灰度样本组装为半精度浮点位模式
+// 入参: src 源四像素指针, dst 目标四元素十六位指针, scaled 非零时执行缩放
+// 返回: bool 完成写出时为真
+//
+//go:noescape
+func jxrPackFloat16Gray4NEON(src *int32, dst *uint16, scaled uint32) bool
+
+// jxrPackFloat16GrayA4NEON 使用ARM64 NEON指令将四像素灰度与透明度单趟交织组装为半精度浮点位模式
+// 入参: src 主平面源指针, alpha 透明度源指针, dst 目标八元素交织指针, scaled 主缩放标志, aScaled 透明缩放标志
+// 返回: bool 完成写出时为真
+//
+//go:noescape
+func jxrPackFloat16GrayA4NEON(src, alpha *int32, dst *uint16, scaled, aScaled uint32) bool
+
+// jxrPackFloat16RGB4NEON 使用ARM64 NEON指令将四像素YCoCg逆变换并交织组装为RGB半精度浮点位模式
+// 入参: s0, s1, s2 三分量源指针, dst 目标十二元素交织指针, scaled 非零时执行缩放
+// 返回: bool 全部四像素无溢出并完成写出时为真
+//
+//go:noescape
+func jxrPackFloat16RGB4NEON(s0, s1, s2 *int32, dst *uint16, scaled uint32) bool
+
+// jxrPackFloat16RGBA4NEON 使用ARM64 NEON指令将四像素YCoCg与透明度单趟交织组装为RGBA半精度浮点位模式
+// 入参: s0, s1, s2, a 四分量源指针, dst 目标十六元素交织指针, scaled 主缩放标志, aScaled 透明缩放标志
+// 返回: bool 全部四像素无溢出并完成写出时为真
+//
+//go:noescape
+func jxrPackFloat16RGBA4NEON(s0, s1, s2, a *int32, dst *uint16, scaled, aScaled uint32) bool
+
+// jxrPackFloat16PlanarRGB4NEON 使用ARM64 NEON指令将四像素YCoCg逆变换并分平面组装为RGB半精度浮点位模式
+// 入参: s0, s1, s2 三分量源指针, d0, d1, d2 三个目标四元素十六位指针, scaled 非零时执行缩放
+// 返回: bool 全部四像素无溢出并完成写出时为真
+//
+//go:noescape
+func jxrPackFloat16PlanarRGB4NEON(s0, s1, s2 *int32, d0, d1, d2 *uint16, scaled uint32) bool
+
+// jxrPackGrayAInterleaved4NEON 使用ARM64 NEON指令将四像素灰度与透明度单趟交织打包为十六位无符号切片
+// 入参: src 主平面指针, alpha 透明度指针, dst 目标八元素指针, offRound 主偏置舍入, aOffRound 透明偏置舍入, high 主上限, aHigh 透明上限, scale 主移位, aScale 透明移位
+// 返回: bool 全部输入处于安全范围内并完成写出时为真
+//
+//go:noescape
+func jxrPackGrayAInterleaved4NEON(src, alpha *int32, dst *uint16, offRound, aOffRound, high, aHigh int32, scale, aScale uint32) bool
+
+// jxrPackRGBInterleaved4NEON 使用ARM64 NEON指令将四像素YCoCg逆变换并交织打包为RGB十六位无符号切片
+// 入参: s0, s1, s2 三分量源指针, dst 目标十二元素指针, offRound 偏置舍入, high 裁剪上限, scale 右移位数
+// 返回: bool 全部输入处于安全范围内并完成写出时为真
+//
+//go:noescape
+func jxrPackRGBInterleaved4NEON(s0, s1, s2 *int32, dst *uint16, offRound, high int32, scale uint32) bool
+
+// jxrPackRGBAInterleaved4NEON 使用ARM64 NEON指令将四像素YCoCg与透明度单趟交织打包为RGBA十六位无符号切片
+// 入参: s0, s1, s2, a 四分量源指针, dst 目标十六元素指针, offRound 主偏置舍入, aOffRound 透明偏置舍入, high 主上限, aHigh 透明上限, scale 主移位, aScale 透明移位
+// 返回: bool 全部输入处于安全范围内并完成写出时为真
+//
+//go:noescape
+func jxrPackRGBAInterleaved4NEON(s0, s1, s2, a *int32, dst *uint16, offRound, aOffRound, high, aHigh int32, scale, aScale uint32) bool
+
+// jxrPackCMYKInterleaved4NEON 使用ARM64 NEON指令将四像素YUVK逆变换并交织打包为CMYK十六位无符号切片
+// 入参: s0, s1, s2, s3 四分量源指针, dst 目标十六元素指针, halfOff 半偏置, round 舍入量, high 裁剪上限, scale 右移位数
+// 返回: bool 全部输入处于安全范围内并完成写出时为真
+//
+//go:noescape
+func jxrPackCMYKInterleaved4NEON(s0, s1, s2, s3 *int32, dst *uint16, halfOff, round, high int32, scale uint32) bool
+
+// jxrPackCMYKDirectInterleaved4NEON 使用ARM64 NEON指令将四像素CMYKDirect重排并交织打包为十六位无符号切片
+// 入参: s0, s1, s2, s3 四分量源指针, dst 目标十六元素指针, offRound 偏置舍入, high 裁剪上限, scale 右移位数
+// 返回: bool 全部输入处于安全范围内并完成写出时为真
+//
+//go:noescape
+func jxrPackCMYKDirectInterleaved4NEON(s0, s1, s2, s3 *int32, dst *uint16, offRound, high int32, scale uint32) bool
+
+// jxrOverlap4V4Int32NEON 使用ARM64 NEON四路并发对左右四列垂直边缘执行安全检测与一维四点重叠后滤波
+// 入参: topL, botL 左两列上下微块指针, topR, botR 右两列上下微块指针, limit 安全上界偏移
+// 返回: bool 全部四列处于安全范围内并完成原地滤波时为真
+//
+//go:noescape
+func jxrOverlap4V4Int32NEON(topL, botL, topR, botR *int32, limit uint32) bool
+
+// jxrPrefilter4V4Int32NEON 使用ARM64 NEON四路并发对左右四列垂直边缘执行安全检测与一维四点重叠预滤波
+// 入参: topL, botL 左两列上下微块指针, topR, botR 右两列上下微块指针, limit 安全上界偏移
+// 返回: bool 全部四列处于安全范围内并完成原地滤波时为真
+//
+//go:noescape
+func jxrPrefilter4V4Int32NEON(topL, botL, topR, botR *int32, limit uint32) bool
+
+// jxrOverlap4H2RowInt32NEON 使用ARM64 NEON单次调用扫描双行水平边缘一维四点重叠后滤波条带
+// 入参: base 起始宏块行指针, strideBytes 宏块字节步长, startSub 起始子块号, blocksPerMB 每宏块子块数, count 总块数, limit 安全上界偏移
+// 返回: int 已完成的水平块数
+//
+//go:noescape
+func jxrOverlap4H2RowInt32NEON(base *int32, strideBytes, startSub, blocksPerMB, count int, limit uint32) int
+
+// jxrPrefilter4H2RowInt32NEON 使用ARM64 NEON单次调用扫描双行水平边缘一维四点重叠预滤波条带
+// 入参: base 起始宏块行指针, strideBytes 宏块字节步长, startSub 起始子块号, blocksPerMB 每宏块子块数, count 总块数, limit 安全上界偏移
+// 返回: int 已完成的水平块数
+//
+//go:noescape
+func jxrPrefilter4H2RowInt32NEON(base *int32, strideBytes, startSub, blocksPerMB, count int, limit uint32) int
+
+// jxrLoadGrayPlanar8NEON 使用ARM64 NEON指令批量装载多行八像素单平面无符号灰度样本
+// 入参: p 已校验边界的装载参数指针
+// 返回: bool 全部样本通过位宽校验并完成写出时为真
+//
+//go:noescape
+func jxrLoadGrayPlanar8NEON(p *jxrLoadUnsignedParams) bool
+
+// jxrLoadStrided8NEON 使用ARM64 NEON指令批量装载带通道步长的多行八像素无符号样本
+// 入参: p 已校验边界的装载参数指针
+// 返回: bool 全部样本通过位宽校验并完成写出时为真
+//
+//go:noescape
+func jxrLoadStrided8NEON(p *jxrLoadUnsignedParams) bool
+
+// jxrLoadRGBPlanar8NEON 使用ARM64 NEON指令批量装载多行八像素三平面RGB并执行正向YCoCg变换
+// 入参: p 已校验边界的装载参数指针
+// 返回: bool 全部样本通过位宽校验并完成写出时为真
+//
+//go:noescape
+func jxrLoadRGBPlanar8NEON(p *jxrLoadUnsignedParams) bool
+
+// jxrLoadRGBInterleaved8NEON 使用ARM64 NEON硬件VLD3/VLD4去交错装载多行八像素交织RGB或RGBA并执行正向YCoCg变换
+// 入参: p 已校验边界的装载参数指针
+// 返回: bool 全部样本通过位宽校验并完成写出时为真
+//
+//go:noescape
+func jxrLoadRGBInterleaved8NEON(p *jxrLoadUnsignedParams) bool
+
+// jxrLoadCMYKPlanar8NEON 使用ARM64 NEON指令批量装载多行八像素四平面CMYK并执行正向YUVK变换
+// 入参: p 已校验边界的装载参数指针
+// 返回: bool 全部样本通过位宽校验并完成写出时为真
+//
+//go:noescape
+func jxrLoadCMYKPlanar8NEON(p *jxrLoadUnsignedParams) bool
+
+// jxrLoadCMYKInterleaved8NEON 使用ARM64 NEON硬件VLD4去交错装载多行八像素交织CMYK并执行正向YUVK变换
+// 入参: p 已校验边界的装载参数指针
+// 返回: bool 全部样本通过位宽校验并完成写出时为真
+//
+//go:noescape
+func jxrLoadCMYKInterleaved8NEON(p *jxrLoadUnsignedParams) bool
 
 // jxrInverse4Int32 执行单个四乘四块的纯三十二位逆变换，使用ARM64 NEON路径
 // 入参: v 处于安全范围的十六个三十二位变换系数指针
@@ -826,4 +1008,424 @@ func jxrEvalCLUT4DRow(grid *jxrICCGrid, in0, in1, in2, in3, out0, out1, out2 []f
 		return
 	}
 	jxrEvalCLUT4DRowScalar(grid, in0, in1, in2, in3, out0, out1, out2, n)
+}
+
+// jxrPackFloat32Gray8 将八像素常规灰度样本组装为单精度浮点位模式，使用ARM64 NEON路径
+// 入参: src 首微块起始切片, dst 目标八元素浮点位切片, p 只读位域常量表
+// 返回: bool 全部八像素命中常规路径时为真
+func jxrPackFloat32Gray8(src []int32, dst []uint32, p *jxrFloat32PackParams) bool {
+	_ = src[19]
+	_ = dst[7]
+	return jxrPackFloat32Gray4NEON(&src[0], &dst[0], p) &&
+		jxrPackFloat32Gray4NEON(&src[16], &dst[4], p)
+}
+
+// jxrPackFloat32GrayA8 将八像素灰度与透明度单趟交织组装为单精度浮点位模式，使用ARM64 NEON路径
+// 入参: src 主平面首微块起始切片, alpha 透明度首微块起始切片, dst 目标十六元素交织切片, p 只读位域常量表
+// 返回: bool 全部八像素命中常规路径时为真
+func jxrPackFloat32GrayA8(src, alpha []int32, dst []uint32, p *jxrFloat32PackParams) bool {
+	_ = src[19]
+	_ = alpha[19]
+	_ = dst[15]
+	return jxrPackFloat32GrayA4NEON(&src[0], &alpha[0], &dst[0], p) &&
+		jxrPackFloat32GrayA4NEON(&src[16], &alpha[16], &dst[8], p)
+}
+
+// jxrPackFloat32RGB8 将八像素YCoCg逆变换并交织组装为RGB单精度浮点位模式，使用ARM64 NEON路径
+// 入参: src 首微块分量零起始切片, dst 目标二十四元素交织切片, p 只读位域常量表
+// 返回: bool 全部八像素命中常规路径时为真
+func jxrPackFloat32RGB8(src []int32, dst []uint32, p *jxrFloat32PackParams) bool {
+	_ = src[531]
+	_ = dst[23]
+	return jxrPackFloat32RGB4NEON(&src[0], &src[256], &src[512], &dst[0], p) &&
+		jxrPackFloat32RGB4NEON(&src[16], &src[272], &src[528], &dst[12], p)
+}
+
+// jxrPackFloat32RGBA8 将八像素YCoCg与透明度单趟交织组装为RGBA单精度浮点位模式，使用ARM64 NEON路径
+// 入参: src 主平面首微块分量零起始切片, alpha 透明度首微块起始切片, dst 目标三十二元素交织切片, p 只读位域常量表
+// 返回: bool 全部八像素命中常规路径时为真
+func jxrPackFloat32RGBA8(src, alpha []int32, dst []uint32, p *jxrFloat32PackParams) bool {
+	_ = src[531]
+	_ = alpha[19]
+	_ = dst[31]
+	return jxrPackFloat32RGBA4NEON(&src[0], &src[256], &src[512], &alpha[0], &dst[0], p) &&
+		jxrPackFloat32RGBA4NEON(&src[16], &src[272], &src[528], &alpha[16], &dst[16], p)
+}
+
+// jxrPackFloat32PlanarRGB8 将八像素YCoCg逆变换并分平面组装为RGB单精度浮点位模式，使用ARM64 NEON路径
+// 入参: src 首微块分量零起始切片, d0, d1, d2 三个目标八元素浮点位切片, p 只读位域常量表
+// 返回: bool 全部八像素命中常规路径时为真
+func jxrPackFloat32PlanarRGB8(src []int32, d0, d1, d2 []uint32, p *jxrFloat32PackParams) bool {
+	_ = src[531]
+	_ = d0[7]
+	_ = d1[7]
+	_ = d2[7]
+	return jxrPackFloat32PlanarRGB4NEON(&src[0], &src[256], &src[512], &d0[0], &d1[0], &d2[0], p) &&
+		jxrPackFloat32PlanarRGB4NEON(&src[16], &src[272], &src[528], &d0[4], &d1[4], &d2[4], p)
+}
+
+// jxrDisplayFloat32ToWord8 将八个单精度浮点位模式转换为十六位显示样本，优先分派至ARM64 NEON路径
+// 入参: bits 八元素单精度浮点位切片, dst 目标八元素十六位显示切片, linear 是否执行线性到sRGB转换
+// 返回: bool 全部八像素完成转换时为真
+func jxrDisplayFloat32ToWord8(bits []uint32, dst []uint16, linear bool) bool {
+	_ = bits[7]
+	_ = dst[7]
+	var lin uint32
+	if linear {
+		lin = 1
+	}
+	if jxrDisplayFloat32ToWord8NEON(&bits[0], &dst[0], &srgbLinearWordLUT[0], lin) {
+		return true
+	}
+	return jxrDisplayFloat32ToWord8Scalar(bits, dst, linear)
+}
+
+// jxrPackFloat16Gray8 将八像素灰度样本组装为半精度浮点位模式，使用ARM64 NEON路径
+// 入参: src 首微块起始切片, dst 目标八元素十六位切片, scaled 是否缩放
+// 返回: bool 完成写出时为真
+func jxrPackFloat16Gray8(src []int32, dst []uint16, scaled bool) bool {
+	_ = src[19]
+	_ = dst[7]
+	var sc uint32
+	if scaled {
+		sc = 1
+	}
+	return jxrPackFloat16Gray4NEON(&src[0], &dst[0], sc) &&
+		jxrPackFloat16Gray4NEON(&src[16], &dst[4], sc)
+}
+
+// jxrPackFloat16GrayA8 将八像素灰度与透明度单趟交织组装为半精度浮点位模式，使用ARM64 NEON路径
+// 入参: src 主平面首微块起始切片, alpha 透明度首微块起始切片, dst 目标十六元素交织切片, scaled 主平面是否缩放, aScaled 透明度是否缩放
+// 返回: bool 完成写出时为真
+func jxrPackFloat16GrayA8(src, alpha []int32, dst []uint16, scaled, aScaled bool) bool {
+	_ = src[19]
+	_ = alpha[19]
+	_ = dst[15]
+	var sc, asc uint32
+	if scaled {
+		sc = 1
+	}
+	if aScaled {
+		asc = 1
+	}
+	return jxrPackFloat16GrayA4NEON(&src[0], &alpha[0], &dst[0], sc, asc) &&
+		jxrPackFloat16GrayA4NEON(&src[16], &alpha[16], &dst[8], sc, asc)
+}
+
+// jxrPackFloat16RGB8 将八像素YCoCg逆变换并交织组装为RGB半精度浮点位模式，使用ARM64 NEON路径
+// 入参: src 首微块分量零起始切片, dst 目标二十四元素交织切片, scaled 是否缩放
+// 返回: bool 全部八像素无溢出并写出时为真
+func jxrPackFloat16RGB8(src []int32, dst []uint16, scaled bool) bool {
+	_ = src[531]
+	_ = dst[23]
+	var sc uint32
+	if scaled {
+		sc = 1
+	}
+	return jxrPackFloat16RGB4NEON(&src[0], &src[256], &src[512], &dst[0], sc) &&
+		jxrPackFloat16RGB4NEON(&src[16], &src[272], &src[528], &dst[12], sc)
+}
+
+// jxrPackFloat16RGBA8 将八像素YCoCg与透明度单趟交织组装为RGBA半精度浮点位模式，使用ARM64 NEON路径
+// 入参: src 主平面首微块分量零起始切片, alpha 透明度首微块起始切片, dst 目标三十二元素交织切片, scaled 主平面是否缩放, aScaled 透明度是否缩放
+// 返回: bool 全部八像素无溢出并写出时为真
+func jxrPackFloat16RGBA8(src, alpha []int32, dst []uint16, scaled, aScaled bool) bool {
+	_ = src[531]
+	_ = alpha[19]
+	_ = dst[31]
+	var sc, asc uint32
+	if scaled {
+		sc = 1
+	}
+	if aScaled {
+		asc = 1
+	}
+	return jxrPackFloat16RGBA4NEON(&src[0], &src[256], &src[512], &alpha[0], &dst[0], sc, asc) &&
+		jxrPackFloat16RGBA4NEON(&src[16], &src[272], &src[528], &alpha[16], &dst[16], sc, asc)
+}
+
+// jxrPackFloat16PlanarRGB8 将八像素YCoCg逆变换并分平面组装为RGB半精度浮点位模式，使用ARM64 NEON路径
+// 入参: src 首微块分量零起始切片, d0, d1, d2 三个目标八元素十六位切片, scaled 是否缩放
+// 返回: bool 全部八像素无溢出并写出时为真
+func jxrPackFloat16PlanarRGB8(src []int32, d0, d1, d2 []uint16, scaled bool) bool {
+	_ = src[531]
+	_ = d0[7]
+	_ = d1[7]
+	_ = d2[7]
+	var sc uint32
+	if scaled {
+		sc = 1
+	}
+	return jxrPackFloat16PlanarRGB4NEON(&src[0], &src[256], &src[512], &d0[0], &d1[0], &d2[0], sc) &&
+		jxrPackFloat16PlanarRGB4NEON(&src[16], &src[272], &src[528], &d0[4], &d1[4], &d2[4], sc)
+}
+
+// jxrPackGrayAInterleaved8 将八像素灰度与透明度单趟交织打包为十六位无符号切片，使用ARM64 NEON路径
+// 入参: src 主平面首微块起始切片, alpha 透明度首微块起始切片, dst 目标十六元素切片, offRound 主偏置舍入, aOffRound 透明偏置舍入, high 主上限, aHigh 透明上限, scale 主移位, aScale 透明移位
+// 返回: bool 全部输入处于安全范围内并完成写入时为真
+func jxrPackGrayAInterleaved8(src, alpha []int32, dst []uint16, offRound, aOffRound, high, aHigh int32, scale, aScale uint8) bool {
+	_ = src[19]
+	_ = alpha[19]
+	_ = dst[15]
+	return jxrPackGrayAInterleaved4NEON(&src[0], &alpha[0], &dst[0], offRound, aOffRound, high, aHigh, uint32(scale), uint32(aScale)) &&
+		jxrPackGrayAInterleaved4NEON(&src[16], &alpha[16], &dst[8], offRound, aOffRound, high, aHigh, uint32(scale), uint32(aScale))
+}
+
+// jxrPackRGBInterleaved8 将八像素YCoCg逆变换并交织打包为RGB十六位无符号切片，使用ARM64 NEON路径
+// 入参: src 首微块分量零起始切片, dst 目标二十四元素切片, offRound 偏置与舍入之和, high 裁剪上限, scale 右移位数
+// 返回: bool 全部输入处于安全范围内并完成写入时为真
+func jxrPackRGBInterleaved8(src []int32, dst []uint16, offRound, high int32, scale uint8) bool {
+	_ = src[531]
+	_ = dst[23]
+	return jxrPackRGBInterleaved4NEON(&src[0], &src[256], &src[512], &dst[0], offRound, high, uint32(scale)) &&
+		jxrPackRGBInterleaved4NEON(&src[16], &src[272], &src[528], &dst[12], offRound, high, uint32(scale))
+}
+
+// jxrPackRGBAInterleaved8 将八像素YCoCg与透明度单趟交织打包为RGBA十六位无符号切片，使用ARM64 NEON路径
+// 入参: src 主平面首微块分量零起始切片, alpha 透明度首微块起始切片, dst 目标三十二元素切片, offRound 主偏置舍入, aOffRound 透明偏置舍入, high 主上限, aHigh 透明上限, scale 主移位, aScale 透明移位
+// 返回: bool 全部输入处于安全范围内并完成写入时为真
+func jxrPackRGBAInterleaved8(src, alpha []int32, dst []uint16, offRound, aOffRound, high, aHigh int32, scale, aScale uint8) bool {
+	_ = src[531]
+	_ = alpha[19]
+	_ = dst[31]
+	return jxrPackRGBAInterleaved4NEON(&src[0], &src[256], &src[512], &alpha[0], &dst[0], offRound, aOffRound, high, aHigh, uint32(scale), uint32(aScale)) &&
+		jxrPackRGBAInterleaved4NEON(&src[16], &src[272], &src[528], &alpha[16], &dst[16], offRound, aOffRound, high, aHigh, uint32(scale), uint32(aScale))
+}
+
+// jxrPackCMYKInterleaved8 将八像素YUVK逆变换并交织打包为CMYK十六位无符号切片，使用ARM64 NEON路径
+// 入参: src 首微块分量零起始切片, dst 目标三十二元素切片, halfOff 半偏置, round 舍入量, high 裁剪上限, scale 右移位数
+// 返回: bool 全部输入处于安全范围内并完成写入时为真
+func jxrPackCMYKInterleaved8(src []int32, dst []uint16, halfOff, round, high int32, scale uint8) bool {
+	_ = src[787]
+	_ = dst[31]
+	return jxrPackCMYKInterleaved4NEON(&src[0], &src[256], &src[512], &src[768], &dst[0], halfOff, round, high, uint32(scale)) &&
+		jxrPackCMYKInterleaved4NEON(&src[16], &src[272], &src[528], &src[784], &dst[16], halfOff, round, high, uint32(scale))
+}
+
+// jxrPackCMYKDirectInterleaved8 将八像素CMYKDirect重排并交织打包为十六位无符号切片，使用ARM64 NEON路径
+// 入参: src 首微块分量零起始切片, dst 目标三十二元素切片, offRound 偏置与舍入之和, high 裁剪上限, scale 右移位数
+// 返回: bool 全部输入处于安全范围内并完成写入时为真
+func jxrPackCMYKDirectInterleaved8(src []int32, dst []uint16, offRound, high int32, scale uint8) bool {
+	_ = src[787]
+	_ = dst[31]
+	return jxrPackCMYKDirectInterleaved4NEON(&src[0], &src[256], &src[512], &src[768], &dst[0], offRound, high, uint32(scale)) &&
+		jxrPackCMYKDirectInterleaved4NEON(&src[16], &src[272], &src[528], &src[784], &dst[16], offRound, high, uint32(scale))
+}
+
+// jxrInverse4Batch4x2Int32 校验并合并执行两组各四个四乘四块的逆变换，使用两次满载四路NEON核
+// 入参: dst0, src0, dc0 第一组目标、源高通与低通切片, dst1, src1, dc1 第二组目标、源高通与低通切片, longWord 是否使用三十二位范围
+// 返回: bool 全部八块均处于安全范围内并完成写入时为真
+func jxrInverse4Batch4x2Int32(dst0, src0, dc0, dst1, src1, dc1 []int32, longWord bool) bool {
+	_ = dst0[63]
+	_ = src0[63]
+	_ = dc0[3]
+	_ = dst1[63]
+	_ = src1[63]
+	_ = dc1[3]
+	offset := jxrSafeLimitInt32(longWord)
+	var acc uint32
+	for b := range 4 {
+		s0, s1 := src0[b*16:b*16+16], src1[b*16:b*16+16]
+		acc |= (uint32(dc0[b]) + offset) | (uint32(s0[1]) + offset) | (uint32(s0[2]) + offset) | (uint32(s0[3]) + offset) |
+			(uint32(s0[4]) + offset) | (uint32(s0[5]) + offset) | (uint32(s0[6]) + offset) | (uint32(s0[7]) + offset) |
+			(uint32(s0[8]) + offset) | (uint32(s0[9]) + offset) | (uint32(s0[10]) + offset) | (uint32(s0[11]) + offset) |
+			(uint32(s0[12]) + offset) | (uint32(s0[13]) + offset) | (uint32(s0[14]) + offset) | (uint32(s0[15]) + offset) |
+			(uint32(dc1[b]) + offset) | (uint32(s1[1]) + offset) | (uint32(s1[2]) + offset) | (uint32(s1[3]) + offset) |
+			(uint32(s1[4]) + offset) | (uint32(s1[5]) + offset) | (uint32(s1[6]) + offset) | (uint32(s1[7]) + offset) |
+			(uint32(s1[8]) + offset) | (uint32(s1[9]) + offset) | (uint32(s1[10]) + offset) | (uint32(s1[11]) + offset) |
+			(uint32(s1[12]) + offset) | (uint32(s1[13]) + offset) | (uint32(s1[14]) + offset) | (uint32(s1[15]) + offset)
+	}
+	if acc >= offset<<1 {
+		return false
+	}
+	jxrInverse4Batch4Int32UncheckedNEON(&dst0[0], &src0[0], &dc0[0])
+	jxrInverse4Batch4Int32UncheckedNEON(&dst1[0], &src1[0], &dc1[0])
+	return true
+}
+
+// jxrForward4Batch4x2Int32 校验并合并执行两组各四个四乘四块的正变换，使用两次满载四路NEON核
+// 入参: dst0, src0, dc0 第一组目标、源样本与直流切片, dst1, src1, dc1 第二组目标、源样本与直流切片, longWord 是否使用三十二位范围
+// 返回: bool 全部八块均处于安全范围内并完成写入时为真
+func jxrForward4Batch4x2Int32(dst0, src0, dc0, dst1, src1, dc1 []int32, longWord bool) bool {
+	_ = dst0[63]
+	_ = src0[63]
+	_ = dst1[63]
+	_ = src1[63]
+	var dc0Ptr, dc1Ptr *int32
+	if dc0 != nil && dc1 != nil {
+		_ = dc0[3]
+		_ = dc1[3]
+		dc0Ptr, dc1Ptr = &dc0[0], &dc1[0]
+	}
+	offset := jxrSafeLimitInt32(longWord)
+	var acc uint32
+	for b := range 4 {
+		s0, s1 := src0[b*16:b*16+16], src1[b*16:b*16+16]
+		acc |= (uint32(s0[0]) + offset) | (uint32(s0[1]) + offset) | (uint32(s0[2]) + offset) | (uint32(s0[3]) + offset) |
+			(uint32(s0[4]) + offset) | (uint32(s0[5]) + offset) | (uint32(s0[6]) + offset) | (uint32(s0[7]) + offset) |
+			(uint32(s0[8]) + offset) | (uint32(s0[9]) + offset) | (uint32(s0[10]) + offset) | (uint32(s0[11]) + offset) |
+			(uint32(s0[12]) + offset) | (uint32(s0[13]) + offset) | (uint32(s0[14]) + offset) | (uint32(s0[15]) + offset) |
+			(uint32(s1[0]) + offset) | (uint32(s1[1]) + offset) | (uint32(s1[2]) + offset) | (uint32(s1[3]) + offset) |
+			(uint32(s1[4]) + offset) | (uint32(s1[5]) + offset) | (uint32(s1[6]) + offset) | (uint32(s1[7]) + offset) |
+			(uint32(s1[8]) + offset) | (uint32(s1[9]) + offset) | (uint32(s1[10]) + offset) | (uint32(s1[11]) + offset) |
+			(uint32(s1[12]) + offset) | (uint32(s1[13]) + offset) | (uint32(s1[14]) + offset) | (uint32(s1[15]) + offset)
+	}
+	if acc >= offset<<1 {
+		return false
+	}
+	jxrForward4Batch4Int32UncheckedNEON(&dst0[0], &src0[0], dc0Ptr)
+	jxrForward4Batch4Int32UncheckedNEON(&dst1[0], &src1[0], dc1Ptr)
+	return true
+}
+
+// jxrOverlap4V4Int32 对左右四列垂直边缘执行安全检测与一维四点重叠后滤波，使用ARM64 NEON路径
+// 入参: topL, botL 左两列上下微块切片, topR, botR 右两列上下微块切片, longWord 是否使用三十二位范围
+// 返回: bool 全部四列处于安全范围内并完成原地滤波时为真
+func jxrOverlap4V4Int32(topL, botL, topR, botR []int32, longWord bool) bool {
+	_ = topL[5]
+	_ = botL[5]
+	_ = topR[5]
+	_ = botR[5]
+	return jxrOverlap4V4Int32NEON(&topL[0], &botL[0], &topR[0], &botR[0], jxrSafeLimitInt32(longWord))
+}
+
+// jxrPrefilter4V4Int32 对左右四列垂直边缘执行安全检测与一维四点重叠预滤波，使用ARM64 NEON路径
+// 入参: topL, botL 左两列上下微块切片, topR, botR 右两列上下微块切片, longWord 是否使用三十二位范围
+// 返回: bool 全部四列处于安全范围内并完成原地滤波时为真
+func jxrPrefilter4V4Int32(topL, botL, topR, botR []int32, longWord bool) bool {
+	_ = topL[5]
+	_ = botL[5]
+	_ = topR[5]
+	_ = botR[5]
+	return jxrPrefilter4V4Int32NEON(&topL[0], &botL[0], &topR[0], &botR[0], jxrSafeLimitInt32(longWord))
+}
+
+// jxrOverlap4H2RowInt32 校验首末边界后扫描双行水平边缘一维四点重叠后滤波条带，使用ARM64 NEON路径
+// 入参: base 起始宏块行基址切片, stride 宏块步长, startSub 起始子块号, blocksPerMB 每宏块子块数, count 总块数, longWord 是否使用三十二位范围
+// 返回: int 已完成的水平块数
+func jxrOverlap4H2RowInt32(base []int32, stride, startSub, blocksPerMB, count int, longWord bool) int {
+	if count <= 0 {
+		return 0
+	}
+	endPos := startSub + count - 1
+	lastMB := endPos / blocksPerMB
+	lastSub := endPos % blocksPerMB
+	lastOff0 := lastMB*stride + lastSub*16 + 2
+	lastOff1 := lastOff0 + 14
+	if lastSub+1 == blocksPerMB {
+		lastOff1 = (lastMB + 1) * stride
+	}
+	_ = base[max(lastOff0, lastOff1)+5]
+	return jxrOverlap4H2RowInt32NEON(&base[0], stride*4, startSub, blocksPerMB, count, jxrSafeLimitInt32(longWord))
+}
+
+// jxrPrefilter4H2RowInt32 校验首末边界后扫描双行水平边缘一维四点重叠预滤波条带，使用ARM64 NEON路径
+// 入参: base 起始宏块行基址切片, stride 宏块步长, startSub 起始子块号, blocksPerMB 每宏块子块数, count 总块数, longWord 是否使用三十二位范围
+// 返回: int 已完成的水平块数
+func jxrPrefilter4H2RowInt32(base []int32, stride, startSub, blocksPerMB, count int, longWord bool) int {
+	if count <= 0 {
+		return 0
+	}
+	endPos := startSub + count - 1
+	lastMB := endPos / blocksPerMB
+	lastSub := endPos % blocksPerMB
+	lastOff0 := lastMB*stride + lastSub*16 + 2
+	lastOff1 := lastOff0 + 14
+	if lastSub+1 == blocksPerMB {
+		lastOff1 = (lastMB + 1) * stride
+	}
+	_ = base[max(lastOff0, lastOff1)+5]
+	return jxrPrefilter4H2RowInt32NEON(&base[0], stride*4, startSub, blocksPerMB, count, jxrSafeLimitInt32(longWord))
+}
+
+// jxrLoadGrayPlanar8 批量装载多行八像素单平面无符号灰度样本至微块布局，使用ARM64 NEON路径
+// 入参: src 源首行切片, dst 目标微块切片, rows 行数, rowStride 源行元素步长, mask8 位宽超界掩码, scale 左移位数, biasScaled 缩放偏置
+// 返回: bool 全部样本通过位宽校验并写出时为真
+func jxrLoadGrayPlanar8(src []uint16, dst []int32, rows, rowStride int, mask8 uint16, scale uint8, biasScaled int32) bool {
+	if rows <= 0 {
+		return true
+	}
+	_ = src[(rows-1)*rowStride+7]
+	_ = dst[(rows-1)*4+19]
+	p := jxrLoadUnsignedParams{s0: &src[0], dst: &dst[0], rowStrideBytes: int64(rowStride) * 2, rows: int64(rows), mask8: uint32(mask8), scale: uint32(scale), biasScaled: biasScaled}
+	return jxrLoadGrayPlanar8NEON(&p)
+}
+
+// jxrLoadStrided8 批量装载带通道步长的多行八像素无符号样本至微块布局，使用ARM64 NEON路径
+// 入参: src 源首行偏移切片, dst 目标微块切片, stride 源像素步长, rows 行数, rowStride 源行元素步长, mask8 位宽超界掩码, scale 左移位数, biasScaled 缩放偏置
+// 返回: bool 全部样本通过位宽校验并写出时为真
+func jxrLoadStrided8(src []uint16, dst []int32, stride, rows, rowStride int, mask8 uint16, scale uint8, biasScaled int32) bool {
+	if rows <= 0 {
+		return true
+	}
+	_ = src[(rows-1)*rowStride+7*stride]
+	_ = dst[(rows-1)*4+19]
+	if stride == 2 || stride == 3 || stride == 4 {
+		p := jxrLoadUnsignedParams{s0: &src[0], dst: &dst[0], rowStrideBytes: int64(rowStride) * 2, rows: int64(rows), stride: uint32(stride), mask8: uint32(mask8), scale: uint32(scale), biasScaled: biasScaled}
+		return jxrLoadStrided8NEON(&p)
+	}
+	return jxrLoadStrided8Scalar(src, dst, stride, rows, rowStride, mask8, scale, biasScaled)
+}
+
+// jxrLoadRGBPlanar8 批量装载多行八像素三平面RGB并执行正向YCoCg变换，使用ARM64 NEON路径
+// 入参: r0, g0, b0 三个平面首行切片, dst 目标微块分量零切片, rows 行数, rowStride 源行元素步长, mask8 位宽超界掩码, scale 左移位数, biasScaled 缩放偏置
+// 返回: bool 全部样本通过位宽校验并写出时为真
+func jxrLoadRGBPlanar8(r0, g0, b0 []uint16, dst []int32, rows, rowStride int, mask8 uint16, scale uint8, biasScaled int32) bool {
+	if rows <= 0 {
+		return true
+	}
+	_ = r0[(rows-1)*rowStride+7]
+	_ = g0[(rows-1)*rowStride+7]
+	_ = b0[(rows-1)*rowStride+7]
+	_ = dst[(rows-1)*4+531]
+	p := jxrLoadUnsignedParams{s0: &r0[0], s1: &g0[0], s2: &b0[0], dst: &dst[0], rowStrideBytes: int64(rowStride) * 2, rows: int64(rows), mask8: uint32(mask8), scale: uint32(scale), biasScaled: biasScaled}
+	return jxrLoadRGBPlanar8NEON(&p)
+}
+
+// jxrLoadRGBInterleaved8 批量去交错装载多行八像素交织RGB或RGBA并执行正向YCoCg变换，使用ARM64 NEON路径
+// 入参: src 源首行切片, dst 目标微块分量零切片, stride 源像素步长, rows 行数, rowStride 源行元素步长, mask8 位宽超界掩码, scale 左移位数, biasScaled 缩放偏置
+// 返回: bool 全部样本通过位宽校验并写出时为真
+func jxrLoadRGBInterleaved8(src []uint16, dst []int32, stride, rows, rowStride int, mask8 uint16, scale uint8, biasScaled int32) bool {
+	if rows <= 0 {
+		return true
+	}
+	_ = src[(rows-1)*rowStride+7*stride+2]
+	_ = dst[(rows-1)*4+531]
+	if stride == 3 || stride == 4 {
+		if stride == 4 {
+			_ = src[(rows-1)*rowStride+31]
+		}
+		p := jxrLoadUnsignedParams{s0: &src[0], dst: &dst[0], rowStrideBytes: int64(rowStride) * 2, rows: int64(rows), stride: uint32(stride), mask8: uint32(mask8), scale: uint32(scale), biasScaled: biasScaled}
+		return jxrLoadRGBInterleaved8NEON(&p)
+	}
+	return jxrLoadRGBInterleaved8Scalar(src, dst, stride, rows, rowStride, mask8, scale, biasScaled)
+}
+
+// jxrLoadCMYKPlanar8 批量装载多行八像素四平面CMYK并执行正向YUVK变换，使用ARM64 NEON路径
+// 入参: c0, m0, y0, k0 四个平面首行切片, dst 目标微块分量零切片, rows 行数, rowStride 源行元素步长, mask8 位宽超界掩码, scale 左移位数, halfBiasScaled 半缩放偏置
+// 返回: bool 全部样本通过位宽校验并写出时为真
+func jxrLoadCMYKPlanar8(c0, m0, y0, k0 []uint16, dst []int32, rows, rowStride int, mask8 uint16, scale uint8, halfBiasScaled int32) bool {
+	if rows <= 0 {
+		return true
+	}
+	_ = c0[(rows-1)*rowStride+7]
+	_ = m0[(rows-1)*rowStride+7]
+	_ = y0[(rows-1)*rowStride+7]
+	_ = k0[(rows-1)*rowStride+7]
+	_ = dst[(rows-1)*4+787]
+	p := jxrLoadUnsignedParams{s0: &c0[0], s1: &m0[0], s2: &y0[0], s3: &k0[0], dst: &dst[0], rowStrideBytes: int64(rowStride) * 2, rows: int64(rows), mask8: uint32(mask8), scale: uint32(scale), biasScaled: halfBiasScaled}
+	return jxrLoadCMYKPlanar8NEON(&p)
+}
+
+// jxrLoadCMYKInterleaved8 批量去交错装载多行八像素交织CMYK并执行正向YUVK变换，使用ARM64 NEON路径
+// 入参: src 源首行切片, dst 目标微块分量零切片, rows 行数, rowStride 源行元素步长, mask8 位宽超界掩码, scale 左移位数, halfBiasScaled 半缩放偏置
+// 返回: bool 全部样本通过位宽校验并写出时为真
+func jxrLoadCMYKInterleaved8(src []uint16, dst []int32, rows, rowStride int, mask8 uint16, scale uint8, halfBiasScaled int32) bool {
+	if rows <= 0 {
+		return true
+	}
+	_ = src[(rows-1)*rowStride+31]
+	_ = dst[(rows-1)*4+787]
+	p := jxrLoadUnsignedParams{s0: &src[0], dst: &dst[0], rowStrideBytes: int64(rowStride) * 2, rows: int64(rows), stride: 4, mask8: uint32(mask8), scale: uint32(scale), biasScaled: halfBiasScaled}
+	return jxrLoadCMYKInterleaved8NEON(&p)
 }

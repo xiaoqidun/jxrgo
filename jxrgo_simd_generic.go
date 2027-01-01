@@ -1,4 +1,4 @@
-// Copyright 2026 肖其顿 (XIAO QI DUN)
+// Copyright 2026-2027 肖其顿 (XIAO QI DUN)
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -270,4 +270,200 @@ func jxrEvalCLUT3DRow(grid *jxrICCGrid, in0, in1, in2, out0, out1, out2 []float6
 // 入参: grid 已校验四维整数网格指针, in0, in1, in2, in3 输入四通道切片, out0, out1, out2 输出三通道切片, n 像素数量
 func jxrEvalCLUT4DRow(grid *jxrICCGrid, in0, in1, in2, in3, out0, out1, out2 []float64, n int) {
 	jxrEvalCLUT4DRowScalar(grid, in0, in1, in2, in3, out0, out1, out2, n)
+}
+
+// jxrPackFloat32Gray8 在无SIMD回退平台将八像素常规灰度样本组装为单精度浮点位模式
+// 入参: src 首微块起始切片, dst 目标八元素浮点位切片, p 只读位域常量表
+// 返回: bool 全部八像素命中常规路径时为真
+func jxrPackFloat32Gray8(src []int32, dst []uint32, p *jxrFloat32PackParams) bool {
+	return jxrPackFloat32Gray8Scalar(src, dst, p)
+}
+
+// jxrPackFloat32GrayA8 在无SIMD回退平台将八像素灰度与透明度单趟交织组装为单精度浮点位模式
+// 入参: src 主平面首微块起始切片, alpha 透明度首微块起始切片, dst 目标十六元素交织切片, p 只读位域常量表
+// 返回: bool 全部八像素命中常规路径时为真
+func jxrPackFloat32GrayA8(src, alpha []int32, dst []uint32, p *jxrFloat32PackParams) bool {
+	return jxrPackFloat32GrayA8Scalar(src, alpha, dst, p)
+}
+
+// jxrPackFloat32RGB8 在无SIMD回退平台将八像素YCoCg逆变换并交织组装为RGB单精度浮点位模式
+// 入参: src 首微块分量零起始切片, dst 目标二十四元素交织切片, p 只读位域常量表
+// 返回: bool 全部八像素命中常规路径时为真
+func jxrPackFloat32RGB8(src []int32, dst []uint32, p *jxrFloat32PackParams) bool {
+	return jxrPackFloat32RGB8Scalar(src, dst, p)
+}
+
+// jxrPackFloat32RGBA8 在无SIMD回退平台将八像素YCoCg与透明度单趟交织组装为RGBA单精度浮点位模式
+// 入参: src 主平面首微块分量零起始切片, alpha 透明度首微块起始切片, dst 目标三十二元素交织切片, p 只读位域常量表
+// 返回: bool 全部八像素命中常规路径时为真
+func jxrPackFloat32RGBA8(src, alpha []int32, dst []uint32, p *jxrFloat32PackParams) bool {
+	return jxrPackFloat32RGBA8Scalar(src, alpha, dst, p)
+}
+
+// jxrPackFloat32PlanarRGB8 在无SIMD回退平台将八像素YCoCg逆变换并分平面组装为RGB单精度浮点位模式
+// 入参: src 首微块分量零起始切片, d0, d1, d2 三个目标八元素浮点位切片, p 只读位域常量表
+// 返回: bool 全部八像素命中常规路径时为真
+func jxrPackFloat32PlanarRGB8(src []int32, d0, d1, d2 []uint32, p *jxrFloat32PackParams) bool {
+	return jxrPackFloat32PlanarRGB8Scalar(src, d0, d1, d2, p)
+}
+
+// jxrDisplayFloat32ToWord8 在无SIMD回退平台将八个单精度浮点位模式转换为十六位显示样本
+// 入参: bits 八元素单精度浮点位切片, dst 目标八元素十六位显示切片, linear 是否执行线性到sRGB转换
+// 返回: bool 完成转换时为真
+func jxrDisplayFloat32ToWord8(bits []uint32, dst []uint16, linear bool) bool {
+	return jxrDisplayFloat32ToWord8Scalar(bits, dst, linear)
+}
+
+// jxrPackFloat16Gray8 在无SIMD回退平台将八像素灰度样本组装为半精度浮点位模式
+// 入参: src 首微块起始切片, dst 目标八元素十六位切片, scaled 是否缩放
+// 返回: bool 完成写出时为真
+func jxrPackFloat16Gray8(src []int32, dst []uint16, scaled bool) bool {
+	return jxrPackFloat16Gray8Scalar(src, dst, scaled)
+}
+
+// jxrPackFloat16GrayA8 在无SIMD回退平台将八像素灰度与透明度单趟交织组装为半精度浮点位模式
+// 入参: src 主平面首微块起始切片, alpha 透明度首微块起始切片, dst 目标十六元素交织切片, scaled 主平面是否缩放, aScaled 透明度是否缩放
+// 返回: bool 完成写出时为真
+func jxrPackFloat16GrayA8(src, alpha []int32, dst []uint16, scaled, aScaled bool) bool {
+	return jxrPackFloat16GrayA8Scalar(src, alpha, dst, scaled, aScaled)
+}
+
+// jxrPackFloat16RGB8 在无SIMD回退平台将八像素YCoCg逆变换并交织组装为RGB半精度浮点位模式
+// 入参: src 首微块分量零起始切片, dst 目标二十四元素交织切片, scaled 是否缩放
+// 返回: bool 全部八像素无溢出并写出时为真
+func jxrPackFloat16RGB8(src []int32, dst []uint16, scaled bool) bool {
+	return jxrPackFloat16RGB8Scalar(src, dst, scaled)
+}
+
+// jxrPackFloat16RGBA8 在无SIMD回退平台将八像素YCoCg与透明度单趟交织组装为RGBA半精度浮点位模式
+// 入参: src 主平面首微块分量零起始切片, alpha 透明度首微块起始切片, dst 目标三十二元素交织切片, scaled 主平面是否缩放, aScaled 透明度是否缩放
+// 返回: bool 全部八像素无溢出并写出时为真
+func jxrPackFloat16RGBA8(src, alpha []int32, dst []uint16, scaled, aScaled bool) bool {
+	return jxrPackFloat16RGBA8Scalar(src, alpha, dst, scaled, aScaled)
+}
+
+// jxrPackFloat16PlanarRGB8 在无SIMD回退平台将八像素YCoCg逆变换并分平面组装为RGB半精度浮点位模式
+// 入参: src 首微块分量零起始切片, d0, d1, d2 三个目标八元素十六位切片, scaled 是否缩放
+// 返回: bool 全部八像素无溢出并写出时为真
+func jxrPackFloat16PlanarRGB8(src []int32, d0, d1, d2 []uint16, scaled bool) bool {
+	return jxrPackFloat16PlanarRGB8Scalar(src, d0, d1, d2, scaled)
+}
+
+// jxrPackGrayAInterleaved8 在无SIMD回退平台将八像素灰度与透明度单趟交织打包为十六位无符号切片
+// 入参: src 主平面首微块起始切片, alpha 透明度首微块起始切片, dst 目标十六元素切片, offRound 主偏置舍入, aOffRound 透明偏置舍入, high 主上限, aHigh 透明上限, scale 主移位, aScale 透明移位
+// 返回: bool 全部输入处于安全范围内并完成写入时为真
+func jxrPackGrayAInterleaved8(src, alpha []int32, dst []uint16, offRound, aOffRound, high, aHigh int32, scale, aScale uint8) bool {
+	return jxrPackGrayAInterleaved8Scalar(src, alpha, dst, offRound, aOffRound, high, aHigh, scale, aScale)
+}
+
+// jxrPackRGBInterleaved8 在无SIMD回退平台将八像素YCoCg逆变换并交织打包为RGB十六位无符号切片
+// 入参: src 首微块分量零起始切片, dst 目标二十四元素切片, offRound 偏置与舍入之和, high 裁剪上限, scale 右移位数
+// 返回: bool 全部输入处于安全范围内并完成写入时为真
+func jxrPackRGBInterleaved8(src []int32, dst []uint16, offRound, high int32, scale uint8) bool {
+	return jxrPackRGBInterleaved8Scalar(src, dst, offRound, high, scale)
+}
+
+// jxrPackRGBAInterleaved8 在无SIMD回退平台将八像素YCoCg与透明度单趟交织打包为RGBA十六位无符号切片
+// 入参: src 主平面首微块分量零起始切片, alpha 透明度首微块起始切片, dst 目标三十二元素切片, offRound 主偏置舍入, aOffRound 透明偏置舍入, high 主上限, aHigh 透明上限, scale 主移位, aScale 透明移位
+// 返回: bool 全部输入处于安全范围内并完成写入时为真
+func jxrPackRGBAInterleaved8(src, alpha []int32, dst []uint16, offRound, aOffRound, high, aHigh int32, scale, aScale uint8) bool {
+	return jxrPackRGBAInterleaved8Scalar(src, alpha, dst, offRound, aOffRound, high, aHigh, scale, aScale)
+}
+
+// jxrPackCMYKInterleaved8 在无SIMD回退平台将八像素YUVK逆变换并交织打包为CMYK十六位无符号切片
+// 入参: src 首微块分量零起始切片, dst 目标三十二元素切片, halfOff 半偏置, round 舍入量, high 裁剪上限, scale 右移位数
+// 返回: bool 全部输入处于安全范围内并完成写入时为真
+func jxrPackCMYKInterleaved8(src []int32, dst []uint16, halfOff, round, high int32, scale uint8) bool {
+	return jxrPackCMYKInterleaved8Scalar(src, dst, halfOff, round, high, scale)
+}
+
+// jxrPackCMYKDirectInterleaved8 在无SIMD回退平台将八像素CMYKDirect重排并交织打包为十六位无符号切片
+// 入参: src 首微块分量零起始切片, dst 目标三十二元素切片, offRound 偏置与舍入之和, high 裁剪上限, scale 右移位数
+// 返回: bool 全部输入处于安全范围内并完成写入时为真
+func jxrPackCMYKDirectInterleaved8(src []int32, dst []uint16, offRound, high int32, scale uint8) bool {
+	return jxrPackCMYKDirectInterleaved8Scalar(src, dst, offRound, high, scale)
+}
+
+// jxrInverse4Batch4x2Int32 在无SIMD回退平台校验并合并执行两组各四个四乘四块的逆变换
+// 入参: dst0, src0, dc0 第一组目标、源高通与低通切片, dst1, src1, dc1 第二组目标、源高通与低通切片, longWord 是否使用三十二位范围
+// 返回: bool 全部八块均处于安全范围内并完成写入时为真
+func jxrInverse4Batch4x2Int32(dst0, src0, dc0, dst1, src1, dc1 []int32, longWord bool) bool {
+	return jxrInverse4Batch4x2Scalar(dst0, src0, dc0, dst1, src1, dc1, longWord)
+}
+
+// jxrForward4Batch4x2Int32 在无SIMD回退平台校验并合并执行两组各四个四乘四块的正变换
+// 入参: dst0, src0, dc0 第一组目标、源样本与直流切片, dst1, src1, dc1 第二组目标、源样本与直流切片, longWord 是否使用三十二位范围
+// 返回: bool 全部八块均处于安全范围内并完成写入时为真
+func jxrForward4Batch4x2Int32(dst0, src0, dc0, dst1, src1, dc1 []int32, longWord bool) bool {
+	return jxrForward4Batch4x2Scalar(dst0, src0, dc0, dst1, src1, dc1, longWord)
+}
+
+// jxrOverlap4V4Int32 在无SIMD回退平台对左右四列垂直边缘执行安全检测与一维四点重叠后滤波
+// 入参: topL, botL 左两列上下微块切片, topR, botR 右两列上下微块切片, longWord 是否使用三十二位范围
+// 返回: bool 全部四列均在安全范围内并完成原地滤波时为真
+func jxrOverlap4V4Int32(topL, botL, topR, botR []int32, longWord bool) bool {
+	return jxrOverlap4V4Int32Scalar(topL, botL, topR, botR, longWord)
+}
+
+// jxrPrefilter4V4Int32 在无SIMD回退平台对左右四列垂直边缘执行安全检测与一维四点重叠预滤波
+// 入参: topL, botL 左两列上下微块切片, topR, botR 右两列上下微块切片, longWord 是否使用三十二位范围
+// 返回: bool 全部四列均在安全范围内并完成原地滤波时为真
+func jxrPrefilter4V4Int32(topL, botL, topR, botR []int32, longWord bool) bool {
+	return jxrPrefilter4V4Int32Scalar(topL, botL, topR, botR, longWord)
+}
+
+// jxrOverlap4H2RowInt32 在无SIMD回退平台扫描双行水平边缘一维四点重叠后滤波条带
+// 入参: base 起始宏块行基址切片, stride 宏块步长, startSub 起始子块号, blocksPerMB 每宏块子块数, count 总块数, longWord 是否使用三十二位范围
+// 返回: int 已完成的水平块数
+func jxrOverlap4H2RowInt32(base []int32, stride, startSub, blocksPerMB, count int, longWord bool) int {
+	return jxrOverlap4H2RowInt32Scalar(base, stride, startSub, blocksPerMB, count, longWord)
+}
+
+// jxrPrefilter4H2RowInt32 在无SIMD回退平台扫描双行水平边缘一维四点重叠预滤波条带
+// 入参: base 起始宏块行基址切片, stride 宏块步长, startSub 起始子块号, blocksPerMB 每宏块子块数, count 总块数, longWord 是否使用三十二位范围
+// 返回: int 已完成的水平块数
+func jxrPrefilter4H2RowInt32(base []int32, stride, startSub, blocksPerMB, count int, longWord bool) int {
+	return jxrPrefilter4H2RowInt32Scalar(base, stride, startSub, blocksPerMB, count, longWord)
+}
+
+// jxrLoadGrayPlanar8 在无SIMD回退平台批量装载多行八像素单平面无符号灰度样本
+// 入参: src 源首行切片, dst 目标微块切片, rows 行数, rowStride 源行元素步长, mask8 位宽超界掩码, scale 左移位数, biasScaled 缩放偏置
+// 返回: bool 全部样本通过位宽校验并写出时为真
+func jxrLoadGrayPlanar8(src []uint16, dst []int32, rows, rowStride int, mask8 uint16, scale uint8, biasScaled int32) bool {
+	return jxrLoadGrayPlanar8Scalar(src, dst, rows, rowStride, mask8, scale, biasScaled)
+}
+
+// jxrLoadStrided8 在无SIMD回退平台批量装载带通道步长的多行八像素无符号样本
+// 入参: src 源首行偏移切片, dst 目标微块切片, stride 源像素步长, rows 行数, rowStride 源行元素步长, mask8 位宽超界掩码, scale 左移位数, biasScaled 缩放偏置
+// 返回: bool 全部样本通过位宽校验并写出时为真
+func jxrLoadStrided8(src []uint16, dst []int32, stride, rows, rowStride int, mask8 uint16, scale uint8, biasScaled int32) bool {
+	return jxrLoadStrided8Scalar(src, dst, stride, rows, rowStride, mask8, scale, biasScaled)
+}
+
+// jxrLoadRGBPlanar8 在无SIMD回退平台批量装载多行八像素三平面RGB并执行正向YCoCg变换
+// 入参: r0, g0, b0 三个平面首行切片, dst 目标微块分量零切片, rows 行数, rowStride 源行元素步长, mask8 位宽超界掩码, scale 左移位数, biasScaled 缩放偏置
+// 返回: bool 全部样本通过位宽校验并写出时为真
+func jxrLoadRGBPlanar8(r0, g0, b0 []uint16, dst []int32, rows, rowStride int, mask8 uint16, scale uint8, biasScaled int32) bool {
+	return jxrLoadRGBPlanar8Scalar(r0, g0, b0, dst, rows, rowStride, mask8, scale, biasScaled)
+}
+
+// jxrLoadRGBInterleaved8 在无SIMD回退平台批量装载多行八像素交织RGB或RGBA并执行正向YCoCg变换
+// 入参: src 源首行切片, dst 目标微块分量零切片, stride 源像素步长, rows 行数, rowStride 源行元素步长, mask8 位宽超界掩码, scale 左移位数, biasScaled 缩放偏置
+// 返回: bool 全部样本通过位宽校验并写出时为真
+func jxrLoadRGBInterleaved8(src []uint16, dst []int32, stride, rows, rowStride int, mask8 uint16, scale uint8, biasScaled int32) bool {
+	return jxrLoadRGBInterleaved8Scalar(src, dst, stride, rows, rowStride, mask8, scale, biasScaled)
+}
+
+// jxrLoadCMYKPlanar8 在无SIMD回退平台批量装载多行八像素四平面CMYK并执行正向YUVK变换
+// 入参: c0, m0, y0, k0 四个平面首行切片, dst 目标微块分量零切片, rows 行数, rowStride 源行元素步长, mask8 位宽超界掩码, scale 左移位数, halfBiasScaled 半缩放偏置
+// 返回: bool 全部样本通过位宽校验并写出时为真
+func jxrLoadCMYKPlanar8(c0, m0, y0, k0 []uint16, dst []int32, rows, rowStride int, mask8 uint16, scale uint8, halfBiasScaled int32) bool {
+	return jxrLoadCMYKPlanar8Scalar(c0, m0, y0, k0, dst, rows, rowStride, mask8, scale, halfBiasScaled)
+}
+
+// jxrLoadCMYKInterleaved8 在无SIMD回退平台批量装载多行八像素交织CMYK并执行正向YUVK变换
+// 入参: src 源首行切片, dst 目标微块分量零切片, rows 行数, rowStride 源行元素步长, mask8 位宽超界掩码, scale 左移位数, halfBiasScaled 半缩放偏置
+// 返回: bool 全部样本通过位宽校验并写出时为真
+func jxrLoadCMYKInterleaved8(src []uint16, dst []int32, rows, rowStride int, mask8 uint16, scale uint8, halfBiasScaled int32) bool {
+	return jxrLoadCMYKInterleaved8Scalar(src, dst, rows, rowStride, mask8, scale, halfBiasScaled)
 }

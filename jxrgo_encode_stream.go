@@ -1,4 +1,4 @@
-// Copyright 2026 肖其顿 (XIAO QI DUN)
+// Copyright 2026-2027 肖其顿 (XIAO QI DUN)
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -23,6 +23,7 @@ import (
 	"io"
 	"math"
 	"slices"
+	"sync"
 )
 
 // jxrTileSettingBytes 为双平面量化集合及宏块索引描述保留全平台容量
@@ -61,6 +62,30 @@ type jxrPacketStream struct {
 	bands    int
 	tiles    int
 	budget   jxrWriteBudget
+}
+
+// jxrEncodedStream 保存已完成熵编码的码流头部、各频带原始包切片与总载荷字节数，支持零拷贝流式拼装写出
+type jxrEncodedStream struct {
+	stream       jxrStream
+	bandPackets  [4]jxrBitWriter
+	tilePackets  [][4][]byte
+	bands        int
+	tiles        int
+	payloadBytes uint64
+	parallel     bool
+	release      func()
+}
+
+// jxrFreqFlexMacro 保存单Tile频率模式子带流水线中单个宏块的高通残差与细化位数
+type jxrFreqFlexMacro struct {
+	bits [2][2]uint8
+	high [2][]int32
+}
+
+// jxrFreqFlexChunk 保存单Tile频率模式HP到Flexbits子带间的固定批传递槽位
+type jxrFreqFlexChunk struct {
+	count int
+	items [16]jxrFreqFlexMacro
 }
 
 // encodeJXRCodestreamTo 共用独立码流和文件内逐包写出，输入布局与选项已由公开入口校验
@@ -246,8 +271,8 @@ func patchJXRStreamIndexTable(ctx context.Context, w io.WriteSeeker, streamPos i
 	return seekJXRImageOutput(ctx, w, uint64(streamPos)+total)
 }
 
-// encodeJXRFileTilesSequential 从可重放有界块源顺序写出单图JXR容器文件到普通Writer，不要求Seek或完整原图及压缩结果
-// 入参: ctx 已规范化Context, w 顺序输出, info 原生描述, read 可重放提供器, opts 文件分块参数
+// encodeJXRFileTilesSequential 从逐块源顺序写出单图JXR容器文件到普通Writer，优先借用外部Scratch或有界内存单遍编码消除双遍与额外摘要，预算受限时自动回退双遍流式
+// 入参: ctx 已规范化Context, w 顺序输出, info 原生描述, read 逐块提供器, opts 文件分块参数
 // 返回: error 元数据、能力、资源、精度、源、取消或写入错误
 func encodeJXRFileTilesSequential(ctx context.Context, w io.Writer, info Info, read RasterTileReader, opts *EncodeOptions) error {
 	var settings EncodeOptions
@@ -264,6 +289,30 @@ func encodeJXRFileTilesSequential(ctx context.Context, w io.Writer, info Info, r
 		return fmt.Errorf("%w: JPEG XR preview requires corresponding image", ErrInvalid)
 	}
 	settings.Format = FormatJXR
+	if settings.Scratch != nil {
+		limits := settings.Limits.normalized()
+		if sameInterfaceTarget(w, settings.Scratch) {
+			return fmt.Errorf("%w: sequential tile scratch aliases output", ErrInvalid)
+		}
+		if limits.MaxMemoryBytes <= jxrRowStageCopyBytes {
+			return &LimitError{Resource: "max memory bytes", Limit: limits.MaxMemoryBytes, Required: jxrRowStageCopyBytes + 1, Detail: "sequential tile copy buffer"}
+		}
+		if err := seekJXRImageOutput(ctx, settings.Scratch, 0); err != nil {
+			return err
+		}
+		stage := settings.Scratch
+		settings.Scratch = nil
+		limits.MaxMemoryBytes -= jxrRowStageCopyBytes
+		settings.Limits = limits
+		if err := encodeJXRFileTileInput(ctx, stage, info, read, &settings, false); err != nil {
+			return err
+		}
+		endPos, err := stage.Seek(0, io.SeekCurrent)
+		if err != nil {
+			return err
+		}
+		return copyJXRStageToWriter(ctx, w, stage, endPos)
+	}
 	info, retained, err := prepareJXRTileInfo(ctx, info, settings)
 	if err != nil {
 		return err
@@ -293,6 +342,27 @@ func encodeJXRFileTilesSequential(ctx context.Context, w io.Writer, info Info, r
 		input.file.prefixMemory = output.stream.maxMemory - retained - working
 		output.stream.maxMemory -= retained
 		input.output[0] = output.stream
+	}
+	if stageLimit, ok := jxrSequentialStageBudget(ctx, info, &input.file.layout[0], input.file.maximum, input.file.prefixMemory, settings.SeparateAlpha); ok {
+		maximum := min(input.file.maximum, uint64(math.MaxUint32))
+		mem := &jxrMemWriteSeeker{ctx: ctx, maxBytes: maximum, maxMemory: stageLimit}
+		var stageErr error
+		if settings.SeparateAlpha {
+			_, _, stageErr = writeJXRSeparateTileAt(ctx, mem, &input, 8, read)
+		} else {
+			streamOpts := input.output[0]
+			streamOpts.maxMemory += retained
+			stageErr = writeJXRFileTo(ctx, mem, info, &input.file.layout[0], streamOpts, retained, func(selected jxrStreamOutput) error {
+				selected.maxMemory -= retained
+				return encodeJXRProvidedTilesTo(ctx, mem, info, &input.file.layout[0], selected, read)
+			})
+		}
+		if stageErr == nil {
+			return writeEncoderOutput(ctx, w, mem.data)
+		}
+		if !jxrIsStageMemoryLimit(ctx, stageErr) {
+			return stageErr
+		}
 	}
 	return writeJXRForwardTileFile(ctx, w, &input, read, settings.SeparateAlpha)
 }
@@ -534,10 +604,58 @@ func makeJXRFilePrefixParts(ctx context.Context, info Info, source, alpha *jxrSt
 	return b.data, offsets, nil
 }
 
-// writeStream 编码完整系数图像并生成实际包索引，不修改输入头部、量化参数或系数
-// 入参: ctx 已规范化Context, source 图像及平面头部, options 分块参数及系数、临时缓冲、输出容量预算
-// 返回: []byte 完整独立码流, error 参数、资源、精度或取消错误
-func (img *jxrCoefficientImage) writeStream(ctx context.Context, source *jxrStream, options jxrStreamOutput) ([]byte, error) {
+// writePayloadTo 按频带与分块顺序流式写出已编码包载荷，不执行整包合并拷贝
+// 入参: ctx Context, w 目标输出流
+// 返回: error 写入或取消错误
+func (e *jxrEncodedStream) writePayloadTo(ctx context.Context, w io.Writer) error {
+	if !e.parallel {
+		for band := range e.bands {
+			if err := writeEncoderOutput(ctx, w, e.bandPackets[band].data); err != nil {
+				return err
+			}
+		}
+		return ctx.Err()
+	}
+	for band := range e.bands {
+		for tile := range e.tiles {
+			if err := writeEncoderOutput(ctx, w, e.tilePackets[tile][band]); err != nil {
+				return err
+			}
+		}
+	}
+	return ctx.Err()
+}
+
+// appendPayload 将已编码包载荷按频带与分块顺序追加至目标切片
+// 入参: dst 已预留容量的目标切片
+// 返回: []byte 追加后的切片
+func (e *jxrEncodedStream) appendPayload(dst []byte) []byte {
+	if !e.parallel {
+		for band := range e.bands {
+			dst = append(dst, e.bandPackets[band].data...)
+		}
+		return dst
+	}
+	for band := range e.bands {
+		for tile := range e.tiles {
+			dst = append(dst, e.tilePackets[tile][band]...)
+		}
+	}
+	return dst
+}
+
+// close 释放编码流关联的共享缓冲预算占用
+func (e *jxrEncodedStream) close() {
+	if e.release != nil {
+		e.release()
+		e.release = nil
+	}
+}
+
+// encodeStreamPackets 编码完整系数图像并产出未合并的频带包集合及包偏移索引，供零拷贝流式拼装或精确单次拼接复用
+// 入参: ctx 已规范化Context, source 图像及平面头部, options 分块参数及资源预算
+// 返回: *jxrEncodedStream 未合并的频带包与索引状态, error 参数、资源、精度或取消错误
+func (img *jxrCoefficientImage) encodeStreamPackets(ctx context.Context, source *jxrStream, options jxrStreamOutput) (*jxrEncodedStream, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
@@ -607,11 +725,6 @@ func (img *jxrCoefficientImage) writeStream(ctx context.Context, source *jxrStre
 			return nil, &LimitError{Resource: "max memory bytes", Limit: options.maxMemory - work, Required: max(budget.used, budget.limit), Detail: "JPEG XR retained stream output budget"}
 		}
 	}
-	writer := newJXRBitWriter(ctx, options.maxBytes, budget.limit)
-	writer.budget = budget
-	if writer.err != nil {
-		return nil, writer.err
-	}
 	if !options.validated {
 		if err := checkJXRProfileDeclarations(s.profiles); err != nil {
 			return nil, err
@@ -621,25 +734,31 @@ func (img *jxrCoefficientImage) writeStream(ctx context.Context, source *jxrStre
 		}
 	}
 	if tiles > 1 && options.workers > 1 {
-		if data, done, err := img.writeStreamParallel(ctx, &s, options, &writer, budget, tiles, bands); err != nil {
+		if enc, done, err := img.encodeStreamPacketsParallel(ctx, &s, options, budget, tiles, bands); err != nil {
 			return nil, err
 		} else if done {
-			return data, nil
+			return enc, nil
+		}
+	} else if tiles == 1 && s.header.frequency && bands >= 2 && options.workers > 1 {
+		if enc, done, err := img.encodeSingleTileFrequencyParallel(ctx, &s, options, budget, bands); err != nil {
+			return nil, err
+		} else if done {
+			return enc, nil
 		}
 	}
-	var packets [4]jxrBitWriter
+	enc := &jxrEncodedStream{stream: s, bands: bands, tiles: tiles}
 	output := jxrTileOutput{exact: options.exact, validated: true, maxMemory: options.maxMemory}
 	for band := range bands {
-		packets[band] = newJXRBitWriter(ctx, options.maxBytes, budget.limit)
-		packets[band].budget = budget
-		if packets[band].err != nil {
-			return nil, packets[band].err
+		enc.bandPackets[band] = newJXRBitWriter(ctx, options.maxBytes, budget.limit)
+		enc.bandPackets[band].budget = budget
+		if enc.bandPackets[band].err != nil {
+			return nil, enc.bandPackets[band].err
 		}
-		output.packet[band] = &packets[band]
+		output.packet[band] = &enc.bandPackets[band]
 	}
 	for n, p := range [2]*jxrPlane{&s.primary, s.alpha} {
 		if p != nil {
-			output.macro[n].high = make([]int64, p.channels*256)
+			output.macro[n].high = make([]int32, p.channels*256)
 		}
 	}
 	for tile := range tiles {
@@ -655,32 +774,74 @@ func (img *jxrCoefficientImage) writeStream(ctx context.Context, source *jxrStre
 		if err != nil {
 			return nil, err
 		}
-		copy(s.packets[tile*bands:(tile+1)*bands], offsets[:bands])
+		copy(enc.stream.packets[tile*bands:(tile+1)*bands], offsets[:bands])
 	}
 	base := uint64(0)
 	for band := range bands {
-		if uint64(len(packets[band].data)) > writer.maxBytes-base {
-			return nil, &LimitError{Resource: "max output bytes", Limit: writer.maxBytes, Required: jxrSaturatedAdd(base, uint64(len(packets[band].data))), Detail: "JPEG XR stream packet byte budget"}
+		length := uint64(len(enc.bandPackets[band].data))
+		if length > options.maxBytes-base {
+			return nil, &LimitError{Resource: "max output bytes", Limit: options.maxBytes, Required: jxrSaturatedAdd(base, length), Detail: "JPEG XR stream packet byte budget"}
 		}
 		for tile := range tiles {
-			s.packets[tile*bands+band] += base
+			enc.stream.packets[tile*bands+band] += base
 		}
-		base += uint64(len(packets[band].data))
+		base += length
 	}
-	writeJXRStreamHeaderChecked(&writer, &s, false)
+	enc.payloadBytes = base
+	return enc, nil
+}
+
+// writeStream 编码完整系数图像并生成实际包索引，不修改输入头部、量化参数或系数
+// 入参: ctx 已规范化Context, source 图像及平面头部, options 分块参数及系数、临时缓冲、输出容量预算
+// 返回: []byte 完整独立码流, error 参数、资源、精度或取消错误
+func (img *jxrCoefficientImage) writeStream(ctx context.Context, source *jxrStream, options jxrStreamOutput) ([]byte, error) {
+	enc, err := img.encodeStreamPackets(ctx, source, options)
+	if err != nil {
+		return nil, err
+	}
+	defer enc.close()
+	var budget *jxrWriteBudget
+	if options.budget != nil {
+		budget = options.budget
+	} else {
+		work, _ := jxrWorkTotal(options.maxMemory, img.outputWork(&enc.stream), uint64(enc.tiles*enc.bands)*8, options.quantWork)
+		if options.maxMemory > work {
+			budget = &jxrWriteBudget{limit: options.maxMemory - work}
+		} else {
+			budget = &jxrWriteBudget{}
+		}
+	}
+	writer := newJXRBitWriter(ctx, options.maxBytes, budget.limit)
+	writer.budget = budget
 	if writer.err != nil {
 		return nil, writer.err
 	}
-	if base > writer.maxBytes || writer.bit/8 > writer.maxBytes-base || !writer.reserve(writer.bit/8+base) {
+	writeJXRStreamHeaderChecked(&writer, &enc.stream, false)
+	if writer.err != nil {
+		return nil, writer.err
+	}
+	if enc.payloadBytes > writer.maxBytes || writer.bit/8 > writer.maxBytes-enc.payloadBytes || !writer.reserve(writer.bit/8+enc.payloadBytes) {
 		if writer.err != nil {
 			return nil, writer.err
 		}
-		return nil, &LimitError{Resource: "max output bytes", Limit: writer.maxBytes, Required: jxrSaturatedAdd(writer.bit/8, base), Detail: "JPEG XR complete stream byte budget"}
+		return nil, &LimitError{Resource: "max output bytes", Limit: writer.maxBytes, Required: jxrSaturatedAdd(writer.bit/8, enc.payloadBytes), Detail: "JPEG XR complete stream byte budget"}
 	}
-	for band := range bands {
-		writer.appendBytes(packets[band].data)
-		if writer.err != nil {
-			return nil, writer.err
+	if !enc.parallel {
+		for band := range enc.bands {
+			writer.appendBytes(enc.bandPackets[band].data)
+			if writer.err != nil {
+				return nil, writer.err
+			}
+		}
+	} else {
+		for band := range enc.bands {
+			for tile := range enc.tiles {
+				writer.appendBytes(enc.tilePackets[tile][band])
+				enc.tilePackets[tile][band] = nil
+				if writer.err != nil {
+					return nil, writer.err
+				}
+			}
 		}
 	}
 	return writer.data, nil
@@ -697,7 +858,7 @@ func (s *jxrStream) tileWriteScratchWork() uint64 {
 	for _, p := range [2]*jxrPlane{&s.primary, s.alpha} {
 		if p != nil {
 			var macro jxrEncodedMacro
-			extra := macro.payloadWork(p.channels) + uint64(p.channels)*256*8 + 2048
+			extra := macro.payloadWork(p.channels) + uint64(p.channels)*256*4 + 2048
 			if extra > ^uint64(0)-work {
 				return ^uint64(0)
 			}
@@ -707,10 +868,10 @@ func (s *jxrStream) tileWriteScratchWork() uint64 {
 	return work
 }
 
-// writeStreamParallel 在共享原子输出预算内并行编码多个分块，并按原始分块和频带顺序拼接完整码流
-// 入参: ctx 已规范化Context, s 已校验码流头部, options 写入选项, writer 最终流写入器, budget 共享输出预算, tiles 分块总数, bands 频带数
-// 返回: []byte 完整码流, bool 是否由并行路径完成, error 非并行内存回退类编码或取消错误
-func (img *jxrCoefficientImage) writeStreamParallel(ctx context.Context, s *jxrStream, options jxrStreamOutput, writer *jxrBitWriter, budget *jxrWriteBudget, tiles, bands int) ([]byte, bool, error) {
+// encodeStreamPacketsParallel 在共享原子输出预算内并行编码多个分块并返回未合并的分块包集合
+// 入参: ctx 已规范化Context, s 已校验码流头部, options 写入选项, budget 共享输出预算, tiles 分块总数, bands 频带数
+// 返回: *jxrEncodedStream 并行分块包集合, bool 是否由并行路径完成, error 非并行内存回退类编码或取消错误
+func (img *jxrCoefficientImage) encodeStreamPacketsParallel(ctx context.Context, s *jxrStream, options jxrStreamOutput, budget *jxrWriteBudget, tiles, bands int) (*jxrEncodedStream, bool, error) {
 	if budget.used >= budget.limit {
 		return nil, false, nil
 	}
@@ -722,7 +883,7 @@ func (img *jxrCoefficientImage) writeStreamParallel(ctx context.Context, s *jxrS
 	highWork := uint64(0)
 	for _, p := range [2]*jxrPlane{&s.primary, s.alpha} {
 		if p != nil {
-			highWork += uint64(p.channels) * 256 * 8
+			highWork += uint64(p.channels) * 256 * 4
 		}
 	}
 	tableWork := uint64(tiles) * (uint64(bands)*64 + 128)
@@ -751,7 +912,7 @@ func (img *jxrCoefficientImage) writeStreamParallel(ctx context.Context, s *jxrS
 		slotOutputs[slot] = jxrTileOutput{exact: options.exact, validated: true, maxMemory: options.maxMemory}
 		for n, p := range [2]*jxrPlane{&s.primary, s.alpha} {
 			if p != nil {
-				slotOutputs[slot].macro[n].high = make([]int64, p.channels*256)
+				slotOutputs[slot].macro[n].high = make([]int32, p.channels*256)
 			}
 		}
 	}
@@ -805,8 +966,8 @@ func (img *jxrCoefficientImage) writeStreamParallel(ctx context.Context, s *jxrS
 		for tile := range tiles {
 			s.packets[tile*bands+band] = base
 			length := uint64(len(tileData[tile][band]))
-			if length > writer.maxBytes-base {
-				return nil, true, &LimitError{Resource: "max output bytes", Limit: writer.maxBytes, Required: jxrSaturatedAdd(base, length), Detail: "JPEG XR stream packet byte budget"}
+			if length > options.maxBytes-base {
+				return nil, true, &LimitError{Resource: "max output bytes", Limit: options.maxBytes, Required: jxrSaturatedAdd(base, length), Detail: "JPEG XR stream packet byte budget"}
 			}
 			base += length
 		}
@@ -817,45 +978,637 @@ func (img *jxrCoefficientImage) writeStreamParallel(ctx context.Context, s *jxrS
 		return nil, false, nil
 	}
 	budget.used += tileHeld
-	defer func() { budget.used -= tileHeld }()
-	writeJXRStreamHeaderChecked(writer, s, false)
-	if writer.err != nil {
-		if !writer.maxBytesExceeded && errors.Is(writer.err, ErrLimit) && ctx.Err() == nil {
-			writer.reset()
-			clear(s.packets)
+	enc := &jxrEncodedStream{
+		stream:       *s,
+		tilePackets:  tileData,
+		bands:        bands,
+		tiles:        tiles,
+		payloadBytes: base,
+		parallel:     true,
+		release:      func() { budget.used -= tileHeld },
+	}
+	return enc, true, nil
+}
+
+// encodeSingleTileFrequencyParallel 在单Tile频率模式下并发编码独立子带包，HP与Flexbits通过有界四槽批流水重叠执行
+// 入参: ctx 已规范化Context, s 已校验码流头部, options 写入选项, budget 共享输出预算, bands 频带数
+// 返回: *jxrEncodedStream 已编码单块频带包集合, bool 是否由子带并行路径完成, error 非并行回退类错误
+func (img *jxrCoefficientImage) encodeSingleTileFrequencyParallel(ctx context.Context, s *jxrStream, options jxrStreamOutput, budget *jxrWriteBudget, bands int) (*jxrEncodedStream, bool, error) {
+	if budget.used >= budget.limit {
+		return nil, false, nil
+	}
+	h := &s.header
+	width, height := int(h.columns[1]), int(h.rows[1])
+	if width*height < 64 {
+		return nil, false, nil
+	}
+	planes := [2]*jxrCoefficients{&img.primary, img.alpha}
+	setting := &options.tiles[0]
+	for n, p := range planes {
+		if p != nil && setting.quant[n].adaptive {
+			for _, indices := range [][]uint8{setting.quant[n].lpIndex, setting.quant[n].hpIndex} {
+				if len(indices) != 0 && uint64(len(indices)) != uint64(width)*uint64(height) {
+					return nil, true, fmt.Errorf("%w: JPEG XR output macroblock selection size", ErrInvalid)
+				}
+			}
+		}
+	}
+	needFlex := bands == 4 && (img.primary.plane.bands == 0 || img.alpha != nil && img.alpha.plane.bands == 0)
+	var scratch uint64
+	for _, p := range planes {
+		if p == nil {
+			continue
+		}
+		rowWork := jxrPredictionRowWork(uint64(width), p.plane.channels)
+		if rowWork == ^uint64(0) {
 			return nil, false, nil
 		}
-		return nil, true, writer.err
-	}
-	if base > writer.maxBytes || writer.bit/8 > writer.maxBytes-base {
-		return nil, true, &LimitError{Resource: "max output bytes", Limit: writer.maxBytes, Required: jxrSaturatedAdd(writer.bit/8, base), Detail: "JPEG XR complete stream byte budget"}
-	}
-	if !writer.reserve(writer.bit/8 + base) {
-		if writer.err != nil {
-			if !writer.maxBytesExceeded && errors.Is(writer.err, ErrLimit) && ctx.Err() == nil {
-				writer.reset()
-				clear(s.packets)
+		copies := uint64(min(3, bands))
+		if copies > (^uint64(0)-scratch)/rowWork {
+			return nil, false, nil
+		}
+		scratch += copies * rowWork
+		var macro jxrEncodedMacro
+		mWork := macro.payloadWork(p.plane.channels)
+		if mWork == ^uint64(0) || mWork*3 > ^uint64(0)-scratch {
+			return nil, false, nil
+		}
+		scratch += mWork * 3
+		if needFlex && p.plane.bands == 0 {
+			chunkMem := uint64(4*16*p.plane.channels*256) * 4
+			if chunkMem > ^uint64(0)-scratch {
 				return nil, false, nil
 			}
-			return nil, true, writer.err
+			scratch += chunkMem
 		}
-		return nil, true, &LimitError{Resource: "max output bytes", Limit: writer.maxBytes, Required: jxrSaturatedAdd(writer.bit/8, base), Detail: "JPEG XR complete stream byte budget"}
 	}
+	avail := budget.limit - budget.used
+	if scratch+uint64(bands)*4096 >= avail {
+		return nil, false, nil
+	}
+	sharedLimit := avail - scratch
+	shared := &jxrSharedWriteBudget{limit: sharedLimit}
+	enc := &jxrEncodedStream{stream: *s, bands: bands, tiles: 1}
+	var bandBudgets [4]jxrWriteBudget
 	for band := range bands {
-		for tile := range tiles {
-			writer.appendBytes(tileData[tile][band])
-			tileData[tile][band] = nil
-			if writer.err != nil {
-				if !writer.maxBytesExceeded && errors.Is(writer.err, ErrLimit) && ctx.Err() == nil {
-					writer.reset()
-					clear(s.packets)
-					return nil, false, nil
+		bandBudgets[band] = jxrWriteBudget{limit: sharedLimit, shared: shared}
+		enc.bandPackets[band] = newJXRBitWriter(ctx, options.maxBytes, sharedLimit)
+		enc.bandPackets[band].budget = &bandBudgets[band]
+		if enc.bandPackets[band].err != nil {
+			return nil, false, nil
+		}
+		writeJXRPacketChecked(&enc.bandPackets[band], s, band, &setting.quant, setting.trim)
+		if enc.bandPackets[band].err != nil {
+			for b := range band + 1 {
+				enc.bandPackets[b].reset()
+			}
+			return nil, false, nil
+		}
+	}
+	pipeCtx, pipeCancel := context.WithCancel(ctx)
+	defer pipeCancel()
+	for band := range bands {
+		enc.bandPackets[band].ctx = pipeCtx
+		enc.bandPackets[band].noCancel = false
+	}
+	var bandErrs [4]error
+	var wg sync.WaitGroup
+	recordBandErr := func(band int, err error) {
+		if err != nil {
+			bandErrs[band] = err
+			pipeCancel()
+		}
+	}
+	quantIndices := func(q *jxrTileQuant, info *jxrMacroInfo, idx int) (int, int) {
+		lpIdx, hpIdx := int(info.lpIndex), int(info.hpIndex)
+		if q.adaptive {
+			lpIdx, hpIdx = 0, 0
+			if len(q.lpIndex) != 0 {
+				lpIdx = int(q.lpIndex[idx])
+			}
+			if q.useLP {
+				hpIdx = lpIdx
+			} else if len(q.hpIndex) != 0 {
+				hpIdx = int(q.hpIndex[idx])
+			}
+		}
+		return lpIdx, hpIdx
+	}
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		var rows [2]*jxrTileRow
+		var macros [2]jxrEncodedMacro
+		dc := [2]jxrDC{newJXRDC(), newJXRDC()}
+		defer func() {
+			for n := range rows {
+				putJXRTileRow(rows[n])
+			}
+		}()
+		for n, p := range planes {
+			if p == nil {
+				continue
+			}
+			var err error
+			if err = macros[n].prepareLowStorage(p.plane.channels); err != nil {
+				recordBandErr(0, err)
+				return
+			}
+			rows[n], err = getJXRTileRow(pipeCtx, width, p.plane.channels, options.maxMemory)
+			if err != nil {
+				recordBandErr(0, err)
+				return
+			}
+		}
+		w0 := &enc.bandPackets[0]
+		for y := range height {
+			for _, row := range rows {
+				if row != nil {
+					row.startRow()
 				}
-				return nil, true, writer.err
+			}
+			for x := range width {
+				if err := pipeCtx.Err(); err != nil {
+					recordBandErr(0, err)
+					return
+				}
+				at := y*width + x
+				for n, p := range planes {
+					if p == nil {
+						continue
+					}
+					row, q, sc := rows[n], &setting.quant[n], &macros[n]
+					lpIdx, hpIdx := quantIndices(q, &p.info[at], at)
+					if lpIdx < 0 || lpIdx >= q.lpCount || hpIdx < 0 || hpIdx >= q.hpCount || p.plane.bands < 2 && q.useLP && hpIdx != lpIdx {
+						recordBandErr(0, fmt.Errorf("%w: JPEG XR encoder quantization index", ErrInvalid))
+						return
+					}
+					low := p.lowMacro(at)
+					vals := sc.workLow
+					if p.longWord {
+						for i, v := range low {
+							vals[i] = int64(v)
+						}
+					} else {
+						var lowOv uint32
+						for i, v := range low {
+							lowOv |= uint32(v) + 32768
+							vals[i] = int64(v)
+						}
+						if lowOv >= 65536 {
+							recordBandErr(0, fmt.Errorf("%w: JPEG XR 16-bit coefficient range", ErrInvalid))
+							return
+						}
+					}
+					if p.plane.bands == 3 {
+						for ch := range p.plane.channels {
+							cnt := 16
+							if ch != 0 && p.plane.color == 1 {
+								cnt = 4
+							} else if ch != 0 && p.plane.color == 2 {
+								cnt = 8
+							}
+							for k := 1; k < cnt; k++ {
+								if options.exact && vals[ch*16+k] != 0 {
+									recordBandErr(0, fmt.Errorf("%w: JPEG XR omitted lowpass precision", ErrUnsupported))
+									return
+								}
+								vals[ch*16+k] = 0
+							}
+						}
+					}
+					if err := quantJXRLowChecked(pipeCtx, &p.plane, vals, q.dc[:p.plane.channels], q.lp[lpIdx][:p.plane.channels], p.longWord, options.exact); err != nil {
+						recordBandErr(0, err)
+						return
+					}
+					clear(sc.dc)
+					clear(sc.lp)
+					for ch := range p.plane.channels {
+						sc.dc[ch] = vals[ch*16]
+						copy(sc.lp[ch][1:], vals[ch*16+1:(ch+1)*16])
+					}
+					sc.cache = row.current.low
+					storeJXRLowChecked(&p.plane, sc.dc[:p.plane.channels], sc.lp[:p.plane.channels], uint8(lpIdx), &sc.cache)
+					if _, err := applyJXRDCChecked(&p.plane, sc.dc[:p.plane.channels], &row.left.low, &row.top[x].low, &row.corner.low, x == 0, y == 0, true); err != nil {
+						recordBandErr(0, err)
+						return
+					}
+					if err := checkJXRWords(sc.dc[:p.plane.channels], p.longWord); err != nil {
+						recordBandErr(0, err)
+						return
+					}
+					dc[n].writeChecked(w0, &p.plane, sc.dc, x == width-1 || x%16 == 0)
+					if w0.err != nil {
+						recordBandErr(0, w0.err)
+						return
+					}
+					current := jxrTileNeighbor{low: sc.cache, pattern: row.current.pattern}
+					if err := row.advance(x, &current); err != nil {
+						recordBandErr(0, err)
+						return
+					}
+				}
+			}
+		}
+		w0.align()
+		recordBandErr(0, w0.err)
+	}()
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		var rows [2]*jxrTileRow
+		var macros [2]jxrEncodedMacro
+		lp := [2]jxrLP{newJXRLP(), newJXRLP()}
+		defer func() {
+			for n := range rows {
+				putJXRTileRow(rows[n])
+			}
+		}()
+		for n, p := range planes {
+			if p == nil || p.plane.bands == 3 {
+				continue
+			}
+			var err error
+			if err = macros[n].prepareLowStorage(p.plane.channels); err != nil {
+				recordBandErr(1, err)
+				return
+			}
+			rows[n], err = getJXRTileRow(pipeCtx, width, p.plane.channels, options.maxMemory)
+			if err != nil {
+				recordBandErr(1, err)
+				return
+			}
+		}
+		w1 := &enc.bandPackets[1]
+		for y := range height {
+			for _, row := range rows {
+				if row != nil {
+					row.startRow()
+				}
+			}
+			for x := range width {
+				if err := pipeCtx.Err(); err != nil {
+					recordBandErr(1, err)
+					return
+				}
+				at := y*width + x
+				for n, p := range planes {
+					if p == nil || p.plane.bands == 3 {
+						continue
+					}
+					row, q, sc := rows[n], &setting.quant[n], &macros[n]
+					lpIdx, hpIdx := quantIndices(q, &p.info[at], at)
+					if lpIdx < 0 || lpIdx >= q.lpCount || hpIdx < 0 || hpIdx >= q.hpCount || p.plane.bands < 2 && q.useLP && hpIdx != lpIdx {
+						recordBandErr(1, fmt.Errorf("%w: JPEG XR encoder quantization index", ErrInvalid))
+						return
+					}
+					low := p.lowMacro(at)
+					vals := sc.workLow
+					if p.longWord {
+						for i, v := range low {
+							vals[i] = int64(v)
+						}
+					} else {
+						var lowOv uint32
+						for i, v := range low {
+							lowOv |= uint32(v) + 32768
+							vals[i] = int64(v)
+						}
+						if lowOv >= 65536 {
+							recordBandErr(1, fmt.Errorf("%w: JPEG XR 16-bit coefficient range", ErrInvalid))
+							return
+						}
+					}
+					if err := quantJXRLowChecked(pipeCtx, &p.plane, vals, q.dc[:p.plane.channels], q.lp[lpIdx][:p.plane.channels], p.longWord, options.exact); err != nil {
+						recordBandErr(1, err)
+						return
+					}
+					clear(sc.dc)
+					clear(sc.lp)
+					for ch := range p.plane.channels {
+						sc.dc[ch] = vals[ch*16]
+						copy(sc.lp[ch][1:], vals[ch*16+1:(ch+1)*16])
+					}
+					sc.cache = row.current.low
+					storeJXRLowChecked(&p.plane, sc.dc[:p.plane.channels], sc.lp[:p.plane.channels], uint8(lpIdx), &sc.cache)
+					mode, err := applyJXRDCChecked(&p.plane, sc.dc[:p.plane.channels], &row.left.low, &row.top[x].low, &row.corner.low, x == 0, y == 0, true)
+					if err != nil {
+						recordBandErr(1, err)
+						return
+					}
+					if err := applyJXRLPChecked(&p.plane, sc.lp[:p.plane.channels], mode, uint8(lpIdx), &row.left.low, &row.top[x].low, true); err != nil {
+						recordBandErr(1, err)
+						return
+					}
+					for ch := range p.plane.channels {
+						if err := checkJXRWords(sc.lp[ch][1:], p.longWord); err != nil {
+							recordBandErr(1, err)
+							return
+						}
+					}
+					if !q.useDC && q.lpCount > 1 {
+						writeJXRQPIndex(w1, q.lpCount, lpIdx)
+						if w1.err != nil {
+							recordBandErr(1, w1.err)
+							return
+						}
+					}
+					lp[n].writeChecked(w1, &p.plane, sc.lp, x%16 == 0, x == width-1 || x%16 == 0, sc.flags)
+					if w1.err != nil {
+						recordBandErr(1, w1.err)
+						return
+					}
+					current := jxrTileNeighbor{low: sc.cache, pattern: row.current.pattern}
+					if err := row.advance(x, &current); err != nil {
+						recordBandErr(1, err)
+						return
+					}
+				}
+			}
+		}
+		w1.align()
+		recordBandErr(1, w1.err)
+	}()
+	if bands >= 3 {
+		var flexCh chan int
+		var flexFree chan int
+		var chunks [4]jxrFreqFlexChunk
+		if needFlex {
+			flexCh = make(chan int, len(chunks))
+			flexFree = make(chan int, len(chunks))
+			for ci := range chunks {
+				for n, p := range planes {
+					if p != nil && p.plane.bands == 0 {
+						slab := make([]int32, 16*p.plane.channels*256)
+						for mi := range 16 {
+							chunks[ci].items[mi].high[n] = slab[mi*p.plane.channels*256 : (mi+1)*p.plane.channels*256]
+						}
+					}
+				}
+				flexFree <- ci
+			}
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				w3 := &enc.bandPackets[3]
+				for ci := range flexCh {
+					if pipeCtx.Err() == nil && w3.err == nil {
+						ch := &chunks[ci]
+						for mi := range ch.count {
+							for n, p := range planes {
+								if p != nil && p.plane.bands == 0 {
+									writeJXRHighFlexChecked(w3, &p.plane, ch.items[mi].bits[n], setting.trim, ch.items[mi].high[n], options.exact)
+									if w3.err != nil {
+										recordBandErr(3, w3.err)
+										break
+									}
+								}
+							}
+							if w3.err != nil {
+								break
+							}
+						}
+					}
+					flexFree <- ci
+				}
+				if w3.err == nil && pipeCtx.Err() == nil {
+					w3.align()
+					recordBandErr(3, w3.err)
+				}
+			}()
+		} else if bands == 4 {
+			enc.bandPackets[3].align()
+			recordBandErr(3, enc.bandPackets[3].err)
+		}
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			if needFlex {
+				defer close(flexCh)
+			}
+			var rows [2]*jxrTileRow
+			var macros [2]jxrEncodedMacro
+			var localHigh [2][]int32
+			hp := [2]jxrHP{newJXRHP(), newJXRHP()}
+			defer func() {
+				for n := range rows {
+					putJXRTileRow(rows[n])
+				}
+			}()
+			for n, p := range planes {
+				if p == nil {
+					continue
+				}
+				if err := macros[n].prepareLowStorage(p.plane.channels); err != nil {
+					recordBandErr(2, err)
+					return
+				}
+				if p.plane.bands < 2 {
+					var err error
+					rows[n], err = getJXRTileRow(pipeCtx, width, p.plane.channels, options.maxMemory)
+					if err != nil {
+						recordBandErr(2, err)
+						return
+					}
+					if !needFlex || p.plane.bands != 0 {
+						localHigh[n] = make([]int32, p.plane.channels*256)
+					}
+				}
+			}
+			w2 := &enc.bandPackets[2]
+			chunkIdx := -1
+			if needFlex {
+				chunkIdx = <-flexFree
+				chunks[chunkIdx].count = 0
+			}
+			flushChunk := func() bool {
+				if !needFlex || chunkIdx < 0 || chunks[chunkIdx].count == 0 {
+					return true
+				}
+				flexCh <- chunkIdx
+				chunkIdx = <-flexFree
+				chunks[chunkIdx].count = 0
+				return pipeCtx.Err() == nil
+			}
+			for y := range height {
+				for _, row := range rows {
+					if row != nil {
+						row.startRow()
+					}
+				}
+				for x := range width {
+					if err := pipeCtx.Err(); err != nil {
+						recordBandErr(2, err)
+						return
+					}
+					at := y*width + x
+					mi := 0
+					if needFlex {
+						mi = chunks[chunkIdx].count
+					}
+					for n, p := range planes {
+						if p == nil {
+							continue
+						}
+						q, sc := &setting.quant[n], &macros[n]
+						lpIdx, hpIdx := quantIndices(q, &p.info[at], at)
+						if lpIdx < 0 || lpIdx >= q.lpCount || hpIdx < 0 || hpIdx >= q.hpCount || p.plane.bands < 2 && q.useLP && hpIdx != lpIdx {
+							recordBandErr(2, fmt.Errorf("%w: JPEG XR encoder quantization index", ErrInvalid))
+							return
+						}
+						highSrc := p.highMacro(at)
+						if !p.longWord {
+							var highOv uint32
+							for _, v := range highSrc {
+								highOv |= uint32(v) + 32768
+							}
+							if highOv >= 65536 {
+								recordBandErr(2, fmt.Errorf("%w: JPEG XR 16-bit coefficient range", ErrInvalid))
+								return
+							}
+						}
+						if p.plane.bands >= 2 {
+							if options.exact {
+								for ch := range p.plane.channels {
+									blks := 16
+									if ch != 0 && p.plane.color == 1 {
+										blks = 4
+									} else if ch != 0 && p.plane.color == 2 {
+										blks = 8
+									}
+									for blk := range blks {
+										for k := 1; k < 16; k++ {
+											if highSrc[ch*256+blk*16+k] != 0 {
+												recordBandErr(2, fmt.Errorf("%w: JPEG XR omitted highpass precision", ErrUnsupported))
+												return
+											}
+										}
+									}
+								}
+							}
+							continue
+						}
+						low := p.lowMacro(at)
+						vals := sc.workLow
+						for i, v := range low {
+							vals[i] = int64(v)
+						}
+						if err := quantJXRLowChecked(pipeCtx, &p.plane, vals, q.dc[:p.plane.channels], q.lp[lpIdx][:p.plane.channels], p.longWord, options.exact); err != nil {
+							recordBandErr(2, err)
+							return
+						}
+						clear(sc.dc)
+						clear(sc.lp)
+						for ch := range p.plane.channels {
+							sc.dc[ch] = vals[ch*16]
+							copy(sc.lp[ch][1:], vals[ch*16+1:(ch+1)*16])
+						}
+						if needFlex && p.plane.bands == 0 {
+							sc.high = chunks[chunkIdx].items[mi].high[n]
+						} else {
+							sc.high = localHigh[n]
+						}
+						copy(sc.high[:len(highSrc)], highSrc)
+						if err := p.prepareHighpass(pipeCtx, q, lpIdx, hpIdx, options.exact, sc); err != nil {
+							recordBandErr(2, err)
+							return
+						}
+						if !q.useLP && q.hpCount > 1 {
+							writeJXRQPIndex(w2, q.hpCount, hpIdx)
+							if w2.err != nil {
+								recordBandErr(2, w2.err)
+								return
+							}
+						}
+						row := rows[n]
+						pattern := row.current.pattern
+						if err := makeJXRHighPatternChecked(&p.plane, sc.high, hp[n].model.bits, pattern); err != nil {
+							recordBandErr(2, err)
+							return
+						}
+						residual := row.residual
+						hp[n].cbp.residualChecked(&p.plane, pattern, row.left.pattern, row.top[x].pattern, x == 0, y == 0, residual)
+						hp[n].cbp.writeChecked(w2, &p.plane, residual)
+						if w2.err != nil {
+							recordBandErr(2, w2.err)
+							return
+						}
+						control := jxrHPControl{vertical: sc.scanMode == 1, spatial: false, reset: x%16 == 0, adapt: x == width-1 || x%16 == 0, trim: setting.trim}
+						flexBits := hp[n].writeChecked(w2, &p.plane, pattern, control, sc.high, options.exact)
+						if w2.err != nil {
+							recordBandErr(2, w2.err)
+							return
+						}
+						if needFlex && p.plane.bands == 0 {
+							chunks[chunkIdx].items[mi].bits[n] = flexBits
+						}
+						current := jxrTileNeighbor{low: row.current.low, pattern: pattern}
+						if err := row.advance(x, &current); err != nil {
+							recordBandErr(2, err)
+							return
+						}
+					}
+					if needFlex {
+						chunks[chunkIdx].count++
+						if chunks[chunkIdx].count == len(chunks[chunkIdx].items) {
+							if !flushChunk() {
+								return
+							}
+						}
+					}
+				}
+			}
+			if needFlex && chunkIdx >= 0 && chunks[chunkIdx].count > 0 {
+				flexCh <- chunkIdx
+			}
+			w2.align()
+			recordBandErr(2, w2.err)
+		}()
+	}
+	wg.Wait()
+	for band := range bands {
+		enc.bandPackets[band].ctx = ctx
+	}
+	var firstErr error
+	for band := range bands {
+		if bandErrs[band] != nil {
+			if firstErr == nil || (errors.Is(firstErr, context.Canceled) && !errors.Is(bandErrs[band], context.Canceled)) {
+				firstErr = bandErrs[band]
 			}
 		}
 	}
-	return writer.data, true, nil
+	if firstErr != nil {
+		for band := range bands {
+			enc.bandPackets[band].reset()
+		}
+		if !isJXRMaxOutputBytesError(firstErr) && shared.exceeded.Load() && errors.Is(firstErr, ErrLimit) && ctx.Err() == nil {
+			return nil, false, nil
+		}
+		return nil, true, firstErr
+	}
+	base := uint64(0)
+	for band := range bands {
+		length := uint64(len(enc.bandPackets[band].data))
+		if length > options.maxBytes-base {
+			for b := range bands {
+				enc.bandPackets[b].reset()
+			}
+			return nil, true, &LimitError{Resource: "max output bytes", Limit: options.maxBytes, Required: jxrSaturatedAdd(base, length), Detail: "JPEG XR stream packet byte budget"}
+		}
+		enc.stream.packets[band] = base
+		base += length
+	}
+	held := shared.used.Load()
+	if held > budget.limit-budget.used {
+		for b := range bands {
+			enc.bandPackets[b].reset()
+		}
+		return nil, false, nil
+	}
+	budget.used += held
+	enc.payloadBytes = base
+	enc.release = func() { budget.used -= held }
+	return enc, true, nil
 }
 
 // tileWork 计算公开配置、分块设置及量化和索引数组，包含切片容量范围内未使用的设置
@@ -979,7 +1732,7 @@ func (state *jxrCoefficientImage) writeStreamTo(ctx context.Context, w io.WriteS
 	}
 	for index, plane := range [2]*jxrPlane{&ps.stream.primary, ps.stream.alpha} {
 		if plane != nil {
-			output.macro[index].high = make([]int64, plane.channels*256)
+			output.macro[index].high = make([]int32, plane.channels*256)
 		}
 	}
 	for ordinal := range ps.tiles {

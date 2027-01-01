@@ -1,4 +1,4 @@
-// Copyright 2026 肖其顿 (XIAO QI DUN)
+// Copyright 2026-2027 肖其顿 (XIAO QI DUN)
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -21,6 +21,7 @@ import (
 	"image"
 	"io"
 	"math"
+	"slices"
 )
 
 // jxrTileImagePlanWork 为每幅逐块源的固定描述、原选项值和独占平面选项保留容量，ICC及量化数组另计
@@ -63,16 +64,26 @@ type jxrTileImagePlan struct {
 	identifier [16]byte
 }
 
-// jxrScanImageDirectories 顺序校验容器目录链，并保留指定目录的视图
-// 入参: ctx Context, current 首目录视图, anchor 环路检测锚点偏移, available 可用临时容量, index 目标序号, read 目录读取回调
-// 返回: jxrDirectory 选中目录视图, int 目录总数, error 目录、序号、资源或取消错误
-func jxrScanImageDirectories(ctx context.Context, current jxrDirectory, anchor, available uint64, index int, read func(uint64, uint64) (jxrDirectory, error)) (jxrDirectory, int, error) {
+// jxrScanImageDirectories 顺序校验容器目录链，保留指定目录的视图并按预算收集各目录偏移
+// 入参: ctx Context, current 首目录视图, anchor 环路检测锚点偏移, available 可用临时容量, index 目标序号, cacheLimit 偏移表最大缓存字节上限, read 目录读取回调
+// 返回: jxrDirectory 选中目录视图, int 目录总数, []uint64 完整目录偏移表（超缓存上限时为nil）, error 目录、序号、资源或取消错误
+func jxrScanImageDirectories(ctx context.Context, current jxrDirectory, anchor, available uint64, index int, cacheLimit uint64, read func(uint64, uint64) (jxrDirectory, error)) (jxrDirectory, int, []uint64, error) {
 	length := current.dataSize()
 	selected := jxrDirectory{}
 	power, span, count := uint64(1), uint64(0), 0
+	offset := anchor
+	var offsets []uint64
+	collect := cacheLimit >= 8
 	for {
 		if err := ctx.Err(); err != nil {
-			return jxrDirectory{}, 0, err
+			return jxrDirectory{}, 0, nil, err
+		}
+		if collect {
+			if uint64(len(offsets)+1)*8 <= cacheLimit {
+				offsets = append(offsets, offset)
+			} else {
+				offsets, collect = nil, false
+			}
 		}
 		if count == index {
 			selected = current
@@ -84,26 +95,30 @@ func jxrScanImageDirectories(ctx context.Context, current jxrDirectory, anchor, 
 		}
 		span++
 		if next == anchor || uint64(count) > length/2 {
-			return jxrDirectory{}, 0, fmt.Errorf("%w: JPEG XR image directory cycle", ErrInvalid)
+			return jxrDirectory{}, 0, nil, fmt.Errorf("%w: JPEG XR image directory cycle", ErrInvalid)
 		}
 		if span == power {
 			anchor, power, span = next, power*2, 0
 		}
+		offset = next
 		current = jxrDirectory{}
 		work := selected.storageWork()
 		if work > available {
-			return jxrDirectory{}, 0, &LimitError{Resource: "JPEG XR selected directory capacity", Limit: available, Required: work}
+			return jxrDirectory{}, 0, nil, &LimitError{Resource: "JPEG XR selected directory capacity", Limit: available, Required: work}
 		}
 		var err error
 		current, err = read(next, available-work)
 		if err != nil {
-			return jxrDirectory{}, 0, err
+			return jxrDirectory{}, 0, nil, err
 		}
 	}
 	if index >= count {
-		return jxrDirectory{}, 0, fmt.Errorf("%w: JPEG XR image index", ErrInvalid)
+		return jxrDirectory{}, 0, nil, fmt.Errorf("%w: JPEG XR image index", ErrInvalid)
 	}
-	return selected, count, nil
+	if !collect {
+		offsets = nil
+	}
+	return selected, count, offsets, nil
 }
 
 // cloneJXRReaderAt 复制随机读取视图的只读边界与底层读取源并分配独立缓冲，避免多解码器并发竞争
@@ -753,16 +768,15 @@ func planJXRMixedImageFile(ctx context.Context, images []ImageInput, limits Limi
 			plans[index] = jxrTileImagePlan{info: info, read: wrapped, options: options, retained: work, identifier: identifier}
 			continue
 		}
-		if !options.Uncompressed {
+		if !options.Uncompressed && options.TileSize == (image.Point{}) {
 			resolved := jxrResolveEncodeOptions(options)
 			if resolved.TileSize == (image.Point{}) {
 				tileSize, err := jxrDefaultRowTileSize(info, format, resolved)
 				if err != nil {
 					return nil, 0, err
 				}
-				resolved.TileSize = tileSize
+				options.TileSize = tileSize
 			}
-			options = resolved
 		}
 		reader := input.Rows
 		wrapped := func(ctx context.Context, y int, target *Raster) error {
@@ -1125,7 +1139,7 @@ func (d *Decoder) decodeImageLocked(ctx context.Context, index int) (*Raster, er
 	return selected.decodeLocked(ctx, 0)
 }
 
-// imageDirectory 逐个检查目录并以常量空间检测链接环路，显式图像查询不忽略后续坏链接
+// imageDirectory 首次顺序检查整条目录链并惰性缓存有界偏移表，后续多页随机查询降至O(1)定位
 // 入参: ctx 已规范化Context, index 目标序号，负一表示只计数
 // 返回: jxrDirectory 目标目录视图, int 总数, error 目录、序号、取消或关闭错误
 func (d *Decoder) imageDirectory(ctx context.Context, index int) (jxrDirectory, int, error) {
@@ -1144,6 +1158,29 @@ func (d *Decoder) imageDirectory(ctx context.Context, index int) (jxrDirectory, 
 		}
 		return jxrDirectory{}, 1, nil
 	}
+	if d.dirScanned {
+		count := len(d.dirOffsets)
+		if index == -1 {
+			return jxrDirectory{}, count, nil
+		}
+		if index >= count {
+			return jxrDirectory{}, 0, fmt.Errorf("%w: JPEG XR image index", ErrInvalid)
+		}
+		available := d.limits.MaxMemoryBytes
+		if d.fileInput != nil {
+			defer func() { d.fileInput.ctx = nil }()
+			retained := d.inputWork() + d.retainedHeaderWork()
+			if retained > available {
+				return jxrDirectory{}, 0, &LimitError{Resource: "JPEG XR retained directory source", Limit: available, Required: retained}
+			}
+			available -= retained
+		}
+		dir, err := d.imageDirectoryAt(ctx, d.dirOffsets[index], available)
+		if err != nil {
+			return jxrDirectory{}, 0, err
+		}
+		return dir, count, nil
+	}
 	available := d.limits.MaxMemoryBytes
 	if d.fileInput != nil {
 		defer func() { d.fileInput.ctx = nil }()
@@ -1158,15 +1195,24 @@ func (d *Decoder) imageDirectory(ctx context.Context, index int) (jxrDirectory, 
 	if err != nil {
 		return jxrDirectory{}, 0, err
 	}
-	return jxrScanImageDirectories(ctx, current, anchor, available, index, func(offset, maximum uint64) (jxrDirectory, error) {
+	cacheLimit := min(available/16, uint64(1<<20))
+	selected, count, offsets, err := jxrScanImageDirectories(ctx, current, anchor, available, index, cacheLimit, func(offset, maximum uint64) (jxrDirectory, error) {
 		return d.imageDirectoryAt(ctx, offset, maximum)
 	})
+	if err != nil {
+		return jxrDirectory{}, 0, err
+	}
+	if offsets != nil && len(offsets) == count {
+		d.dirOffsets = slices.Clip(offsets)
+		d.dirScanned = true
+	}
+	return selected, count, nil
 }
 
 // retainedHeaderWork 计算首图索引及元数据的活动容量，不重复计入共享文件字节
 // 返回: uint64 首图仍保留的头部及信息容量
 func (d *Decoder) retainedHeaderWork() uint64 {
-	work := uint64(512) + d.source.primary.headerWork() + uint64(cap(d.source.container.profiles))*4 + uint64(len(d.info.Components))*128 + jxrDescriptionWork(d.source.container.description) + jxrDescriptionWork(d.info.Description)
+	work := uint64(512) + d.source.primary.headerWork() + uint64(cap(d.source.container.profiles))*4 + uint64(len(d.info.Components))*128 + jxrDescriptionWork(d.source.container.description) + jxrDescriptionWork(d.info.Description) + uint64(cap(d.dirOffsets))*8
 	if d.source.alpha != nil {
 		work += d.source.alpha.headerWork()
 	}
@@ -1188,6 +1234,9 @@ func (d *Decoder) imageDecoder(ctx context.Context, index int) (*Decoder, error)
 	}
 	if index < 0 {
 		return nil, fmt.Errorf("%w: JPEG XR image index", ErrInvalid)
+	}
+	if index == 0 && d.dirScanned {
+		return d, ctx.Err()
 	}
 	directory, _, err := d.imageDirectory(ctx, index)
 	if err != nil {

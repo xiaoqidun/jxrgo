@@ -1,4 +1,4 @@
-// Copyright 2026 肖其顿 (XIAO QI DUN)
+// Copyright 2026-2027 肖其顿 (XIAO QI DUN)
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -44,6 +44,8 @@ type Decoder struct {
 	workers                  int
 	fileInput                *jxrReaderAt
 	inputExtra               uint64
+	dirOffsets               []uint64
+	dirScanned               bool
 }
 
 // decoderInput 在每次读取前后检查取消状态，不中断调用方已阻塞的Read
@@ -679,6 +681,7 @@ func (d *Decoder) Close() error {
 	defer d.mu.Unlock()
 	d.data, d.borrowed, d.source, d.info, d.closed = nil, false, jxrRasterSource{}, Info{}, true
 	d.fileInput, d.inputExtra, d.diagnostics = nil, 0, nil
+	d.dirOffsets, d.dirScanned = nil, false
 	return nil
 }
 
@@ -986,6 +989,11 @@ func (source *jxrRasterSource) decodeContext(ctx context.Context, maxPixels, max
 	} else if done {
 		return &Raster{native: pixels, info: source.info()}, nil
 	}
+	if done, err := source.decodeFloat16Fast(ctx, state, views, alphaView, alphaHeader, alphaPlane, pixels); err != nil {
+		return nil, err
+	} else if done {
+		return &Raster{native: pixels, info: source.info()}, nil
+	}
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
@@ -1254,6 +1262,8 @@ func (source *jxrRasterSource) decodeUnsignedFast(ctx context.Context, state *jx
 				out := outRow[start*stride : end*stride]
 				_ = out[n*stride-1]
 				xBase := start + left
+				axBase := start + aLeft
+				fusedAlpha := alphaView != nil && (left&7) == (aLeft&7) && (h.color == 0 || h.color == 7)
 				switch h.color {
 				case 0:
 					i := 0
@@ -1263,7 +1273,16 @@ func (source *jxrRasterSource) decodeUnsignedFast(ctx context.Context, state *jx
 						if (uint64(y0)+jxrInt32Bias)>>32 != 0 {
 							return fmt.Errorf("%w: JPEG XR 32-bit coefficient range", ErrInvalid)
 						}
-						out[i*stride] = uint16(min(high, max(0, (y0+round)>>scale)))
+						o := i * stride
+						out[o] = uint16(min(high, max(0, (y0+round)>>scale)))
+						if fusedAlpha {
+							ax := axBase + i
+							ay0 := int64(aData[aRowBase+(ax>>4)*aStride+(ax&12)<<2+(ax&3)]) + aOff
+							if (uint64(ay0)+jxrInt32Bias)>>32 != 0 {
+								return fmt.Errorf("%w: JPEG XR 32-bit coefficient range", ErrInvalid)
+							}
+							out[o+1] = uint16(min(aHigh, max(0, (ay0+aRound)>>aScale)))
+						}
 					}
 					for i+4 <= n {
 						sx := xBase + i
@@ -1279,6 +1298,13 @@ func (source *jxrRasterSource) decodeUnsignedFast(ctx context.Context, state *jx
 								i += 4
 								continue
 							}
+						} else if fusedAlpha && stride == 2 && sx&7 == 0 && i+8 <= n {
+							ax := axBase + i
+							aIdx := aRowBase + (ax>>4)*aStride + (ax&12)<<2
+							if jxrPackGrayAInterleaved8(data[idx:], aData[aIdx:], out[i*2:i*2+16], offRound32, aOffRound32, high32, aHigh32, scale, aScale) {
+								i += 8
+								continue
+							}
 						}
 						s := data[idx : idx+4]
 						o := i * stride
@@ -1288,17 +1314,28 @@ func (source *jxrRasterSource) decodeUnsignedFast(ctx context.Context, state *jx
 							out[o+stride] = uint16(min(high32, max(0, (a1+offRound32)>>scale)))
 							out[o+stride*2] = uint16(min(high32, max(0, (a2+offRound32)>>scale)))
 							out[o+stride*3] = uint16(min(high32, max(0, (a3+offRound32)>>scale)))
-							i += 4
-							continue
+						} else {
+							y0, y1, y2, y3 := int64(a0)+off, int64(a1)+off, int64(a2)+off, int64(a3)+off
+							if ((uint64(y0)+jxrInt32Bias)|(uint64(y1)+jxrInt32Bias)|(uint64(y2)+jxrInt32Bias)|(uint64(y3)+jxrInt32Bias))>>32 != 0 {
+								return fmt.Errorf("%w: JPEG XR 32-bit coefficient range", ErrInvalid)
+							}
+							out[o] = uint16(min(high, max(0, (y0+round)>>scale)))
+							out[o+stride] = uint16(min(high, max(0, (y1+round)>>scale)))
+							out[o+stride*2] = uint16(min(high, max(0, (y2+round)>>scale)))
+							out[o+stride*3] = uint16(min(high, max(0, (y3+round)>>scale)))
 						}
-						y0, y1, y2, y3 := int64(a0)+off, int64(a1)+off, int64(a2)+off, int64(a3)+off
-						if ((uint64(y0)+jxrInt32Bias)|(uint64(y1)+jxrInt32Bias)|(uint64(y2)+jxrInt32Bias)|(uint64(y3)+jxrInt32Bias))>>32 != 0 {
-							return fmt.Errorf("%w: JPEG XR 32-bit coefficient range", ErrInvalid)
+						if fusedAlpha {
+							ax := axBase + i
+							aIdx := aRowBase + (ax>>4)*aStride + (ax&12)<<2
+							as := aData[aIdx : aIdx+4]
+							for k := range 4 {
+								ay0 := int64(as[k]) + aOff
+								if (uint64(ay0)+jxrInt32Bias)>>32 != 0 {
+									return fmt.Errorf("%w: JPEG XR 32-bit coefficient range", ErrInvalid)
+								}
+								out[o+k*stride+1] = uint16(min(aHigh, max(0, (ay0+aRound)>>aScale)))
+							}
 						}
-						out[o] = uint16(min(high, max(0, (y0+round)>>scale)))
-						out[o+stride] = uint16(min(high, max(0, (y1+round)>>scale)))
-						out[o+stride*2] = uint16(min(high, max(0, (y2+round)>>scale)))
-						out[o+stride*3] = uint16(min(high, max(0, (y3+round)>>scale)))
 						i += 4
 					}
 					for ; i < n; i++ {
@@ -1307,7 +1344,16 @@ func (source *jxrRasterSource) decodeUnsignedFast(ctx context.Context, state *jx
 						if (uint64(y0)+jxrInt32Bias)>>32 != 0 {
 							return fmt.Errorf("%w: JPEG XR 32-bit coefficient range", ErrInvalid)
 						}
-						out[i*stride] = uint16(min(high, max(0, (y0+round)>>scale)))
+						o := i * stride
+						out[o] = uint16(min(high, max(0, (y0+round)>>scale)))
+						if fusedAlpha {
+							ax := axBase + i
+							ay0 := int64(aData[aRowBase+(ax>>4)*aStride+(ax&12)<<2+(ax&3)]) + aOff
+							if (uint64(ay0)+jxrInt32Bias)>>32 != 0 {
+								return fmt.Errorf("%w: JPEG XR 32-bit coefficient range", ErrInvalid)
+							}
+							out[o+1] = uint16(min(aHigh, max(0, (ay0+aRound)>>aScale)))
+						}
 					}
 				case 7:
 					i := 0
@@ -1328,10 +1374,33 @@ func (source *jxrRasterSource) decodeUnsignedFast(ctx context.Context, state *jx
 						out[o] = uint16(min(high, max(0, (r0+round)>>scale)))
 						out[o+1] = uint16(min(high, max(0, (g0+round)>>scale)))
 						out[o+2] = uint16(min(high, max(0, (b0+round)>>scale)))
+						if fusedAlpha {
+							ax := axBase + i
+							ay0 := int64(aData[aRowBase+(ax>>4)*aStride+(ax&12)<<2+(ax&3)]) + aOff
+							if (uint64(ay0)+jxrInt32Bias)>>32 != 0 {
+								return fmt.Errorf("%w: JPEG XR 32-bit coefficient range", ErrInvalid)
+							}
+							out[o+3] = uint16(min(aHigh, max(0, (ay0+aRound)>>aScale)))
+						}
 					}
-					for ; i+4 <= n; i += 4 {
+					for i+4 <= n {
 						sx := xBase + i
 						idx := rowBase + (sx>>4)*vStride + (sx&12)<<2
+						if sx&7 == 0 && i+8 <= n {
+							if stride == 3 {
+								if jxrPackRGBInterleaved8(data[idx:], out[i*3:i*3+24], offRound32, high32, scale) {
+									i += 8
+									continue
+								}
+							} else if fusedAlpha && stride == 4 {
+								ax := axBase + i
+								aIdx := aRowBase + (ax>>4)*aStride + (ax&12)<<2
+								if jxrPackRGBAInterleaved8(data[idx:], aData[aIdx:], out[i*4:i*4+32], offRound32, aOffRound32, high32, aHigh32, scale, aScale) {
+									i += 8
+									continue
+								}
+							}
+						}
 						s0, s1, s2 := data[idx:idx+4], data[idx+256:idx+260], data[idx+512:idx+516]
 						o := i * stride
 						acc := (uint32(s0[0]) + jxrSafePixelInt32Limit) | (uint32(s0[1]) + jxrSafePixelInt32Limit) | (uint32(s0[2]) + jxrSafePixelInt32Limit) | (uint32(s0[3]) + jxrSafePixelInt32Limit) |
@@ -1349,25 +1418,39 @@ func (source *jxrRasterSource) decodeUnsignedFast(ctx context.Context, state *jx
 								out[o+2] = uint16(min(high32, max(0, (b+offRound32)>>scale)))
 								o += stride
 							}
-							continue
+						} else {
+							var ov uint64
+							for k := range 4 {
+								v0, v1, v2 := int64(s0[k]), int64(s1[k]), int64(s2[k])
+								t := -v1
+								g := v0 - (t >> 1)
+								r := t + g - ((v2 + 1) >> 1)
+								b := v2 + r
+								r0, g0, b0 := r+off, g+off, b+off
+								ov |= (uint64(t) + jxrInt32Bias) | (uint64(g) + jxrInt32Bias) | (uint64(r) + jxrInt32Bias) | (uint64(b) + jxrInt32Bias) | (uint64(r0) + jxrInt32Bias) | (uint64(g0) + jxrInt32Bias) | (uint64(b0) + jxrInt32Bias)
+								out[o] = uint16(min(high, max(0, (r0+round)>>scale)))
+								out[o+1] = uint16(min(high, max(0, (g0+round)>>scale)))
+								out[o+2] = uint16(min(high, max(0, (b0+round)>>scale)))
+								o += stride
+							}
+							if ov>>32 != 0 {
+								return fmt.Errorf("%w: JPEG XR 32-bit coefficient range", ErrInvalid)
+							}
 						}
-						var ov uint64
-						for k := range 4 {
-							v0, v1, v2 := int64(s0[k]), int64(s1[k]), int64(s2[k])
-							t := -v1
-							g := v0 - (t >> 1)
-							r := t + g - ((v2 + 1) >> 1)
-							b := v2 + r
-							r0, g0, b0 := r+off, g+off, b+off
-							ov |= (uint64(t) + jxrInt32Bias) | (uint64(g) + jxrInt32Bias) | (uint64(r) + jxrInt32Bias) | (uint64(b) + jxrInt32Bias) | (uint64(r0) + jxrInt32Bias) | (uint64(g0) + jxrInt32Bias) | (uint64(b0) + jxrInt32Bias)
-							out[o] = uint16(min(high, max(0, (r0+round)>>scale)))
-							out[o+1] = uint16(min(high, max(0, (g0+round)>>scale)))
-							out[o+2] = uint16(min(high, max(0, (b0+round)>>scale)))
-							o += stride
+						if fusedAlpha {
+							ax := axBase + i
+							aIdx := aRowBase + (ax>>4)*aStride + (ax&12)<<2
+							as := aData[aIdx : aIdx+4]
+							ao := i*stride + 3
+							for k := range 4 {
+								ay0 := int64(as[k]) + aOff
+								if (uint64(ay0)+jxrInt32Bias)>>32 != 0 {
+									return fmt.Errorf("%w: JPEG XR 32-bit coefficient range", ErrInvalid)
+								}
+								out[ao+k*stride] = uint16(min(aHigh, max(0, (ay0+aRound)>>aScale)))
+							}
 						}
-						if ov>>32 != 0 {
-							return fmt.Errorf("%w: JPEG XR 32-bit coefficient range", ErrInvalid)
-						}
+						i += 4
 					}
 					for ; i < n; i++ {
 						sx := xBase + i
@@ -1386,6 +1469,14 @@ func (source *jxrRasterSource) decodeUnsignedFast(ctx context.Context, state *jx
 						out[o] = uint16(min(high, max(0, (r0+round)>>scale)))
 						out[o+1] = uint16(min(high, max(0, (g0+round)>>scale)))
 						out[o+2] = uint16(min(high, max(0, (b0+round)>>scale)))
+						if fusedAlpha {
+							ax := axBase + i
+							ay0 := int64(aData[aRowBase+(ax>>4)*aStride+(ax&12)<<2+(ax&3)]) + aOff
+							if (uint64(ay0)+jxrInt32Bias)>>32 != 0 {
+								return fmt.Errorf("%w: JPEG XR 32-bit coefficient range", ErrInvalid)
+							}
+							out[o+3] = uint16(min(aHigh, max(0, (ay0+aRound)>>aScale)))
+						}
 					}
 				case 3:
 					i := 0
@@ -1455,9 +1546,15 @@ func (source *jxrRasterSource) decodeUnsignedFast(ctx context.Context, state *jx
 						o := i * stride
 						out[o], out[o+1], out[o+2], out[o+3] = cv, mv, yv, kv
 					}
-					for ; i+4 <= n; i += 4 {
+					for i+4 <= n {
 						sx := xBase + i
 						idx := rowBase + (sx>>4)*vStride + (sx&12)<<2
+						if stride == 4 && sx&7 == 0 && i+8 <= n {
+							if jxrPackCMYKInterleaved8(data[idx:], out[i*4:i*4+32], int32(halfOff), int32(round), high32, scale) {
+								i += 8
+								continue
+							}
+						}
 						s0, s1, s2, s3 := data[idx:idx+4], data[idx+256:idx+260], data[idx+512:idx+516], data[idx+768:idx+772]
 						o := i * stride
 						acc := (uint32(s0[0]) + jxrSafePixelInt32Limit) | (uint32(s0[1]) + jxrSafePixelInt32Limit) | (uint32(s0[2]) + jxrSafePixelInt32Limit) | (uint32(s0[3]) + jxrSafePixelInt32Limit) |
@@ -1477,6 +1574,7 @@ func (source *jxrRasterSource) decodeUnsignedFast(ctx context.Context, state *jx
 								out[o+3] = uint16(min(high32, max(0, (kv+negOff32)>>scale)))
 								o += stride
 							}
+							i += 4
 							continue
 						}
 						for k := range 4 {
@@ -1487,6 +1585,7 @@ func (source *jxrRasterSource) decodeUnsignedFast(ctx context.Context, state *jx
 							out[o], out[o+1], out[o+2], out[o+3] = cv, mv, yv, kv
 							o += stride
 						}
+						i += 4
 					}
 					for ; i < n; i++ {
 						sx := xBase + i
@@ -1510,9 +1609,15 @@ func (source *jxrRasterSource) decodeUnsignedFast(ctx context.Context, state *jx
 						o := i * stride
 						out[o], out[o+1], out[o+2], out[o+3] = cv, mv, yv, kv
 					}
-					for ; i+4 <= n; i += 4 {
+					for i+4 <= n {
 						sx := xBase + i
 						idx := rowBase + (sx>>4)*vStride + (sx&12)<<2
+						if stride == 4 && sx&7 == 0 && i+8 <= n {
+							if jxrPackCMYKDirectInterleaved8(data[idx:], out[i*4:i*4+32], offRound32, high32, scale) {
+								i += 8
+								continue
+							}
+						}
 						s0, s1, s2, s3 := data[idx:idx+4], data[idx+256:idx+260], data[idx+512:idx+516], data[idx+768:idx+772]
 						o := i * stride
 						acc := (uint32(s0[0]) + jxrSafePixelInt32Limit) | (uint32(s0[1]) + jxrSafePixelInt32Limit) | (uint32(s0[2]) + jxrSafePixelInt32Limit) | (uint32(s0[3]) + jxrSafePixelInt32Limit) |
@@ -1527,6 +1632,7 @@ func (source *jxrRasterSource) decodeUnsignedFast(ctx context.Context, state *jx
 								out[o+3] = uint16(min(high32, max(0, (s0[k]+offRound32)>>scale)))
 								o += stride
 							}
+							i += 4
 							continue
 						}
 						for k := range 4 {
@@ -1537,6 +1643,7 @@ func (source *jxrRasterSource) decodeUnsignedFast(ctx context.Context, state *jx
 							out[o], out[o+1], out[o+2], out[o+3] = cv, mv, yv, kv
 							o += stride
 						}
+						i += 4
 					}
 					for ; i < n; i++ {
 						sx := xBase + i
@@ -1549,7 +1656,7 @@ func (source *jxrRasterSource) decodeUnsignedFast(ctx context.Context, state *jx
 						out[o], out[o+1], out[o+2], out[o+3] = cv, mv, yv, kv
 					}
 				}
-				if alphaView != nil {
+				if alphaView != nil && !fusedAlpha {
 					axBase := start + aLeft
 					i := 0
 					for ; i < n && (axBase+i)&3 != 0; i++ {
@@ -1674,6 +1781,7 @@ func (source *jxrRasterSource) decodeFloat32Fast(ctx context.Context, state *jxr
 		aMantissa, aBias, aScaled = alphaPlane.plane.mantissa, alphaPlane.plane.exponent, alphaPlane.plane.scaled
 	}
 	mantissa, bias, scaled := p.mantissa, p.exponent, p.scaled
+	f32Params := makeJXRFloat32PackParams(mantissa, bias, scaled, aMantissa, aBias, aScaled)
 	ch := c.format.channels
 	dst := pixels.words
 	_ = data[maxIdx]
@@ -1701,6 +1809,8 @@ func (source *jxrRasterSource) decodeFloat32Fast(ctx context.Context, state *jxr
 				out := outRow[start*stride : end*stride]
 				_ = out[n*stride-1]
 				xBase := start + left
+				axBase := start + aLeft
+				fusedAlpha := alphaView != nil && (left&7) == (aLeft&7)
 				if h.color == 0 {
 					i := 0
 					for ; i < n && (xBase+i)&3 != 0; i++ {
@@ -1712,11 +1822,38 @@ func (source *jxrRasterSource) decodeFloat32Fast(ctx context.Context, state *jxr
 						if v == -1<<31 {
 							return fmt.Errorf("%w: JPEG XR 32-bit coefficient range", ErrInvalid)
 						}
-						out[i*stride] = jxrFloat32BitsFast(v, mantissa, bias)
+						o := i * stride
+						out[o] = jxrFloat32BitsFast(v, mantissa, bias)
+						if fusedAlpha {
+							ax := axBase + i
+							av := int64(aData[aRowBase+(ax>>4)*aStride+(ax&12)<<2+(ax&3)])
+							if aScaled {
+								av = (av + 3) >> 3
+							}
+							if av == -1<<31 {
+								return fmt.Errorf("%w: JPEG XR 32-bit coefficient range", ErrInvalid)
+							}
+							out[o+1] = jxrFloat32BitsFast(av, aMantissa, aBias)
+						}
 					}
-					for ; i+4 <= n; i += 4 {
+					for i+4 <= n {
 						sx := xBase + i
 						idx := rowBase + (sx>>4)*vStride + (sx&12)<<2
+						if sx&7 == 0 && i+8 <= n {
+							if stride == 1 {
+								if jxrPackFloat32Gray8(data[idx:], out[i:i+8], &f32Params) {
+									i += 8
+									continue
+								}
+							} else if fusedAlpha && stride == 2 {
+								ax := axBase + i
+								aIdx := aRowBase + (ax>>4)*aStride + (ax&12)<<2
+								if jxrPackFloat32GrayA8(data[idx:], aData[aIdx:], out[i*2:i*2+16], &f32Params) {
+									i += 8
+									continue
+								}
+							}
+						}
 						s := data[idx : idx+4]
 						o := i * stride
 						for k := range 4 {
@@ -1730,6 +1867,24 @@ func (source *jxrRasterSource) decodeFloat32Fast(ctx context.Context, state *jxr
 							out[o] = jxrFloat32BitsFast(v, mantissa, bias)
 							o += stride
 						}
+						if fusedAlpha {
+							ax := axBase + i
+							aIdx := aRowBase + (ax>>4)*aStride + (ax&12)<<2
+							as := aData[aIdx : aIdx+4]
+							ao := i*stride + 1
+							for k := range 4 {
+								av := int64(as[k])
+								if aScaled {
+									av = (av + 3) >> 3
+								}
+								if av == -1<<31 {
+									return fmt.Errorf("%w: JPEG XR 32-bit coefficient range", ErrInvalid)
+								}
+								out[ao] = jxrFloat32BitsFast(av, aMantissa, aBias)
+								ao += stride
+							}
+						}
+						i += 4
 					}
 					for ; i < n; i++ {
 						sx := xBase + i
@@ -1740,7 +1895,19 @@ func (source *jxrRasterSource) decodeFloat32Fast(ctx context.Context, state *jxr
 						if v == -1<<31 {
 							return fmt.Errorf("%w: JPEG XR 32-bit coefficient range", ErrInvalid)
 						}
-						out[i*stride] = jxrFloat32BitsFast(v, mantissa, bias)
+						o := i * stride
+						out[o] = jxrFloat32BitsFast(v, mantissa, bias)
+						if fusedAlpha {
+							ax := axBase + i
+							av := int64(aData[aRowBase+(ax>>4)*aStride+(ax&12)<<2+(ax&3)])
+							if aScaled {
+								av = (av + 3) >> 3
+							}
+							if av == -1<<31 {
+								return fmt.Errorf("%w: JPEG XR 32-bit coefficient range", ErrInvalid)
+							}
+							out[o+1] = jxrFloat32BitsFast(av, aMantissa, aBias)
+						}
 					}
 				} else {
 					i := 0
@@ -1765,10 +1932,36 @@ func (source *jxrRasterSource) decodeFloat32Fast(ctx context.Context, state *jxr
 						out[o] = jxrFloat32BitsFast(r, mantissa, bias)
 						out[o+1] = jxrFloat32BitsFast(g, mantissa, bias)
 						out[o+2] = jxrFloat32BitsFast(b, mantissa, bias)
+						if fusedAlpha {
+							ax := axBase + i
+							av := int64(aData[aRowBase+(ax>>4)*aStride+(ax&12)<<2+(ax&3)])
+							if aScaled {
+								av = (av + 3) >> 3
+							}
+							if av == -1<<31 {
+								return fmt.Errorf("%w: JPEG XR 32-bit coefficient range", ErrInvalid)
+							}
+							out[o+3] = jxrFloat32BitsFast(av, aMantissa, aBias)
+						}
 					}
-					for ; i+4 <= n; i += 4 {
+					for i+4 <= n {
 						sx := xBase + i
 						idx := rowBase + (sx>>4)*vStride + (sx&12)<<2
+						if sx&7 == 0 && i+8 <= n {
+							if stride == 3 {
+								if jxrPackFloat32RGB8(data[idx:], out[i*3:i*3+24], &f32Params) {
+									i += 8
+									continue
+								}
+							} else if fusedAlpha && stride == 4 {
+								ax := axBase + i
+								aIdx := aRowBase + (ax>>4)*aStride + (ax&12)<<2
+								if jxrPackFloat32RGBA8(data[idx:], aData[aIdx:], out[i*4:i*4+32], &f32Params) {
+									i += 8
+									continue
+								}
+							}
+						}
 						s0, s1, s2 := data[idx:idx+4], data[idx+256:idx+260], data[idx+512:idx+516]
 						o := i * stride
 						for k := range 4 {
@@ -1791,6 +1984,24 @@ func (source *jxrRasterSource) decodeFloat32Fast(ctx context.Context, state *jxr
 							out[o+2] = jxrFloat32BitsFast(b, mantissa, bias)
 							o += stride
 						}
+						if fusedAlpha {
+							ax := axBase + i
+							aIdx := aRowBase + (ax>>4)*aStride + (ax&12)<<2
+							as := aData[aIdx : aIdx+4]
+							ao := i*stride + 3
+							for k := range 4 {
+								av := int64(as[k])
+								if aScaled {
+									av = (av + 3) >> 3
+								}
+								if av == -1<<31 {
+									return fmt.Errorf("%w: JPEG XR 32-bit coefficient range", ErrInvalid)
+								}
+								out[ao] = jxrFloat32BitsFast(av, aMantissa, aBias)
+								ao += stride
+							}
+						}
+						i += 4
 					}
 					for ; i < n; i++ {
 						sx := xBase + i
@@ -1813,10 +2024,20 @@ func (source *jxrRasterSource) decodeFloat32Fast(ctx context.Context, state *jxr
 						out[o] = jxrFloat32BitsFast(r, mantissa, bias)
 						out[o+1] = jxrFloat32BitsFast(g, mantissa, bias)
 						out[o+2] = jxrFloat32BitsFast(b, mantissa, bias)
+						if fusedAlpha {
+							ax := axBase + i
+							av := int64(aData[aRowBase+(ax>>4)*aStride+(ax&12)<<2+(ax&3)])
+							if aScaled {
+								av = (av + 3) >> 3
+							}
+							if av == -1<<31 {
+								return fmt.Errorf("%w: JPEG XR 32-bit coefficient range", ErrInvalid)
+							}
+							out[o+3] = jxrFloat32BitsFast(av, aMantissa, aBias)
+						}
 					}
 				}
-				if alphaView != nil {
-					axBase := start + aLeft
+				if alphaView != nil && !fusedAlpha {
 					for i := range n {
 						ax := axBase + i
 						v := int64(aData[aRowBase+(ax>>4)*aStride+(ax&12)<<2+(ax&3)])
@@ -1827,6 +2048,265 @@ func (source *jxrRasterSource) decodeFloat32Fast(ctx context.Context, state *jxr
 							return fmt.Errorf("%w: JPEG XR 32-bit coefficient range", ErrInvalid)
 						}
 						out[i*stride+ch] = jxrFloat32BitsFast(v, aMantissa, aBias)
+					}
+				}
+			}
+		}
+		return runCtx.Err()
+	}
+	var err error
+	if source.primary.workers > 1 && ht >= 32 && w*ht >= 16384 {
+		workers, chunkRows, tasks := jxrMacroChunkPlan(ht, 16, source.primary.workers)
+		err = runJXRWorkers(ctx, workers, tasks, func(runCtx context.Context, task int) error {
+			startY := task * chunkRows
+			return runRows(runCtx, startY, min(startY+chunkRows, ht))
+		})
+	} else {
+		err = runRows(ctx, 0, ht)
+	}
+	if err != nil {
+		return true, err
+	}
+	return true, ctx.Err()
+}
+
+// decodeFloat16Fast 对无旋转无子采样的半精度浮点灰度及RGB格式执行向量化逆变换、位组装及透明度单趟融合写出
+// 入参: ctx Context, state 主码流重建状态, views 主平面样本视图, alphaView 透明度样本视图, alphaHeader 透明度图像头, alphaPlane 透明度平面, pixels 目标像素存储
+// 返回: bool 是否已由快路径完成, error 数值范围或取消错误
+func (source *jxrRasterSource) decodeFloat16Fast(ctx context.Context, state *jxrCoefficientImage, views []jxrComponentView, alphaView *jxrComponentView, alphaHeader *jxrHeader, alphaPlane *jxrCoefficients, pixels *imageComponents) (bool, error) {
+	c := &source.container
+	h, p := &state.header, &state.primary.plane
+	if c.format.number != jxrHalf || c.transform != 0 || h.depth != 4 || pixels.words != nil || pixels.values == nil {
+		return false, nil
+	}
+	if !((h.color == 0 && p.color == 0 && p.channels == 1 && c.format.channels == 1) || (h.color == 7 && p.color == 3 && p.channels == 3 && c.format.channels == 3)) {
+		return false, nil
+	}
+	w, ht := int(c.width), int(c.height)
+	left, top := int(h.left), int(h.top)
+	if w <= 0 || ht <= 0 || left < 0 || top < 0 || len(views) != p.channels || len(views[0].data) == 0 {
+		return false, nil
+	}
+	vStride, vCols := views[0].stride, views[0].columns
+	if left+w > views[0].width || top+ht > views[0].height {
+		return false, nil
+	}
+	for i := range views {
+		v := &views[i]
+		if len(v.data) != len(views[0].data) || &v.data[0] != &views[0].data[0] || v.xShift != 4 || v.yShift != 4 || v.micro != 4 || v.stride != vStride || v.columns != vCols || v.offset != i*256 {
+			return false, nil
+		}
+	}
+	data := views[0].data
+	maxIdx := ((top+ht-1)>>4*vCols+(left+w-1)>>4)*vStride + (p.channels-1)*256 + 255
+	if maxIdx >= len(data) {
+		return false, nil
+	}
+	stride := c.format.channels
+	if pixels.alpha {
+		stride++
+	}
+	if len(pixels.values) < w*ht*stride || pixels.alpha != (alphaView != nil) {
+		return false, nil
+	}
+	var aData []int32
+	var aStride, aCols, aOffset, aLeft, aTop int
+	var aScaled bool
+	if alphaView != nil {
+		if alphaPlane == nil || alphaHeader.depth != 4 || alphaPlane.plane.color != 0 || alphaPlane.plane.channels != 1 {
+			return false, nil
+		}
+		aLeft, aTop = int(alphaHeader.left), int(alphaHeader.top)
+		if len(alphaView.data) == 0 || alphaView.xShift != 4 || alphaView.yShift != 4 || alphaView.micro != 4 || aLeft < 0 || aTop < 0 || aLeft+w > alphaView.width || aTop+ht > alphaView.height {
+			return false, nil
+		}
+		aData, aStride, aCols, aOffset = alphaView.data, alphaView.stride, alphaView.columns, alphaView.offset
+		aMaxIdx := ((aTop+ht-1)>>4*aCols+(aLeft+w-1)>>4)*aStride + aOffset + 255
+		if aMaxIdx >= len(aData) {
+			return false, nil
+		}
+		_ = aData[aMaxIdx]
+		aScaled = alphaPlane.plane.scaled
+	}
+	scaled := p.scaled
+	ch := c.format.channels
+	dst := pixels.values
+	_ = data[maxIdx]
+	runRows := func(runCtx context.Context, startY, endY int) error {
+		for y := startY; y < endY; y++ {
+			if err := runCtx.Err(); err != nil {
+				return err
+			}
+			sy := y + top
+			rowBase := (sy>>4)*vCols*vStride + (sy&12)<<4 + (sy&3)<<2
+			aRowBase := 0
+			if alphaView != nil {
+				ay := y + aTop
+				aRowBase = (ay>>4)*aCols*aStride + aOffset + (ay&12)<<4 + (ay&3)<<2
+			}
+			outRow := dst[y*w*stride : (y+1)*w*stride]
+			for start := 0; start < w; start += 1024 {
+				if start > 0 {
+					if err := runCtx.Err(); err != nil {
+						return err
+					}
+				}
+				end := min(start+1024, w)
+				n := end - start
+				out := outRow[start*stride : end*stride]
+				_ = out[n*stride-1]
+				xBase := start + left
+				axBase := start + aLeft
+				fusedAlpha := alphaView != nil && (left&7) == (aLeft&7)
+				if h.color == 0 {
+					i := 0
+					for ; i < n && (xBase+i)&3 != 0; i++ {
+						sx := xBase + i
+						o := i * stride
+						out[o] = jxrFloat16AssembleInt32(data[rowBase+(sx>>4)*vStride+(sx&12)<<2+(sx&3)], scaled)
+						if fusedAlpha {
+							ax := axBase + i
+							out[o+1] = jxrFloat16AssembleInt32(aData[aRowBase+(ax>>4)*aStride+(ax&12)<<2+(ax&3)], aScaled)
+						}
+					}
+					for i+4 <= n {
+						sx := xBase + i
+						idx := rowBase + (sx>>4)*vStride + (sx&12)<<2
+						if sx&7 == 0 && i+8 <= n {
+							if stride == 1 {
+								if jxrPackFloat16Gray8(data[idx:], out[i:i+8], scaled) {
+									i += 8
+									continue
+								}
+							} else if fusedAlpha && stride == 2 {
+								ax := axBase + i
+								aIdx := aRowBase + (ax>>4)*aStride + (ax&12)<<2
+								if jxrPackFloat16GrayA8(data[idx:], aData[aIdx:], out[i*2:i*2+16], scaled, aScaled) {
+									i += 8
+									continue
+								}
+							}
+						}
+						s := data[idx : idx+4]
+						o := i * stride
+						for k := range 4 {
+							out[o] = jxrFloat16AssembleInt32(s[k], scaled)
+							o += stride
+						}
+						if fusedAlpha {
+							ax := axBase + i
+							aIdx := aRowBase + (ax>>4)*aStride + (ax&12)<<2
+							as := aData[aIdx : aIdx+4]
+							ao := i*stride + 1
+							for k := range 4 {
+								out[ao] = jxrFloat16AssembleInt32(as[k], aScaled)
+								ao += stride
+							}
+						}
+						i += 4
+					}
+					for ; i < n; i++ {
+						sx := xBase + i
+						o := i * stride
+						out[o] = jxrFloat16AssembleInt32(data[rowBase+(sx>>4)*vStride+(sx&12)<<2+(sx&3)], scaled)
+						if fusedAlpha {
+							ax := axBase + i
+							out[o+1] = jxrFloat16AssembleInt32(aData[aRowBase+(ax>>4)*aStride+(ax&12)<<2+(ax&3)], aScaled)
+						}
+					}
+				} else {
+					i := 0
+					for ; i < n && (xBase+i)&3 != 0; i++ {
+						sx := xBase + i
+						idx := rowBase + (sx>>4)*vStride + (sx&12)<<2 + (sx & 3)
+						v0, v1, v2 := int64(data[idx]), int64(data[idx+256]), int64(data[idx+512])
+						t := -v1
+						g := v0 - (t >> 1)
+						r := t + g - ((v2 + 1) >> 1)
+						b := v2 + r
+						if ((uint64(t)+jxrInt32Bias)|(uint64(g)+jxrInt32Bias)|(uint64(r)+jxrInt32Bias)|(uint64(b)+jxrInt32Bias))>>32 != 0 {
+							return fmt.Errorf("%w: JPEG XR 32-bit coefficient range", ErrInvalid)
+						}
+						o := i * stride
+						out[o] = jxrFloat16AssembleInt32(int32(r), scaled)
+						out[o+1] = jxrFloat16AssembleInt32(int32(g), scaled)
+						out[o+2] = jxrFloat16AssembleInt32(int32(b), scaled)
+						if fusedAlpha {
+							ax := axBase + i
+							out[o+3] = jxrFloat16AssembleInt32(aData[aRowBase+(ax>>4)*aStride+(ax&12)<<2+(ax&3)], aScaled)
+						}
+					}
+					for i+4 <= n {
+						sx := xBase + i
+						idx := rowBase + (sx>>4)*vStride + (sx&12)<<2
+						if sx&7 == 0 && i+8 <= n {
+							if stride == 3 {
+								if jxrPackFloat16RGB8(data[idx:], out[i*3:i*3+24], scaled) {
+									i += 8
+									continue
+								}
+							} else if fusedAlpha && stride == 4 {
+								ax := axBase + i
+								aIdx := aRowBase + (ax>>4)*aStride + (ax&12)<<2
+								if jxrPackFloat16RGBA8(data[idx:], aData[aIdx:], out[i*4:i*4+32], scaled, aScaled) {
+									i += 8
+									continue
+								}
+							}
+						}
+						s0, s1, s2 := data[idx:idx+4], data[idx+256:idx+260], data[idx+512:idx+516]
+						o := i * stride
+						for k := range 4 {
+							v0, v1, v2 := int64(s0[k]), int64(s1[k]), int64(s2[k])
+							t := -v1
+							g := v0 - (t >> 1)
+							r := t + g - ((v2 + 1) >> 1)
+							b := v2 + r
+							if ((uint64(t)+jxrInt32Bias)|(uint64(g)+jxrInt32Bias)|(uint64(r)+jxrInt32Bias)|(uint64(b)+jxrInt32Bias))>>32 != 0 {
+								return fmt.Errorf("%w: JPEG XR 32-bit coefficient range", ErrInvalid)
+							}
+							out[o] = jxrFloat16AssembleInt32(int32(r), scaled)
+							out[o+1] = jxrFloat16AssembleInt32(int32(g), scaled)
+							out[o+2] = jxrFloat16AssembleInt32(int32(b), scaled)
+							o += stride
+						}
+						if fusedAlpha {
+							ax := axBase + i
+							aIdx := aRowBase + (ax>>4)*aStride + (ax&12)<<2
+							as := aData[aIdx : aIdx+4]
+							ao := i*stride + 3
+							for k := range 4 {
+								out[ao] = jxrFloat16AssembleInt32(as[k], aScaled)
+								ao += stride
+							}
+						}
+						i += 4
+					}
+					for ; i < n; i++ {
+						sx := xBase + i
+						idx := rowBase + (sx>>4)*vStride + (sx&12)<<2 + (sx & 3)
+						v0, v1, v2 := int64(data[idx]), int64(data[idx+256]), int64(data[idx+512])
+						t := -v1
+						g := v0 - (t >> 1)
+						r := t + g - ((v2 + 1) >> 1)
+						b := v2 + r
+						if ((uint64(t)+jxrInt32Bias)|(uint64(g)+jxrInt32Bias)|(uint64(r)+jxrInt32Bias)|(uint64(b)+jxrInt32Bias))>>32 != 0 {
+							return fmt.Errorf("%w: JPEG XR 32-bit coefficient range", ErrInvalid)
+						}
+						o := i * stride
+						out[o] = jxrFloat16AssembleInt32(int32(r), scaled)
+						out[o+1] = jxrFloat16AssembleInt32(int32(g), scaled)
+						out[o+2] = jxrFloat16AssembleInt32(int32(b), scaled)
+						if fusedAlpha {
+							ax := axBase + i
+							out[o+3] = jxrFloat16AssembleInt32(aData[aRowBase+(ax>>4)*aStride+(ax&12)<<2+(ax&3)], aScaled)
+						}
+					}
+				}
+				if alphaView != nil && !fusedAlpha {
+					for i := range n {
+						ax := axBase + i
+						out[i*stride+ch] = jxrFloat16AssembleInt32(aData[aRowBase+(ax>>4)*aStride+(ax&12)<<2+(ax&3)], aScaled)
 					}
 				}
 			}

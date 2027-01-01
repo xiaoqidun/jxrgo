@@ -1,4 +1,4 @@
-// Copyright 2026 肖其顿 (XIAO QI DUN)
+// Copyright 2026-2027 肖其顿 (XIAO QI DUN)
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -58,10 +58,25 @@ type jxrSeparateTileInput struct {
 	output [2]jxrStreamOutput
 }
 
-// encodeJXRSeparateAlpha 将颜色与透明度写入独立码流，共用输入、已编码数据和封装的容量预算
+// encodeJXRSeparateAlpha 将颜色与透明度写入独立码流并返回独占JXR文件字节，单次精确拼接消除多余整包拷贝
 // 入参: ctx Context, raster 原生图像, options 文件编码选项
 // 返回: []byte 完整JXR文件, error 参数、精度、资源或取消错误
 func encodeJXRSeparateAlpha(ctx context.Context, raster *Raster, options EncodeOptions) ([]byte, error) {
+	return encodeJXRSeparateAlphaCore(ctx, nil, raster, options)
+}
+
+// encodeJXRSeparateAlphaTo 将颜色与透明度写入独立码流并流式拼装写出到目标输出流，消除容器封装整包拷贝
+// 入参: ctx Context, w 目标输出流, raster 原生图像, options 文件编码选项
+// 返回: error 参数、精度、资源、取消或写入错误
+func encodeJXRSeparateAlphaTo(ctx context.Context, w io.Writer, raster *Raster, options EncodeOptions) error {
+	_, err := encodeJXRSeparateAlphaCore(ctx, w, raster, options)
+	return err
+}
+
+// encodeJXRSeparateAlphaCore 共用独立透明度流式容器写出与精确切片拼装
+// 入参: ctx Context, w 非空时流式直写否则返回切片, raster 原生图像, options 文件编码选项
+// 返回: []byte w为空时的独占JXR文件切片, error 参数、精度、资源、取消或写入错误
+func encodeJXRSeparateAlphaCore(ctx context.Context, w io.Writer, raster *Raster, options EncodeOptions) ([]byte, error) {
 	if err := checkJXREncodeOptions(options); err != nil {
 		return nil, err
 	}
@@ -116,16 +131,19 @@ func encodeJXRSeparateAlpha(ctx context.Context, raster *Raster, options EncodeO
 		return nil, &LimitError{Resource: "separate alpha primary plan memory", Limit: mainOutput.stream.maxMemory, Required: jxrSaturatedAdd(main.headerWork(), 1)}
 	}
 	mainOutput.stream.maxMemory -= main.headerWork()
-	codedPrimary, err := encodeJXRNative(ctx, &primary, main, mainOutput)
+	mainEnc, mainHdr, _, _, _, err := encodeJXRNativePackets(ctx, &primary, main, mainOutput)
 	if err != nil {
 		return nil, err
 	}
+	defer mainEnc.close()
+	mainSize := uint64(len(mainHdr)) + mainEnc.payloadBytes
+	mainHeld := uint64(cap(mainHdr)) + mainEnc.payloadBytes
 	settingsWork, err := mainOutput.stream.tileWork(ctx, limits.MaxMemoryBytes)
 	if err != nil {
 		return nil, err
 	}
 	retained := inputWork + alphaOptionsWork
-	for _, amount := range []uint64{uint64(cap(codedPrimary)), main.headerWork(), settingsWork} {
+	for _, amount := range []uint64{mainHeld, main.headerWork(), settingsWork} {
 		if amount >= limits.MaxMemoryBytes-retained {
 			return nil, &LimitError{Resource: "separate alpha retained primary memory", Limit: limits.MaxMemoryBytes, Required: jxrSaturatedAdd(retained, jxrSaturatedAdd(amount, 1))}
 		}
@@ -143,15 +161,18 @@ func encodeJXRSeparateAlpha(ctx context.Context, raster *Raster, options EncodeO
 		return nil, &LimitError{Resource: "separate alpha secondary plan memory", Limit: alphaOutput.stream.maxMemory, Required: jxrSaturatedAdd(secondary.headerWork(), 1)}
 	}
 	alphaOutput.stream.maxMemory -= secondary.headerWork()
-	codedAlpha, err := encodeJXRNative(ctx, alpha, secondary, alphaOutput)
+	alphaEnc, alphaHdr, _, _, _, err := encodeJXRNativePackets(ctx, alpha, secondary, alphaOutput)
 	if err != nil {
 		return nil, err
 	}
+	defer alphaEnc.close()
+	alphaSize := uint64(len(alphaHdr)) + alphaEnc.payloadBytes
+	alphaHeld := uint64(cap(alphaHdr)) + alphaEnc.payloadBytes
 	alphaSettings, err := alphaOutput.stream.tileWork(ctx, limits.MaxMemoryBytes)
 	if err != nil {
 		return nil, err
 	}
-	for _, amount := range []uint64{alphaWork, uint64(cap(codedAlpha)), secondary.headerWork(), alphaSettings, 32768} {
+	for _, amount := range []uint64{alphaWork, alphaHeld, secondary.headerWork(), alphaSettings, 32768} {
 		if amount >= limits.MaxMemoryBytes-retained {
 			return nil, &LimitError{Resource: "separate alpha container working memory", Limit: limits.MaxMemoryBytes, Required: jxrSaturatedAdd(retained, jxrSaturatedAdd(amount, 1))}
 		}
@@ -162,14 +183,87 @@ func encodeJXRSeparateAlpha(ctx context.Context, raster *Raster, options EncodeO
 		return nil, &LimitError{Resource: "separate alpha container metadata memory", Limit: limits.MaxMemoryBytes, Required: max(required, jxrSaturatedAdd(nextRetained, 1))}
 	}
 	retained = nextRetained
-	c := jxrContainer{width: main.header.width, height: main.header.height, format: format, pixelFormat: identifier, transform: uint32(main.header.transform), image: codedPrimary, alpha: codedAlpha, profiles: main.profiles, imageBands: uint32(main.primary.bands), alphaBands: uint32(secondary.primary.bands)}
+	c := jxrContainer{width: main.header.width, height: main.header.height, format: format, pixelFormat: identifier, transform: uint32(main.header.transform), profiles: main.profiles, imageBands: uint32(main.primary.bands), alphaBands: uint32(secondary.primary.bands)}
 	c.setInfoMetadata(jxrWithContainerMetadata(raster.info, &options))
-	w := newJXRBitWriter(ctx, mainOutput.stream.maxBytes, limits.MaxMemoryBytes-retained)
-	writeJXRContainer(&w, &c, limits.MaxPixels)
-	if w.err != nil {
-		return nil, w.err
+	prefixMem := limits.MaxMemoryBytes - retained
+	exifNode, gpsNode, err := checkJXRContainerMetadataLayout(ctx, &c, limits.MaxPixels, prefixMem, true)
+	if err != nil {
+		return nil, err
 	}
-	return w.data, ctx.Err()
+	channels := format.channels
+	if format.alpha {
+		channels++
+	}
+	if err := mainEnc.stream.checkProfileList(main.profiles, format.alpha, channels); err != nil {
+		return nil, err
+	}
+	pw := newJXRBitWriter(ctx, mainOutput.stream.maxBytes, prefixMem)
+	if pw.err != nil {
+		return nil, pw.err
+	}
+	var offsets jxrContainerOffsets
+	writeJXRContainerBytes(&pw, &c, true, true, &offsets, exifNode, gpsNode)
+	if pw.err != nil {
+		return nil, pw.err
+	}
+	prefix := pw.data
+	maxOut := min(mainOutput.stream.maxBytes, uint64(math.MaxUint32))
+	if mainSize > maxOut || uint64(len(prefix)) > maxOut-mainSize {
+		return nil, &LimitError{Resource: "max output bytes", Limit: maxOut, Required: jxrSaturatedAdd(uint64(len(prefix)), mainSize), Detail: "separate alpha main stream size"}
+	}
+	pos := uint64(len(prefix)) + mainSize
+	padMain := false
+	if pos&1 != 0 {
+		if pos >= maxOut {
+			return nil, &LimitError{Resource: "max output bytes", Limit: maxOut, Required: jxrSaturatedAdd(pos, 1), Detail: "separate alpha alignment"}
+		}
+		pos++
+		padMain = true
+	}
+	alphaOffset := pos
+	if alphaSize > maxOut-pos {
+		return nil, &LimitError{Resource: "max output bytes", Limit: maxOut, Required: jxrSaturatedAdd(pos, alphaSize), Detail: "separate alpha file size"}
+	}
+	totalBytes := pos + alphaSize
+	binary.LittleEndian.PutUint32(prefix[offsets.imageSize:], uint32(mainSize))
+	binary.LittleEndian.PutUint32(prefix[offsets.alphaOffset:], uint32(alphaOffset))
+	binary.LittleEndian.PutUint32(prefix[offsets.alphaSize:], uint32(alphaSize))
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if w != nil {
+		if err := writeEncoderOutput(ctx, w, prefix); err != nil {
+			return nil, err
+		}
+		if err := writeEncoderOutput(ctx, w, mainHdr); err != nil {
+			return nil, err
+		}
+		if err := mainEnc.writePayloadTo(ctx, w); err != nil {
+			return nil, err
+		}
+		if padMain {
+			if err := writeEncoderOutput(ctx, w, []byte{0}); err != nil {
+				return nil, err
+			}
+		}
+		if err := writeEncoderOutput(ctx, w, alphaHdr); err != nil {
+			return nil, err
+		}
+		return nil, alphaEnc.writePayloadTo(ctx, w)
+	}
+	if totalBytes > prefixMem || totalBytes > uint64(^uint(0)>>1) {
+		return nil, &LimitError{Resource: "max memory bytes", Limit: prefixMem, Required: totalBytes, Detail: "separate alpha file memory"}
+	}
+	out := make([]byte, 0, int(totalBytes))
+	out = append(out, prefix...)
+	out = append(out, mainHdr...)
+	out = mainEnc.appendPayload(out)
+	if padMain {
+		out = append(out, 0)
+	}
+	out = append(out, alphaHdr...)
+	out = alphaEnc.appendPayload(out)
+	return out, ctx.Err()
 }
 
 // newJXRAlphaRaster 创建标准单平面独立透明度光栅，十位格式采用RGB输出及单分量内部主平面

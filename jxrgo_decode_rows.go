@@ -1,4 +1,4 @@
-// Copyright 2026 肖其顿 (XIAO QI DUN)
+// Copyright 2026-2027 肖其顿 (XIAO QI DUN)
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -19,6 +19,7 @@ import (
 	"fmt"
 	"image"
 	"io"
+	"slices"
 	"sync"
 )
 
@@ -1347,7 +1348,9 @@ func (d *Decoder) decodeRowsHardTiles(ctx context.Context, target *Raster, plan 
 	}
 	available := plan.remaining + plan.cacheWork + plan.alphaWork
 	var tileCounts, passWorkers [2]int
-	var maxWorks [2]uint64
+	var tileWorkBuf [2][64]uint64
+	var tileWorks [2][]uint64
+	var topBuf [32]uint64
 	for pass := range passes {
 		source := &sources[pass]
 		s := &source.primary
@@ -1356,10 +1359,28 @@ func (d *Decoder) decodeRowsHardTiles(ctx context.Context, target *Raster, plan 
 		if tiles < 1 || pass == 0 && tiles <= 1 || tiles > 1 && (!h.index || !h.hardTiles && h.overlap != 0) {
 			return false, nil
 		}
-		if (s.primary.color == 1 || s.primary.color == 2) && (h.color == 3 || h.color == 7) {
+		upsample := (s.primary.color == 1 || s.primary.color == 2) && (h.color == 3 || h.color == 7)
+		if upsample && (h.left%2 != 0 || s.primary.color == 1 && h.top%2 != 0) {
 			return false, nil
 		}
-		maxWork := uint64(0)
+		extra := uint64(4096)
+		if s.input != nil {
+			extra += jxrReaderAtWork
+		}
+		var works []uint64
+		if tiles <= len(tileWorkBuf[pass]) {
+			works = tileWorkBuf[pass][:tiles]
+		} else {
+			if uint64(tiles)*8 >= available {
+				return false, nil
+			}
+			works = make([]uint64, tiles)
+		}
+		limitW := resolveJXRWorkers(d.workers, tiles)
+		topNeeds := topBuf[:0]
+		if limitW > len(topBuf) {
+			topNeeds = make([]uint64, 0, limitW)
+		}
 		for tile := range tiles {
 			if err := ctx.Err(); err != nil {
 				return true, err
@@ -1372,31 +1393,58 @@ func (d *Decoder) decodeRowsHardTiles(ctx context.Context, target *Raster, plan 
 				if coded.Min.X%2 != 0 || coded.Max.X%2 != 0 || color == 1 && (coded.Min.Y%2 != 0 || coded.Max.Y%2 != 0) {
 					return false, nil
 				}
+			} else if upsample {
+				if coded.Min.X%2 != 0 || s.primary.color == 1 && coded.Min.Y%2 != 0 {
+					return false, nil
+				}
 			}
 			tileWork := selected.regionDecodeWork()
-			if tileWork == ^uint64(0) {
+			if tileWork == ^uint64(0) || tileWork > ^uint64(0)-extra {
 				return false, nil
 			}
-			if tileWork > maxWork {
-				maxWork = tileWork
+			need := tileWork + extra
+			if need > available {
+				return false, nil
+			}
+			works[tile] = tileWork
+			if len(topNeeds) < limitW {
+				topNeeds = append(topNeeds, need)
+			} else {
+				minIdx := 0
+				for i := 1; i < len(topNeeds); i++ {
+					if topNeeds[i] < topNeeds[minIdx] {
+						minIdx = i
+					}
+				}
+				if need > topNeeds[minIdx] {
+					topNeeds[minIdx] = need
+				}
 			}
 		}
-		extra := uint64(4096)
-		if s.input != nil {
-			extra += jxrReaderAtWork
+		slices.SortFunc(topNeeds, func(a, b uint64) int {
+			if a > b {
+				return -1
+			}
+			if a < b {
+				return 1
+			}
+			return 0
+		})
+		workers, sum := 0, uint64(0)
+		for _, need := range topNeeds {
+			if need > available-sum {
+				break
+			}
+			sum += need
+			workers++
 		}
-		if maxWork > ^uint64(0)-extra {
-			return false, nil
-		}
-		perWorker := maxWork + extra
-		if perWorker > available {
-			return false, nil
-		}
-		workers := budgetJXRWorkers(resolveJXRWorkers(d.workers, tiles), available, perWorker)
 		if pass == 0 && workers <= 1 {
 			return false, nil
 		}
-		tileCounts[pass], passWorkers[pass], maxWorks[pass] = tiles, workers, maxWork
+		if workers < 1 {
+			return false, nil
+		}
+		tileCounts[pass], passWorkers[pass], tileWorks[pass] = tiles, workers, works
 	}
 	transform := uint8(d.source.container.transform)
 	bounds := target.Bounds()
@@ -1405,7 +1453,7 @@ func (d *Decoder) decodeRowsHardTiles(ctx context.Context, target *Raster, plan 
 		h := &source.primary.header
 		width, height := int(h.width), int(h.height)
 		alphaOnly := pass != 0
-		tileLimit := maxWorks[pass]
+		works := tileWorks[pass]
 		var slotInputs []*jxrReaderAt
 		if passWorkers[pass] > 1 && source.primary.input != nil {
 			slotInputs = make([]*jxrReaderAt, passWorkers[pass])
@@ -1426,7 +1474,7 @@ func (d *Decoder) decodeRowsHardTiles(ctx context.Context, target *Raster, plan 
 				selected.container.imageInput = in
 			}
 			selected.setWorkers(1)
-			return selected.copyRegionTile(runCtx, target, coded.Min, bounds, width, height, transform, alphaOnly, tileLimit)
+			return selected.copyRegionTile(runCtx, target, coded.Min, bounds, width, height, transform, alphaOnly, works[tile])
 		}); err != nil {
 			return true, err
 		}
@@ -2112,11 +2160,15 @@ func (d *Decoder) decodeRowsSoftTilesParallel(ctx context.Context, target *Raste
 		return false, nil
 	}
 	bandRows := min(16, height)
-	if tileCols > 1 && tileRows > 1 && maxWorkers > tileCols {
+	if tileRows > 1 && maxWorkers > tileCols {
 		firstTileH := int(h.rows[1] - h.rows[0])
-		wantTileRows := min(tileRows, min(4, (maxWorkers+tileCols-1)/tileCols))
+		maxTileRows, maxBand := 4, 48
+		if tileCols == 1 {
+			maxTileRows, maxBand = 8, 128
+		}
+		wantTileRows := min(tileRows, min(maxTileRows, (maxWorkers+tileCols-1)/tileCols))
 		if firstTileH > 0 {
-			bandRows = min(height, min(48, max(16, firstTileH*wantTileRows)))
+			bandRows = min(height, min(maxBand, max(16, firstTileH*wantTileRows)))
 		}
 	}
 	needFor := func(b int) uint64 {
@@ -2154,10 +2206,10 @@ func (d *Decoder) decodeRowsSoftTilesParallel(ctx context.Context, target *Raste
 	defer rawBand.release()
 	var sampleBand jxrCoefficientImage
 	sampleBand.header = rowHeader
-	sHigh0, sHighPool0 := getJXRInt32Buf(width * sampleCap * s.primary.channels * 256)
+	sHigh0, sHighPool0 := getJXRInt32BufRaw(width * sampleCap * s.primary.channels * 256)
 	sampleBand.primary = jxrCoefficients{plane: s.primary, longWord: h.longWord, high: sHigh0, highPool: sHighPool0}
 	if s.alpha != nil {
-		sHigh1, sHighPool1 := getJXRInt32Buf(width * sampleCap * s.alpha.channels * 256)
+		sHigh1, sHighPool1 := getJXRInt32BufRaw(width * sampleCap * s.alpha.channels * 256)
 		alpha := jxrCoefficients{plane: *s.alpha, longWord: h.longWord, high: sHigh1, highPool: sHighPool1}
 		sampleBand.alpha = &alpha
 	}
@@ -2220,12 +2272,13 @@ func (d *Decoder) decodeRowsSoftTilesParallel(ctx context.Context, target *Raste
 		rawWriteStart := lowEmitStart + pendingLow
 		cnt := 0
 		endTileRow := tileRow
-		if tileCols > 1 && nextRead == int(h.rows[tileRow]) {
+		if (tileCols > 1 || tileRows > 1) && nextRead == int(h.rows[tileRow]) {
 			for endTileRow < tileRows && int(h.rows[endTileRow+1])-nextRead <= bandRows {
 				endTileRow++
 			}
 		}
-		if endTileRow > tileRow {
+		batchTileRows := endTileRow - tileRow
+		if batchTileRows > 0 && (tileCols > 1 || batchTileRows > 1) {
 			if activeTileRow >= 0 {
 				for col := range readers {
 					releaseJXRRowReader(readers[col])
@@ -2234,7 +2287,7 @@ func (d *Decoder) decodeRowsSoftTilesParallel(ctx context.Context, target *Raste
 				activeTileRow = -1
 			}
 			cnt = int(h.rows[endTileRow]) - nextRead
-			batchTiles := (endTileRow - tileRow) * tileCols
+			batchTiles := batchTileRows * tileCols
 			w := resolveJXRWorkers(maxWorkers, batchTiles)
 			if entropySlack := available - bandMemUsed; entropyWork > 0 && w > tileCols {
 				maxTileRowWorkers := int(min(uint64(maxWorkers), (entropySlack/entropyWork)*uint64(tileCols)))

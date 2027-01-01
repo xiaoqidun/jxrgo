@@ -1,4 +1,4 @@
-// Copyright 2026 肖其顿 (XIAO QI DUN)
+// Copyright 2026-2027 肖其顿 (XIAO QI DUN)
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -6418,10 +6418,14 @@ func (d *Decoder) decodeDisplayDirectFloat32(ctx context.Context, state *jxrCoef
 		aMantissa, aBias, aScaled = alphaPlane.plane.mantissa, alphaPlane.plane.exponent, alphaPlane.plane.scaled
 	}
 	mantissa, bias, scaled := p.mantissa, p.exponent, p.scaled
+	f32Params := makeJXRFloat32PackParams(mantissa, bias, scaled, aMantissa, aBias, aScaled)
+	f32AlphaParams := makeJXRFloat32PackParams(aMantissa, aBias, aScaled, 0, 0, false)
 	data, vStride, vCols, vOffset := layout.data, layout.stride, layout.cols, layout.offset
 	aData, aStride, aCols, aOffset := aLayout.data, aLayout.stride, aLayout.cols, aLayout.offset
 	output := image.NewNRGBA64(image.Rect(0, 0, w, ht))
 	runRows := func(runCtx context.Context, startY, endY int) error {
+		var f32R, f32G, f32B, f32A [8]uint32
+		var wR, wG, wB, wA [8]uint16
 		for y := startY; y < endY; y++ {
 			if err := runCtx.Err(); err != nil {
 				return err
@@ -6445,6 +6449,8 @@ func (d *Decoder) decodeDisplayDirectFloat32(ctx context.Context, state *jxrCoef
 				dst := pixRow[start*8 : end*8]
 				_ = dst[n*8-1]
 				xBase := start + left
+				axBase := start + aLeft
+				fusedAlpha := alphaView != nil && (left&7) == (aLeft&7)
 				if h.color == 0 {
 					i := 0
 					for ; i < n && (xBase+i)&3 != 0; i++ {
@@ -6457,13 +6463,61 @@ func (d *Decoder) decodeDisplayDirectFloat32(ctx context.Context, state *jxrCoef
 							return fmt.Errorf("%w: JPEG XR 32-bit coefficient range", ErrInvalid)
 						}
 						gw := displayFloat32Word(jxrFloat32BitsFast(v, mantissa, bias), linear)
-						gh, gl := byte(gw>>8), byte(gw)
-						di := i * 8
-						dst[di], dst[di+1], dst[di+2], dst[di+3], dst[di+4], dst[di+5], dst[di+6], dst[di+7] = gh, gl, gh, gl, gh, gl, 0xff, 0xff
+						aw := uint16(0xffff)
+						if fusedAlpha {
+							ax := axBase + i
+							av := int64(aData[aRowBase+(ax>>4)*aStride+(ax&12)<<2+(ax&3)])
+							if aScaled {
+								av = (av + 3) >> 3
+							}
+							if av == -1<<31 {
+								return fmt.Errorf("%w: JPEG XR 32-bit coefficient range", ErrInvalid)
+							}
+							aw = displayFloat32Word(jxrFloat32BitsFast(av, aMantissa, aBias), false)
+						}
+						gw64 := uint64(gw)
+						binary.BigEndian.PutUint64(dst[i*8:], gw64<<48|gw64<<32|gw64<<16|uint64(aw))
 					}
-					for ; i+4 <= n; i += 4 {
+					for i+4 <= n {
 						sx := xBase + i
 						idx := rowBase + (sx>>4)*vStride + (sx&12)<<2
+						if sx&7 == 0 && i+8 <= n {
+							if jxrPackFloat32Gray8(data[idx:], f32G[:], &f32Params) {
+								jxrDisplayFloat32ToWord8(f32G[:], wG[:], linear)
+								if fusedAlpha {
+									ax := axBase + i
+									aIdx := aRowBase + (ax>>4)*aStride + (ax&12)<<2
+									if jxrPackFloat32Gray8(aData[aIdx:], f32A[:], &f32AlphaParams) {
+										jxrDisplayFloat32ToWord8(f32A[:], wA[:], false)
+									} else {
+										for k := range 8 {
+											ak := ax + k
+											av := int64(aData[aRowBase+(ak>>4)*aStride+(ak&12)<<2+(ak&3)])
+											if aScaled {
+												av = (av + 3) >> 3
+											}
+											if av == -1<<31 {
+												return fmt.Errorf("%w: JPEG XR 32-bit coefficient range", ErrInvalid)
+											}
+											wA[k] = displayFloat32Word(jxrFloat32BitsFast(av, aMantissa, aBias), false)
+										}
+									}
+									d := dst[i*8 : i*8+64]
+									for k := range 8 {
+										gw64 := uint64(wG[k])
+										binary.BigEndian.PutUint64(d[k*8:], gw64<<48|gw64<<32|gw64<<16|uint64(wA[k]))
+									}
+								} else {
+									d := dst[i*8 : i*8+64]
+									for k := range 8 {
+										gw64 := uint64(wG[k])
+										binary.BigEndian.PutUint64(d[k*8:], gw64<<48|gw64<<32|gw64<<16|0xffff)
+									}
+								}
+								i += 8
+								continue
+							}
+						}
 						s := data[idx : idx+4]
 						d := dst[i*8 : i*8+32]
 						for k := range 4 {
@@ -6475,10 +6529,22 @@ func (d *Decoder) decodeDisplayDirectFloat32(ctx context.Context, state *jxrCoef
 								return fmt.Errorf("%w: JPEG XR 32-bit coefficient range", ErrInvalid)
 							}
 							gw := displayFloat32Word(jxrFloat32BitsFast(v, mantissa, bias), linear)
-							gh, gl := byte(gw>>8), byte(gw)
-							di := k * 8
-							d[di], d[di+1], d[di+2], d[di+3], d[di+4], d[di+5], d[di+6], d[di+7] = gh, gl, gh, gl, gh, gl, 0xff, 0xff
+							aw := uint16(0xffff)
+							if fusedAlpha {
+								ak := axBase + i + k
+								av := int64(aData[aRowBase+(ak>>4)*aStride+(ak&12)<<2+(ak&3)])
+								if aScaled {
+									av = (av + 3) >> 3
+								}
+								if av == -1<<31 {
+									return fmt.Errorf("%w: JPEG XR 32-bit coefficient range", ErrInvalid)
+								}
+								aw = displayFloat32Word(jxrFloat32BitsFast(av, aMantissa, aBias), false)
+							}
+							gw64 := uint64(gw)
+							binary.BigEndian.PutUint64(d[k*8:], gw64<<48|gw64<<32|gw64<<16|uint64(aw))
 						}
+						i += 4
 					}
 					for ; i < n; i++ {
 						sx := xBase + i
@@ -6490,9 +6556,20 @@ func (d *Decoder) decodeDisplayDirectFloat32(ctx context.Context, state *jxrCoef
 							return fmt.Errorf("%w: JPEG XR 32-bit coefficient range", ErrInvalid)
 						}
 						gw := displayFloat32Word(jxrFloat32BitsFast(v, mantissa, bias), linear)
-						gh, gl := byte(gw>>8), byte(gw)
-						di := i * 8
-						dst[di], dst[di+1], dst[di+2], dst[di+3], dst[di+4], dst[di+5], dst[di+6], dst[di+7] = gh, gl, gh, gl, gh, gl, 0xff, 0xff
+						aw := uint16(0xffff)
+						if fusedAlpha {
+							ax := axBase + i
+							av := int64(aData[aRowBase+(ax>>4)*aStride+(ax&12)<<2+(ax&3)])
+							if aScaled {
+								av = (av + 3) >> 3
+							}
+							if av == -1<<31 {
+								return fmt.Errorf("%w: JPEG XR 32-bit coefficient range", ErrInvalid)
+							}
+							aw = displayFloat32Word(jxrFloat32BitsFast(av, aMantissa, aBias), false)
+						}
+						gw64 := uint64(gw)
+						binary.BigEndian.PutUint64(dst[i*8:], gw64<<48|gw64<<32|gw64<<16|uint64(aw))
 					}
 				} else {
 					i := 0
@@ -6516,12 +6593,60 @@ func (d *Decoder) decodeDisplayDirectFloat32(ctx context.Context, state *jxrCoef
 						rw := displayFloat32Word(jxrFloat32BitsFast(r, mantissa, bias), linear)
 						gw := displayFloat32Word(jxrFloat32BitsFast(g, mantissa, bias), linear)
 						bw := displayFloat32Word(jxrFloat32BitsFast(b, mantissa, bias), linear)
-						di := i * 8
-						dst[di], dst[di+1], dst[di+2], dst[di+3], dst[di+4], dst[di+5], dst[di+6], dst[di+7] = byte(rw>>8), byte(rw), byte(gw>>8), byte(gw), byte(bw>>8), byte(bw), 0xff, 0xff
+						aw := uint16(0xffff)
+						if fusedAlpha {
+							ax := axBase + i
+							av := int64(aData[aRowBase+(ax>>4)*aStride+(ax&12)<<2+(ax&3)])
+							if aScaled {
+								av = (av + 3) >> 3
+							}
+							if av == -1<<31 {
+								return fmt.Errorf("%w: JPEG XR 32-bit coefficient range", ErrInvalid)
+							}
+							aw = displayFloat32Word(jxrFloat32BitsFast(av, aMantissa, aBias), false)
+						}
+						binary.BigEndian.PutUint64(dst[i*8:], uint64(rw)<<48|uint64(gw)<<32|uint64(bw)<<16|uint64(aw))
 					}
-					for ; i+4 <= n; i += 4 {
+					for i+4 <= n {
 						sx := xBase + i
 						idx := rowBase + (sx>>4)*vStride + (sx&12)<<2
+						if sx&7 == 0 && i+8 <= n {
+							if jxrPackFloat32PlanarRGB8(data[idx:], f32R[:], f32G[:], f32B[:], &f32Params) {
+								jxrDisplayFloat32ToWord8(f32R[:], wR[:], linear)
+								jxrDisplayFloat32ToWord8(f32G[:], wG[:], linear)
+								jxrDisplayFloat32ToWord8(f32B[:], wB[:], linear)
+								if fusedAlpha {
+									ax := axBase + i
+									aIdx := aRowBase + (ax>>4)*aStride + (ax&12)<<2
+									if jxrPackFloat32Gray8(aData[aIdx:], f32A[:], &f32AlphaParams) {
+										jxrDisplayFloat32ToWord8(f32A[:], wA[:], false)
+									} else {
+										for k := range 8 {
+											ak := ax + k
+											av := int64(aData[aRowBase+(ak>>4)*aStride+(ak&12)<<2+(ak&3)])
+											if aScaled {
+												av = (av + 3) >> 3
+											}
+											if av == -1<<31 {
+												return fmt.Errorf("%w: JPEG XR 32-bit coefficient range", ErrInvalid)
+											}
+											wA[k] = displayFloat32Word(jxrFloat32BitsFast(av, aMantissa, aBias), false)
+										}
+									}
+									d := dst[i*8 : i*8+64]
+									for k := range 8 {
+										binary.BigEndian.PutUint64(d[k*8:], uint64(wR[k])<<48|uint64(wG[k])<<32|uint64(wB[k])<<16|uint64(wA[k]))
+									}
+								} else {
+									d := dst[i*8 : i*8+64]
+									for k := range 8 {
+										binary.BigEndian.PutUint64(d[k*8:], uint64(wR[k])<<48|uint64(wG[k])<<32|uint64(wB[k])<<16|0xffff)
+									}
+								}
+								i += 8
+								continue
+							}
+						}
 						s0, s1, s2 := data[idx:idx+4], data[idx+256:idx+260], data[idx+512:idx+516]
 						d := dst[i*8 : i*8+32]
 						for k := range 4 {
@@ -6542,9 +6667,21 @@ func (d *Decoder) decodeDisplayDirectFloat32(ctx context.Context, state *jxrCoef
 							rw := displayFloat32Word(jxrFloat32BitsFast(r, mantissa, bias), linear)
 							gw := displayFloat32Word(jxrFloat32BitsFast(g, mantissa, bias), linear)
 							bw := displayFloat32Word(jxrFloat32BitsFast(b, mantissa, bias), linear)
-							di := k * 8
-							d[di], d[di+1], d[di+2], d[di+3], d[di+4], d[di+5], d[di+6], d[di+7] = byte(rw>>8), byte(rw), byte(gw>>8), byte(gw), byte(bw>>8), byte(bw), 0xff, 0xff
+							aw := uint16(0xffff)
+							if fusedAlpha {
+								ak := axBase + i + k
+								av := int64(aData[aRowBase+(ak>>4)*aStride+(ak&12)<<2+(ak&3)])
+								if aScaled {
+									av = (av + 3) >> 3
+								}
+								if av == -1<<31 {
+									return fmt.Errorf("%w: JPEG XR 32-bit coefficient range", ErrInvalid)
+								}
+								aw = displayFloat32Word(jxrFloat32BitsFast(av, aMantissa, aBias), false)
+							}
+							binary.BigEndian.PutUint64(d[k*8:], uint64(rw)<<48|uint64(gw)<<32|uint64(bw)<<16|uint64(aw))
 						}
+						i += 4
 					}
 					for ; i < n; i++ {
 						sx := xBase + i
@@ -6566,12 +6703,22 @@ func (d *Decoder) decodeDisplayDirectFloat32(ctx context.Context, state *jxrCoef
 						rw := displayFloat32Word(jxrFloat32BitsFast(r, mantissa, bias), linear)
 						gw := displayFloat32Word(jxrFloat32BitsFast(g, mantissa, bias), linear)
 						bw := displayFloat32Word(jxrFloat32BitsFast(b, mantissa, bias), linear)
-						di := i * 8
-						dst[di], dst[di+1], dst[di+2], dst[di+3], dst[di+4], dst[di+5], dst[di+6], dst[di+7] = byte(rw>>8), byte(rw), byte(gw>>8), byte(gw), byte(bw>>8), byte(bw), 0xff, 0xff
+						aw := uint16(0xffff)
+						if fusedAlpha {
+							ax := axBase + i
+							av := int64(aData[aRowBase+(ax>>4)*aStride+(ax&12)<<2+(ax&3)])
+							if aScaled {
+								av = (av + 3) >> 3
+							}
+							if av == -1<<31 {
+								return fmt.Errorf("%w: JPEG XR 32-bit coefficient range", ErrInvalid)
+							}
+							aw = displayFloat32Word(jxrFloat32BitsFast(av, aMantissa, aBias), false)
+						}
+						binary.BigEndian.PutUint64(dst[i*8:], uint64(rw)<<48|uint64(gw)<<32|uint64(bw)<<16|uint64(aw))
 					}
 				}
-				if alphaView != nil {
-					axBase := start + aLeft
+				if alphaView != nil && !fusedAlpha {
 					for i := range n {
 						ax := axBase + i
 						v := int64(aData[aRowBase+(ax>>4)*aStride+(ax&12)<<2+(ax&3)])

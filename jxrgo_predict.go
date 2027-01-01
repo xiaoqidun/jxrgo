@@ -1,4 +1,4 @@
-// Copyright 2026 肖其顿 (XIAO QI DUN)
+// Copyright 2026-2027 肖其顿 (XIAO QI DUN)
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -60,7 +60,7 @@ type jxrEncodedMacro struct {
 	lp       [][16]int64
 	workLow  []int64
 	decoded  [][16]int64
-	high     []int64
+	high     []int32
 	flags    []bool
 	cache    jxrPrediction
 	dcMode   uint8
@@ -354,10 +354,10 @@ func applyJXRHighPrediction32Dirty(p *jxrPlane, values []int32, mode uint8, resi
 	return nil
 }
 
-// applyJXRHighPredictionChecked 在平面与系数范围已校验前提下执行高通预测，完整保留标准32位算术字长溢出检查
-// 入参: p 已校验平面格式, values 系数缓冲, mode 预测方向, residual 是否移除预测
+// applyJXRHighPredictionChecked 在平面与系数范围已校验前提下执行三十二位高通预测，完整保留标准32位算术字长溢出检查
+// 入参: p 已校验平面格式, values 三十二位系数缓冲, mode 预测方向, residual 是否移除预测
 // 返回: error 数值范围错误
-func applyJXRHighPredictionChecked(p *jxrPlane, values []int64, mode uint8, residual bool) error {
+func applyJXRHighPredictionChecked(p *jxrPlane, values []int32, mode uint8, residual bool) error {
 	if mode == 2 {
 		return nil
 	}
@@ -386,14 +386,14 @@ func applyJXRHighPredictionChecked(p *jxrPlane, values []int64, mode uint8, resi
 			}
 			for j := 1; j <= 3; j++ {
 				at, from := i*256+block*16+j*step, i*256+neighbor*16+j*step
-				value := values[at] + values[from]
+				value := int64(values[at]) + int64(values[from])
 				if residual {
-					value = values[at] - values[from]
+					value = int64(values[at]) - int64(values[from])
 				}
 				if value < jxrLongWordMin || value > jxrLongWordMax {
 					return fmt.Errorf("%w: JPEG XR 32-bit coefficient range", ErrInvalid)
 				}
-				values[at] = value
+				values[at] = int32(value)
 			}
 		}
 	}
@@ -640,9 +640,6 @@ func (c *jxrCoefficients) prepareMacroChecked(ctx context.Context, q *jxrTileQua
 		for i, v := range low {
 			values[i] = int64(v)
 		}
-		for i, v := range high {
-			output.high[i] = int64(v)
-		}
 	} else {
 		var lowOv uint32
 		for i, v := range low {
@@ -653,38 +650,48 @@ func (c *jxrCoefficients) prepareMacroChecked(ctx context.Context, q *jxrTileQua
 			return fmt.Errorf("%w: JPEG XR 16-bit coefficient range", ErrInvalid)
 		}
 		var highOv uint32
-		for i, v := range high {
+		for _, v := range high {
 			highOv |= uint32(v) + 32768
-			output.high[i] = int64(v)
 		}
 		if highOv >= 65536 {
 			return fmt.Errorf("%w: JPEG XR 16-bit coefficient range", ErrInvalid)
 		}
 	}
-	for index := range p.channels {
-		count, blocks := 16, 16
-		if index != 0 && p.color == 1 {
-			count, blocks = 4, 4
-		} else if index != 0 && p.color == 2 {
-			count, blocks = 8, 8
+	if p.bands < 2 {
+		copy(output.high[:len(high)], high)
+	} else {
+		if exact {
+			for index := range p.channels {
+				blocks := 16
+				if index != 0 && p.color == 1 {
+					blocks = 4
+				} else if index != 0 && p.color == 2 {
+					blocks = 8
+				}
+				for block := range blocks {
+					for at := 1; at < 16; at++ {
+						if high[index*256+block*16+at] != 0 {
+							return fmt.Errorf("%w: JPEG XR omitted highpass precision", ErrUnsupported)
+						}
+					}
+				}
+			}
 		}
-		if p.bands == 3 {
+		clear(output.high[:len(high)])
+	}
+	if p.bands == 3 {
+		for index := range p.channels {
+			count := 16
+			if index != 0 && p.color == 1 {
+				count = 4
+			} else if index != 0 && p.color == 2 {
+				count = 8
+			}
 			for at := 1; at < count; at++ {
 				if exact && values[index*16+at] != 0 {
 					return fmt.Errorf("%w: JPEG XR omitted lowpass precision", ErrUnsupported)
 				}
 				values[index*16+at] = 0
-			}
-		}
-		if p.bands >= 2 {
-			for block := range blocks {
-				for at := 1; at < 16; at++ {
-					position := index*256 + block*16 + at
-					if exact && output.high[position] != 0 {
-						return fmt.Errorf("%w: JPEG XR omitted highpass precision", ErrUnsupported)
-					}
-					output.high[position] = 0
-				}
 			}
 		}
 	}
@@ -769,17 +776,17 @@ func (c *jxrCoefficients) prepareHighpass(ctx context.Context, q *jxrTileQuant, 
 		return err
 	}
 	if !c.longWord {
-		if err := checkJXRWords(output.high[:p.channels*256], false); err != nil {
+		if err := checkJXRWords32(output.high[:p.channels*256], false); err != nil {
 			return err
 		}
 	}
 	return quantJXRHighChecked(ctx, p, output.high, hp, c.longWord, exact)
 }
 
-// checkQuantizedHighResidual 确认参考顺序的残差可在声明的字长内反量化
-// 入参: ctx Context, values 高通量化残差, hp 各分量高通量化参数
+// checkQuantizedHighResidual 确认参考顺序的三十二位残差可在声明的字长内反量化
+// 入参: ctx Context, values 三十二位高通量化残差, hp 各分量高通量化参数
 // 返回: error 残差越界或取消错误
-func (c *jxrCoefficients) checkQuantizedHighResidual(ctx context.Context, values []int64, hp []uint8) error {
+func (c *jxrCoefficients) checkQuantizedHighResidual(ctx context.Context, values []int32, hp []uint8) error {
 	low, high := jxrWordBounds(c.longWord)
 	for channel := range c.plane.channels {
 		factor := jxrQuantScale(hp[channel], c.plane.scaled, 1)
@@ -788,9 +795,9 @@ func (c *jxrCoefficients) checkQuantizedHighResidual(ctx context.Context, values
 		}
 		seg := values[channel*256 : (channel+1)*256]
 		if !c.longWord && factor == 1 {
-			var ov uint64
+			var ov uint32
 			for _, value := range seg {
-				ov |= uint64(value) + 32768
+				ov |= uint32(value) + 32768
 			}
 			if ov >= 65536 {
 				return fmt.Errorf("%w: JPEG XR dequantized highpass residual range", ErrInvalid)
@@ -799,7 +806,8 @@ func (c *jxrCoefficients) checkQuantizedHighResidual(ctx context.Context, values
 		}
 		minimum, maximum := low/factor, high/factor
 		for _, value := range seg {
-			if value < minimum || value > maximum {
+			v := int64(value)
+			if v < minimum || v > maximum {
 				return fmt.Errorf("%w: JPEG XR dequantized highpass residual range", ErrInvalid)
 			}
 		}
@@ -840,7 +848,7 @@ func (m *jxrEncodedMacro) payloadWork(channels int) uint64 {
 	}
 	work := uint64(0)
 	for _, term := range [][2]uint64{
-		{uint64(max(cap(m.high), channels*256)), 8},
+		{uint64(max(cap(m.high), channels*256)), 4},
 		{uint64(max(cap(m.dc), channels)), 8},
 		{uint64(max(cap(m.workLow), channels*16)), 8},
 		{uint64(max(cap(m.lp), channels)), 128},

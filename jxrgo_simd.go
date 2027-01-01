@@ -1,4 +1,4 @@
-// Copyright 2026 肖其顿 (XIAO QI DUN)
+// Copyright 2026-2027 肖其顿 (XIAO QI DUN)
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -43,6 +43,17 @@ var (
 	}
 	jxrICCScalers  = [3]float64{255.0, 65535.0, 1.0}
 	jxrICCLUT8Bias = [4]int64{1010 << 7, 1010 << 7, 1010 << 7, 1010 << 7}
+	jxrRGB3Shuf    = [9][16]byte{
+		{0, 1, 6, 7, 12, 13, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80},
+		{0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 2, 3, 8, 9, 14, 15, 0x80, 0x80, 0x80, 0x80},
+		{0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 4, 5, 10, 11},
+		{2, 3, 8, 9, 14, 15, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80},
+		{0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 4, 5, 10, 11, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80},
+		{0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0, 1, 6, 7, 12, 13},
+		{4, 5, 10, 11, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80},
+		{0x80, 0x80, 0x80, 0x80, 0, 1, 6, 7, 12, 13, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80},
+		{0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 2, 3, 8, 9, 14, 15},
+	}
 )
 
 // jxrUpsampleRowArgs 保存子采样宏块行融合上采样与颜色打包的Go切片参数
@@ -161,6 +172,74 @@ type jxrMat3RowF64Params struct {
 	z   *float64
 	n   int64
 	mat [9]float64
+}
+
+// jxrFloat32PackParams 保存三十二位浮点向量化位组装的只读主平面与透明度位域常量
+type jxrFloat32PackParams struct {
+	mantissa  uint32
+	fracShift uint32
+	unitM1    int32
+	biasA     int32
+	biasB     int32
+	biasBSh   int32
+	scaled    uint32
+	aMantissa uint32
+	aFracSh   uint32
+	aUnitM1   int32
+	aBiasA    int32
+	aBiasB    int32
+	aBiasBSh  int32
+	aScaled   uint32
+}
+
+// jxrLoadUnsignedParams 保存无符号八位与十六位样本去交错块装载汇编内核的只读参数布局
+type jxrLoadUnsignedParams struct {
+	s0             *uint16
+	s1             *uint16
+	s2             *uint16
+	s3             *uint16
+	dst            *int32
+	rowStrideBytes int64
+	rows           int64
+	stride         uint32
+	mask8          uint32
+	scale          uint32
+	biasScaled     int32
+}
+
+// makeJXRFloat32PackParams 构造三十二位浮点向量化位组装的只读位域常量表
+// 入参: mantissa 主平面尾数位数, bias 主平面指数偏置, scaled 主平面是否执行右移三缩放, aMantissa 透明度尾数位数, aBias 透明度指数偏置, aScaled 透明度是否缩放
+// 返回: jxrFloat32PackParams 只读位域常量表
+func makeJXRFloat32PackParams(mantissa, bias uint8, scaled bool, aMantissa, aBias uint8, aScaled bool) jxrFloat32PackParams {
+	unitM1 := int32((uint32(1) << mantissa) - 1)
+	biasA := int32(127) - int32(bias)
+	biasB := int32(1) - int32(bias) - int32(mantissa)
+	aUnitM1 := int32((uint32(1) << aMantissa) - 1)
+	aBiasA := int32(127) - int32(aBias)
+	aBiasB := int32(1) - int32(aBias) - int32(aMantissa)
+	var sc, asc uint32
+	if scaled {
+		sc = 1
+	}
+	if aScaled {
+		asc = 1
+	}
+	return jxrFloat32PackParams{
+		mantissa:  uint32(mantissa),
+		fracShift: uint32(23 - mantissa),
+		unitM1:    unitM1,
+		biasA:     biasA,
+		biasB:     biasB,
+		biasBSh:   biasB << 23,
+		scaled:    sc,
+		aMantissa: uint32(aMantissa),
+		aFracSh:   uint32(23 - aMantissa),
+		aUnitM1:   aUnitM1,
+		aBiasA:    aBiasA,
+		aBiasB:    aBiasB,
+		aBiasBSh:  aBiasB << 23,
+		aScaled:   asc,
+	}
 }
 
 // jxrSafeLimitInt32 返回对应字长模式的纯三十二位零溢出安全上界
@@ -1612,4 +1691,849 @@ func jxrEvalCLUT4DRowScalar(grid *jxrICCGrid, in0, in1, in2, in3, out0, out1, ou
 		grid.value(in[:], res[:])
 		out0[i], out1[i], out2[i] = res[0], res[1], res[2]
 	}
+}
+
+// jxrFloat32ScaleInt32 对三十二位有符号样本执行无溢出右移三舍入缩放
+// 入参: v 输入样本值, scaled 非零时执行缩放
+// 返回: int32 缩放后的三十二位值
+func jxrFloat32ScaleInt32(v int32, scaled uint32) int32 {
+	if scaled == 0 {
+		return v
+	}
+	return (v >> 3) + (((v & 7) + 3) >> 3)
+}
+
+// jxrFloat32AssembleNormalScalar 对常规非次正规非溢出单样本执行无分支三十二位浮点位组装，遇次正规、饱和溢出或最小负值返回假
+// 入参: v 输入整数样本, mantissa 尾数位数, fracShift 二十三减尾数, unitM1 单位减一掩码, biasA 高区偏置, biasB 低区指数增量, biasBSh 移位后低区增量, scaled 是否缩放
+// 返回: uint32 单精度浮点位模式, bool 是否命中常规路径
+func jxrFloat32AssembleNormalScalar(v int32, mantissa, fracShift uint32, unitM1, biasA, biasB, biasBSh int32, scaled uint32) (uint32, bool) {
+	v = jxrFloat32ScaleInt32(v, scaled)
+	if v == -1<<31 {
+		return 0, false
+	}
+	if v == 0 {
+		return 0, true
+	}
+	sign := uint32(v) & 0x80000000
+	absV := v
+	if absV < 0 {
+		absV = -absV
+	}
+	var exp int32
+	var res uint32
+	if absV > unitM1 {
+		exp = int32(uint32(absV)>>mantissa) + biasA
+		res = uint32(exp)<<23 | (uint32(absV&unitM1) << fracShift)
+	} else {
+		fBits := math.Float32bits(float32(absV))
+		exp = int32(fBits>>23) + biasB
+		res = uint32(int32(fBits) + biasBSh)
+	}
+	if exp < 1 || exp > 255 {
+		return 0, false
+	}
+	return sign | res, true
+}
+
+// jxrYCoCgInverseInt32Checked 执行纯三十二位精确溢出检测的YCoCg逆变换，任一中间值溢出返回假
+// 入参: v0, v1, v2 输入YCoCg三通道整数值
+// 返回: int32 R值, int32 G值, int32 B值, bool 无溢出时为真
+func jxrYCoCgInverseInt32Checked(v0, v1, v2 int32) (int32, int32, int32, bool) {
+	if v1 == -1<<31 {
+		return 0, 0, 0, false
+	}
+	t := -v1
+	th := t >> 1
+	g := v0 - th
+	ov := (v0 ^ th) & (v0 ^ g)
+	tg := t + g
+	ov |= (t ^ tg) & (g ^ tg)
+	v2h := (v2 >> 1) + (v2 & 1)
+	r := tg - v2h
+	ov |= (tg ^ v2h) & (tg ^ r)
+	b := v2 + r
+	ov |= (v2 ^ b) & (r ^ b)
+	if ov < 0 {
+		return 0, 0, 0, false
+	}
+	return r, g, b, true
+}
+
+// jxrPackFloat32Gray8Scalar 使用标量核将同宏块相邻两微块共八像素常规灰度样本组装为单精度浮点位模式
+// 入参: src 首微块起始切片, dst 目标八元素浮点位切片, p 只读位域常量表
+// 返回: bool 全部八像素均命中常规路径并写出时为真
+func jxrPackFloat32Gray8Scalar(src []int32, dst []uint32, p *jxrFloat32PackParams) bool {
+	var tmp [8]uint32
+	for k := range 4 {
+		b0, ok0 := jxrFloat32AssembleNormalScalar(src[k], p.mantissa, p.fracShift, p.unitM1, p.biasA, p.biasB, p.biasBSh, p.scaled)
+		b1, ok1 := jxrFloat32AssembleNormalScalar(src[16+k], p.mantissa, p.fracShift, p.unitM1, p.biasA, p.biasB, p.biasBSh, p.scaled)
+		if !ok0 || !ok1 {
+			return false
+		}
+		tmp[k], tmp[4+k] = b0, b1
+	}
+	copy(dst[:8], tmp[:])
+	return true
+}
+
+// jxrPackFloat32GrayA8Scalar 使用标量核将同宏块相邻两微块共八像素灰度与透明度单趟交织组装为单精度浮点位模式
+// 入参: src 主平面首微块起始切片, alpha 透明度首微块起始切片, dst 目标十六元素交织切片, p 只读位域常量表
+// 返回: bool 全部八像素均命中常规路径并写出时为真
+func jxrPackFloat32GrayA8Scalar(src, alpha []int32, dst []uint32, p *jxrFloat32PackParams) bool {
+	var tmp [16]uint32
+	for k := range 4 {
+		g0, ok0 := jxrFloat32AssembleNormalScalar(src[k], p.mantissa, p.fracShift, p.unitM1, p.biasA, p.biasB, p.biasBSh, p.scaled)
+		a0, ok1 := jxrFloat32AssembleNormalScalar(alpha[k], p.aMantissa, p.aFracSh, p.aUnitM1, p.aBiasA, p.aBiasB, p.aBiasBSh, p.aScaled)
+		g1, ok2 := jxrFloat32AssembleNormalScalar(src[16+k], p.mantissa, p.fracShift, p.unitM1, p.biasA, p.biasB, p.biasBSh, p.scaled)
+		a1, ok3 := jxrFloat32AssembleNormalScalar(alpha[16+k], p.aMantissa, p.aFracSh, p.aUnitM1, p.aBiasA, p.aBiasB, p.aBiasBSh, p.aScaled)
+		if !ok0 || !ok1 || !ok2 || !ok3 {
+			return false
+		}
+		tmp[k*2], tmp[k*2+1] = g0, a0
+		tmp[(4+k)*2], tmp[(4+k)*2+1] = g1, a1
+	}
+	copy(dst[:16], tmp[:])
+	return true
+}
+
+// jxrPackFloat32RGB8Scalar 使用标量核将同宏块相邻两微块共八像素YCoCg执行逆变换并交织组装为RGB单精度浮点位模式
+// 入参: src 首微块分量零起始切片, dst 目标二十四元素交织切片, p 只读位域常量表
+// 返回: bool 全部八像素均命中常规路径并写出时为真
+func jxrPackFloat32RGB8Scalar(src []int32, dst []uint32, p *jxrFloat32PackParams) bool {
+	var tmp [24]uint32
+	for b := range 2 {
+		base := b * 16
+		for k := range 4 {
+			r, g, bv, ok := jxrYCoCgInverseInt32Checked(src[base+k], src[256+base+k], src[512+base+k])
+			if !ok {
+				return false
+			}
+			rb, ok0 := jxrFloat32AssembleNormalScalar(r, p.mantissa, p.fracShift, p.unitM1, p.biasA, p.biasB, p.biasBSh, p.scaled)
+			gb, ok1 := jxrFloat32AssembleNormalScalar(g, p.mantissa, p.fracShift, p.unitM1, p.biasA, p.biasB, p.biasBSh, p.scaled)
+			bb, ok2 := jxrFloat32AssembleNormalScalar(bv, p.mantissa, p.fracShift, p.unitM1, p.biasA, p.biasB, p.biasBSh, p.scaled)
+			if !ok0 || !ok1 || !ok2 {
+				return false
+			}
+			o := (b*4 + k) * 3
+			tmp[o], tmp[o+1], tmp[o+2] = rb, gb, bb
+		}
+	}
+	copy(dst[:24], tmp[:])
+	return true
+}
+
+// jxrPackFloat32RGBA8Scalar 使用标量核将同宏块相邻两微块共八像素YCoCg与透明度单趟交织组装为RGBA单精度浮点位模式
+// 入参: src 主平面首微块分量零起始切片, alpha 透明度首微块起始切片, dst 目标三十二元素交织切片, p 只读位域常量表
+// 返回: bool 全部八像素均命中常规路径并写出时为真
+func jxrPackFloat32RGBA8Scalar(src, alpha []int32, dst []uint32, p *jxrFloat32PackParams) bool {
+	var tmp [32]uint32
+	for b := range 2 {
+		base := b * 16
+		for k := range 4 {
+			r, g, bv, ok := jxrYCoCgInverseInt32Checked(src[base+k], src[256+base+k], src[512+base+k])
+			if !ok {
+				return false
+			}
+			rb, ok0 := jxrFloat32AssembleNormalScalar(r, p.mantissa, p.fracShift, p.unitM1, p.biasA, p.biasB, p.biasBSh, p.scaled)
+			gb, ok1 := jxrFloat32AssembleNormalScalar(g, p.mantissa, p.fracShift, p.unitM1, p.biasA, p.biasB, p.biasBSh, p.scaled)
+			bb, ok2 := jxrFloat32AssembleNormalScalar(bv, p.mantissa, p.fracShift, p.unitM1, p.biasA, p.biasB, p.biasBSh, p.scaled)
+			ab, ok3 := jxrFloat32AssembleNormalScalar(alpha[base+k], p.aMantissa, p.aFracSh, p.aUnitM1, p.aBiasA, p.aBiasB, p.aBiasBSh, p.aScaled)
+			if !ok0 || !ok1 || !ok2 || !ok3 {
+				return false
+			}
+			o := (b*4 + k) * 4
+			tmp[o], tmp[o+1], tmp[o+2], tmp[o+3] = rb, gb, bb, ab
+		}
+	}
+	copy(dst[:32], tmp[:])
+	return true
+}
+
+// jxrPackFloat32PlanarRGB8Scalar 使用标量核将同宏块相邻两微块共八像素YCoCg执行逆变换并分平面组装为RGB单精度浮点位模式
+// 入参: src 首微块分量零起始切片, d0, d1, d2 三个目标八元素浮点位切片, p 只读位域常量表
+// 返回: bool 全部八像素均命中常规路径并写出时为真
+func jxrPackFloat32PlanarRGB8Scalar(src []int32, d0, d1, d2 []uint32, p *jxrFloat32PackParams) bool {
+	var t0, t1, t2 [8]uint32
+	for b := range 2 {
+		base := b * 16
+		for k := range 4 {
+			r, g, bv, ok := jxrYCoCgInverseInt32Checked(src[base+k], src[256+base+k], src[512+base+k])
+			if !ok {
+				return false
+			}
+			rb, ok0 := jxrFloat32AssembleNormalScalar(r, p.mantissa, p.fracShift, p.unitM1, p.biasA, p.biasB, p.biasBSh, p.scaled)
+			gb, ok1 := jxrFloat32AssembleNormalScalar(g, p.mantissa, p.fracShift, p.unitM1, p.biasA, p.biasB, p.biasBSh, p.scaled)
+			bb, ok2 := jxrFloat32AssembleNormalScalar(bv, p.mantissa, p.fracShift, p.unitM1, p.biasA, p.biasB, p.biasBSh, p.scaled)
+			if !ok0 || !ok1 || !ok2 {
+				return false
+			}
+			idx := b*4 + k
+			t0[idx], t1[idx], t2[idx] = rb, gb, bb
+		}
+	}
+	copy(d0[:8], t0[:])
+	copy(d1[:8], t1[:])
+	copy(d2[:8], t2[:])
+	return true
+}
+
+// jxrDisplayFloat32ToWord8Scalar 使用标量路径将八个单精度浮点位模式转换为十六位显示样本，仅在常规开区间且非模糊带返回真
+// 入参: bits 八元素单精度浮点位切片, dst 目标八元素十六位显示切片, linear 是否执行线性到sRGB转换
+// 返回: bool 全部八像素均由快速查表路径完成时为真
+func jxrDisplayFloat32ToWord8Scalar(bits []uint32, dst []uint16, linear bool) bool {
+	for i := range 8 {
+		dst[i] = displayFloat32Word(bits[i], linear)
+	}
+	return true
+}
+
+// jxrFloat16AssembleInt32 将三十二位有符号样本按标准半精度映射组装为十六位浮点位模式
+// 入参: v 输入整数样本, scaled 是否执行右移三缩放
+// 返回: uint16 半精度浮点位模式
+func jxrFloat16AssembleInt32(v int32, scaled bool) uint16 {
+	if scaled {
+		v = (v >> 3) + (((v & 7) + 3) >> 3)
+	}
+	sign := uint32(v>>16) & 0x8000
+	var mag uint32
+	if v < 0 {
+		mag = uint32(-v)
+	} else {
+		mag = uint32(v)
+	}
+	if mag > 32767 {
+		mag = 32767
+	}
+	return uint16(sign | mag)
+}
+
+// jxrPackFloat16Gray8Scalar 使用标量核将同宏块相邻两微块共八像素灰度样本组装为半精度浮点位模式
+// 入参: src 首微块起始切片, dst 目标八元素十六位切片, scaled 是否缩放
+// 返回: bool 完成写出时为真
+func jxrPackFloat16Gray8Scalar(src []int32, dst []uint16, scaled bool) bool {
+	for k := range 4 {
+		dst[k] = jxrFloat16AssembleInt32(src[k], scaled)
+		dst[4+k] = jxrFloat16AssembleInt32(src[16+k], scaled)
+	}
+	return true
+}
+
+// jxrPackFloat16GrayA8Scalar 使用标量核将同宏块相邻两微块共八像素灰度与透明度单趟交织组装为半精度浮点位模式
+// 入参: src 主平面首微块起始切片, alpha 透明度首微块起始切片, dst 目标十六元素交织切片, scaled 主平面是否缩放, aScaled 透明度是否缩放
+// 返回: bool 完成写出时为真
+func jxrPackFloat16GrayA8Scalar(src, alpha []int32, dst []uint16, scaled, aScaled bool) bool {
+	for k := range 4 {
+		dst[k*2] = jxrFloat16AssembleInt32(src[k], scaled)
+		dst[k*2+1] = jxrFloat16AssembleInt32(alpha[k], aScaled)
+		dst[(4+k)*2] = jxrFloat16AssembleInt32(src[16+k], scaled)
+		dst[(4+k)*2+1] = jxrFloat16AssembleInt32(alpha[16+k], aScaled)
+	}
+	return true
+}
+
+// jxrPackFloat16RGB8Scalar 使用标量核将同宏块相邻两微块共八像素YCoCg逆变换并交织组装为RGB半精度浮点位模式
+// 入参: src 首微块分量零起始切片, dst 目标二十四元素交织切片, scaled 是否缩放
+// 返回: bool 全部八像素无溢出并写出时为真
+func jxrPackFloat16RGB8Scalar(src []int32, dst []uint16, scaled bool) bool {
+	var tmp [24]uint16
+	for b := range 2 {
+		base := b * 16
+		for k := range 4 {
+			r, g, bv, ok := jxrYCoCgInverseInt32Checked(src[base+k], src[256+base+k], src[512+base+k])
+			if !ok {
+				return false
+			}
+			o := (b*4 + k) * 3
+			tmp[o] = jxrFloat16AssembleInt32(r, scaled)
+			tmp[o+1] = jxrFloat16AssembleInt32(g, scaled)
+			tmp[o+2] = jxrFloat16AssembleInt32(bv, scaled)
+		}
+	}
+	copy(dst[:24], tmp[:])
+	return true
+}
+
+// jxrPackFloat16RGBA8Scalar 使用标量核将同宏块相邻两微块共八像素YCoCg与透明度单趟交织组装为RGBA半精度浮点位模式
+// 入参: src 主平面首微块分量零起始切片, alpha 透明度首微块起始切片, dst 目标三十二元素交织切片, scaled 主平面是否缩放, aScaled 透明度是否缩放
+// 返回: bool 全部八像素无溢出并写出时为真
+func jxrPackFloat16RGBA8Scalar(src, alpha []int32, dst []uint16, scaled, aScaled bool) bool {
+	var tmp [32]uint16
+	for b := range 2 {
+		base := b * 16
+		for k := range 4 {
+			r, g, bv, ok := jxrYCoCgInverseInt32Checked(src[base+k], src[256+base+k], src[512+base+k])
+			if !ok {
+				return false
+			}
+			o := (b*4 + k) * 4
+			tmp[o] = jxrFloat16AssembleInt32(r, scaled)
+			tmp[o+1] = jxrFloat16AssembleInt32(g, scaled)
+			tmp[o+2] = jxrFloat16AssembleInt32(bv, scaled)
+			tmp[o+3] = jxrFloat16AssembleInt32(alpha[base+k], aScaled)
+		}
+	}
+	copy(dst[:32], tmp[:])
+	return true
+}
+
+// jxrPackFloat16PlanarRGB8Scalar 使用标量核将同宏块相邻两微块共八像素YCoCg逆变换并分平面组装为RGB半精度浮点位模式
+// 入参: src 首微块分量零起始切片, d0, d1, d2 三个目标八元素十六位切片, scaled 是否缩放
+// 返回: bool 全部八像素无溢出并写出时为真
+func jxrPackFloat16PlanarRGB8Scalar(src []int32, d0, d1, d2 []uint16, scaled bool) bool {
+	var t0, t1, t2 [8]uint16
+	for b := range 2 {
+		base := b * 16
+		for k := range 4 {
+			r, g, bv, ok := jxrYCoCgInverseInt32Checked(src[base+k], src[256+base+k], src[512+base+k])
+			if !ok {
+				return false
+			}
+			idx := b*4 + k
+			t0[idx] = jxrFloat16AssembleInt32(r, scaled)
+			t1[idx] = jxrFloat16AssembleInt32(g, scaled)
+			t2[idx] = jxrFloat16AssembleInt32(bv, scaled)
+		}
+	}
+	copy(d0[:8], t0[:])
+	copy(d1[:8], t1[:])
+	copy(d2[:8], t2[:])
+	return true
+}
+
+// jxrPackGrayAInterleaved8Scalar 使用标量核将同宏块相邻两微块共八像素灰度与透明度单趟交织打包为十六位无符号切片
+// 入参: src 主平面首微块起始切片, alpha 透明度首微块起始切片, dst 目标十六元素切片, offRound 主偏置舍入, aOffRound 透明偏置舍入, high 主上限, aHigh 透明上限, scale 主移位, aScale 透明移位
+// 返回: bool 全部输入处于安全范围内并完成写入时为真
+func jxrPackGrayAInterleaved8Scalar(src, alpha []int32, dst []uint16, offRound, aOffRound, high, aHigh int32, scale, aScale uint8) bool {
+	var acc uint32
+	for b := range 2 {
+		s, a := src[b*16:b*16+4], alpha[b*16:b*16+4]
+		acc |= (uint32(s[0]) + jxrSafePixelInt32Limit) | (uint32(s[1]) + jxrSafePixelInt32Limit) | (uint32(s[2]) + jxrSafePixelInt32Limit) | (uint32(s[3]) + jxrSafePixelInt32Limit) |
+			(uint32(a[0]) + jxrSafePixelInt32Limit) | (uint32(a[1]) + jxrSafePixelInt32Limit) | (uint32(a[2]) + jxrSafePixelInt32Limit) | (uint32(a[3]) + jxrSafePixelInt32Limit)
+	}
+	if acc >= jxrSafePixelInt32Limit<<1 {
+		return false
+	}
+	for b := range 2 {
+		s, a := src[b*16:b*16+4], alpha[b*16:b*16+4]
+		for k := range 4 {
+			o := (b*4 + k) * 2
+			dst[o] = uint16(min(high, max(0, (s[k]+offRound)>>scale)))
+			dst[o+1] = uint16(min(aHigh, max(0, (a[k]+aOffRound)>>aScale)))
+		}
+	}
+	return true
+}
+
+// jxrPackRGBInterleaved8Scalar 使用标量核将同宏块相邻两微块共八像素YCoCg逆变换并交织打包为RGB十六位无符号切片
+// 入参: src 首微块分量零起始切片, dst 目标二十四元素切片, offRound 偏置与舍入之和, high 裁剪上限, scale 右移位数
+// 返回: bool 全部输入处于安全范围内并完成写入时为真
+func jxrPackRGBInterleaved8Scalar(src []int32, dst []uint16, offRound, high int32, scale uint8) bool {
+	var acc uint32
+	for b := range 2 {
+		base := b * 16
+		s0, s1, s2 := src[base:base+4], src[256+base:260+base], src[512+base:516+base]
+		acc |= (uint32(s0[0]) + jxrSafePixelInt32Limit) | (uint32(s0[1]) + jxrSafePixelInt32Limit) | (uint32(s0[2]) + jxrSafePixelInt32Limit) | (uint32(s0[3]) + jxrSafePixelInt32Limit) |
+			(uint32(s1[0]) + jxrSafePixelInt32Limit) | (uint32(s1[1]) + jxrSafePixelInt32Limit) | (uint32(s1[2]) + jxrSafePixelInt32Limit) | (uint32(s1[3]) + jxrSafePixelInt32Limit) |
+			(uint32(s2[0]) + jxrSafePixelInt32Limit) | (uint32(s2[1]) + jxrSafePixelInt32Limit) | (uint32(s2[2]) + jxrSafePixelInt32Limit) | (uint32(s2[3]) + jxrSafePixelInt32Limit)
+	}
+	if acc >= jxrSafePixelInt32Limit<<1 {
+		return false
+	}
+	for b := range 2 {
+		base := b * 16
+		s0, s1, s2 := src[base:base+4], src[256+base:260+base], src[512+base:516+base]
+		for k := range 4 {
+			v0, v1, v2 := s0[k], s1[k], s2[k]
+			t := -v1
+			g := v0 - (t >> 1)
+			r := t + g - ((v2 + 1) >> 1)
+			bv := v2 + r
+			o := (b*4 + k) * 3
+			dst[o] = uint16(min(high, max(0, (r+offRound)>>scale)))
+			dst[o+1] = uint16(min(high, max(0, (g+offRound)>>scale)))
+			dst[o+2] = uint16(min(high, max(0, (bv+offRound)>>scale)))
+		}
+	}
+	return true
+}
+
+// jxrPackRGBAInterleaved8Scalar 使用标量核将同宏块相邻两微块共八像素YCoCg与透明度单趟交织打包为RGBA十六位无符号切片
+// 入参: src 主平面首微块分量零起始切片, alpha 透明度首微块起始切片, dst 目标三十二元素切片, offRound 主偏置舍入, aOffRound 透明偏置舍入, high 主上限, aHigh 透明上限, scale 主移位, aScale 透明移位
+// 返回: bool 全部输入处于安全范围内并完成写入时为真
+func jxrPackRGBAInterleaved8Scalar(src, alpha []int32, dst []uint16, offRound, aOffRound, high, aHigh int32, scale, aScale uint8) bool {
+	var acc uint32
+	for b := range 2 {
+		base := b * 16
+		s0, s1, s2, a := src[base:base+4], src[256+base:260+base], src[512+base:516+base], alpha[base:base+4]
+		acc |= (uint32(s0[0]) + jxrSafePixelInt32Limit) | (uint32(s0[1]) + jxrSafePixelInt32Limit) | (uint32(s0[2]) + jxrSafePixelInt32Limit) | (uint32(s0[3]) + jxrSafePixelInt32Limit) |
+			(uint32(s1[0]) + jxrSafePixelInt32Limit) | (uint32(s1[1]) + jxrSafePixelInt32Limit) | (uint32(s1[2]) + jxrSafePixelInt32Limit) | (uint32(s1[3]) + jxrSafePixelInt32Limit) |
+			(uint32(s2[0]) + jxrSafePixelInt32Limit) | (uint32(s2[1]) + jxrSafePixelInt32Limit) | (uint32(s2[2]) + jxrSafePixelInt32Limit) | (uint32(s2[3]) + jxrSafePixelInt32Limit) |
+			(uint32(a[0]) + jxrSafePixelInt32Limit) | (uint32(a[1]) + jxrSafePixelInt32Limit) | (uint32(a[2]) + jxrSafePixelInt32Limit) | (uint32(a[3]) + jxrSafePixelInt32Limit)
+	}
+	if acc >= jxrSafePixelInt32Limit<<1 {
+		return false
+	}
+	for b := range 2 {
+		base := b * 16
+		s0, s1, s2, a := src[base:base+4], src[256+base:260+base], src[512+base:516+base], alpha[base:base+4]
+		for k := range 4 {
+			v0, v1, v2 := s0[k], s1[k], s2[k]
+			t := -v1
+			g := v0 - (t >> 1)
+			r := t + g - ((v2 + 1) >> 1)
+			bv := v2 + r
+			o := (b*4 + k) * 4
+			dst[o] = uint16(min(high, max(0, (r+offRound)>>scale)))
+			dst[o+1] = uint16(min(high, max(0, (g+offRound)>>scale)))
+			dst[o+2] = uint16(min(high, max(0, (bv+offRound)>>scale)))
+			dst[o+3] = uint16(min(aHigh, max(0, (a[k]+aOffRound)>>aScale)))
+		}
+	}
+	return true
+}
+
+// jxrPackCMYKInterleaved8Scalar 使用标量核将同宏块相邻两微块共八像素YUVK逆变换并交织打包为CMYK十六位无符号切片
+// 入参: src 首微块分量零起始切片, dst 目标三十二元素切片, halfOff 半偏置, round 舍入量, high 裁剪上限, scale 右移位数
+// 返回: bool 全部输入处于安全范围内并完成写入时为真
+func jxrPackCMYKInterleaved8Scalar(src []int32, dst []uint16, halfOff, round, high int32, scale uint8) bool {
+	var acc uint32
+	for b := range 2 {
+		base := b * 16
+		s0, s1, s2, s3 := src[base:base+4], src[256+base:260+base], src[512+base:516+base], src[768+base:772+base]
+		acc |= (uint32(s0[0]) + jxrSafePixelInt32Limit) | (uint32(s0[1]) + jxrSafePixelInt32Limit) | (uint32(s0[2]) + jxrSafePixelInt32Limit) | (uint32(s0[3]) + jxrSafePixelInt32Limit) |
+			(uint32(s1[0]) + jxrSafePixelInt32Limit) | (uint32(s1[1]) + jxrSafePixelInt32Limit) | (uint32(s1[2]) + jxrSafePixelInt32Limit) | (uint32(s1[3]) + jxrSafePixelInt32Limit) |
+			(uint32(s2[0]) + jxrSafePixelInt32Limit) | (uint32(s2[1]) + jxrSafePixelInt32Limit) | (uint32(s2[2]) + jxrSafePixelInt32Limit) | (uint32(s2[3]) + jxrSafePixelInt32Limit) |
+			(uint32(s3[0]) + jxrSafePixelInt32Limit) | (uint32(s3[1]) + jxrSafePixelInt32Limit) | (uint32(s3[2]) + jxrSafePixelInt32Limit) | (uint32(s3[3]) + jxrSafePixelInt32Limit)
+	}
+	if acc >= jxrSafePixelInt32Limit<<1 {
+		return false
+	}
+	posOff, negOff := halfOff+round, round-halfOff
+	for b := range 2 {
+		base := b * 16
+		s0, s1, s2, s3 := src[base:base+4], src[256+base:260+base], src[512+base:516+base], src[768+base:772+base]
+		for k := range 4 {
+			v0, v1, v2, v3 := s0[k], s1[k], s2[k], s3[k]
+			kv := v3 + (v0 >> 1)
+			mv := kv - v0 - (v1 >> 1)
+			cv := v1 + mv + (v2 >> 1)
+			yv := cv - v2
+			o := (b*4 + k) * 4
+			dst[o] = uint16(min(high, max(0, (cv+posOff)>>scale)))
+			dst[o+1] = uint16(min(high, max(0, (mv+posOff)>>scale)))
+			dst[o+2] = uint16(min(high, max(0, (yv+posOff)>>scale)))
+			dst[o+3] = uint16(min(high, max(0, (kv+negOff)>>scale)))
+		}
+	}
+	return true
+}
+
+// jxrPackCMYKDirectInterleaved8Scalar 使用标量核将同宏块相邻两微块共八像素CMYKDirect重排并交织打包为十六位无符号切片
+// 入参: src 首微块分量零起始切片, dst 目标三十二元素切片, offRound 偏置与舍入之和, high 裁剪上限, scale 右移位数
+// 返回: bool 全部输入处于安全范围内并完成写入时为真
+func jxrPackCMYKDirectInterleaved8Scalar(src []int32, dst []uint16, offRound, high int32, scale uint8) bool {
+	var acc uint32
+	for b := range 2 {
+		base := b * 16
+		s0, s1, s2, s3 := src[base:base+4], src[256+base:260+base], src[512+base:516+base], src[768+base:772+base]
+		acc |= (uint32(s0[0]) + jxrSafePixelInt32Limit) | (uint32(s0[1]) + jxrSafePixelInt32Limit) | (uint32(s0[2]) + jxrSafePixelInt32Limit) | (uint32(s0[3]) + jxrSafePixelInt32Limit) |
+			(uint32(s1[0]) + jxrSafePixelInt32Limit) | (uint32(s1[1]) + jxrSafePixelInt32Limit) | (uint32(s1[2]) + jxrSafePixelInt32Limit) | (uint32(s1[3]) + jxrSafePixelInt32Limit) |
+			(uint32(s2[0]) + jxrSafePixelInt32Limit) | (uint32(s2[1]) + jxrSafePixelInt32Limit) | (uint32(s2[2]) + jxrSafePixelInt32Limit) | (uint32(s2[3]) + jxrSafePixelInt32Limit) |
+			(uint32(s3[0]) + jxrSafePixelInt32Limit) | (uint32(s3[1]) + jxrSafePixelInt32Limit) | (uint32(s3[2]) + jxrSafePixelInt32Limit) | (uint32(s3[3]) + jxrSafePixelInt32Limit)
+	}
+	if acc >= jxrSafePixelInt32Limit<<1 {
+		return false
+	}
+	for b := range 2 {
+		base := b * 16
+		s0, s1, s2, s3 := src[base:base+4], src[256+base:260+base], src[512+base:516+base], src[768+base:772+base]
+		for k := range 4 {
+			o := (b*4 + k) * 4
+			dst[o] = uint16(min(high, max(0, (s1[k]+offRound)>>scale)))
+			dst[o+1] = uint16(min(high, max(0, (s2[k]+offRound)>>scale)))
+			dst[o+2] = uint16(min(high, max(0, (s3[k]+offRound)>>scale)))
+			dst[o+3] = uint16(min(high, max(0, (s0[k]+offRound)>>scale)))
+		}
+	}
+	return true
+}
+
+// jxrInverse4Batch4x2Scalar 使用标量核校验并合并执行两组各四个四乘四块的纯三十二位逆变换
+// 入参: dst0, src0, dc0 第一组目标、源高通与低通切片, dst1, src1, dc1 第二组目标、源高通与低通切片, longWord 是否使用三十二位范围
+// 返回: bool 全部八块均在安全范围内并完成写入时为真
+func jxrInverse4Batch4x2Scalar(dst0, src0, dc0, dst1, src1, dc1 []int32, longWord bool) bool {
+	offset := jxrSafeLimitInt32(longWord)
+	var acc uint32
+	for b := range 4 {
+		s0, s1 := src0[b*16:b*16+16], src1[b*16:b*16+16]
+		acc |= (uint32(dc0[b]) + offset) | (uint32(s0[1]) + offset) | (uint32(s0[2]) + offset) | (uint32(s0[3]) + offset) |
+			(uint32(s0[4]) + offset) | (uint32(s0[5]) + offset) | (uint32(s0[6]) + offset) | (uint32(s0[7]) + offset) |
+			(uint32(s0[8]) + offset) | (uint32(s0[9]) + offset) | (uint32(s0[10]) + offset) | (uint32(s0[11]) + offset) |
+			(uint32(s0[12]) + offset) | (uint32(s0[13]) + offset) | (uint32(s0[14]) + offset) | (uint32(s0[15]) + offset) |
+			(uint32(dc1[b]) + offset) | (uint32(s1[1]) + offset) | (uint32(s1[2]) + offset) | (uint32(s1[3]) + offset) |
+			(uint32(s1[4]) + offset) | (uint32(s1[5]) + offset) | (uint32(s1[6]) + offset) | (uint32(s1[7]) + offset) |
+			(uint32(s1[8]) + offset) | (uint32(s1[9]) + offset) | (uint32(s1[10]) + offset) | (uint32(s1[11]) + offset) |
+			(uint32(s1[12]) + offset) | (uint32(s1[13]) + offset) | (uint32(s1[14]) + offset) | (uint32(s1[15]) + offset)
+	}
+	if acc >= offset<<1 {
+		return false
+	}
+	return jxrInverse4BatchScalar(dst0, src0, dc0, 4, longWord) && jxrInverse4BatchScalar(dst1, src1, dc1, 4, longWord)
+}
+
+// jxrForward4Batch4x2Scalar 使用标量核校验并合并执行两组各四个四乘四块的纯三十二位正变换
+// 入参: dst0, src0, dc0 第一组目标、源样本与直流切片, dst1, src1, dc1 第二组目标、源样本与直流切片, longWord 是否使用三十二位范围
+// 返回: bool 全部八块均在安全范围内并完成写入时为真
+func jxrForward4Batch4x2Scalar(dst0, src0, dc0, dst1, src1, dc1 []int32, longWord bool) bool {
+	offset := jxrSafeLimitInt32(longWord)
+	var acc uint32
+	for b := range 4 {
+		s0, s1 := src0[b*16:b*16+16], src1[b*16:b*16+16]
+		acc |= (uint32(s0[0]) + offset) | (uint32(s0[1]) + offset) | (uint32(s0[2]) + offset) | (uint32(s0[3]) + offset) |
+			(uint32(s0[4]) + offset) | (uint32(s0[5]) + offset) | (uint32(s0[6]) + offset) | (uint32(s0[7]) + offset) |
+			(uint32(s0[8]) + offset) | (uint32(s0[9]) + offset) | (uint32(s0[10]) + offset) | (uint32(s0[11]) + offset) |
+			(uint32(s0[12]) + offset) | (uint32(s0[13]) + offset) | (uint32(s0[14]) + offset) | (uint32(s0[15]) + offset) |
+			(uint32(s1[0]) + offset) | (uint32(s1[1]) + offset) | (uint32(s1[2]) + offset) | (uint32(s1[3]) + offset) |
+			(uint32(s1[4]) + offset) | (uint32(s1[5]) + offset) | (uint32(s1[6]) + offset) | (uint32(s1[7]) + offset) |
+			(uint32(s1[8]) + offset) | (uint32(s1[9]) + offset) | (uint32(s1[10]) + offset) | (uint32(s1[11]) + offset) |
+			(uint32(s1[12]) + offset) | (uint32(s1[13]) + offset) | (uint32(s1[14]) + offset) | (uint32(s1[15]) + offset)
+	}
+	if acc >= offset<<1 {
+		return false
+	}
+	return jxrForward4BatchScalar(dst0, src0, dc0, 4, longWord) && jxrForward4BatchScalar(dst1, src1, dc1, 4, longWord)
+}
+
+// jxrOverlap4Int32Fast 执行纯三十二位无校验一维四点重叠后滤波
+// 入参: a, b, c, d 处于安全范围的四个三十二位系数
+// 返回: int32 四个滤波结果
+func jxrOverlap4Int32Fast(a, b, c, d int32) (int32, int32, int32, int32) {
+	a += d
+	b += c
+	d -= (a + 1) >> 1
+	c -= (b + 1) >> 1
+	a += d
+	d = (a >> 1) - d
+	a += (d * 3) >> 3
+	d += (a * 3) >> 4
+	d += a >> 7
+	d -= a >> 10
+	b += c
+	c = (b >> 1) - c
+	b += (c * 3) >> 3
+	c += (b * 3) >> 4
+	c += b >> 7
+	c -= b >> 10
+	a += (d*3 + 4) >> 3
+	b += (c*3 + 4) >> 3
+	d -= a >> 1
+	c -= b >> 1
+	a += d
+	b += c
+	d, c = -d, -c
+	c -= (d + 1) >> 1
+	d += (c + 1) >> 1
+	d += (a + 1) >> 1
+	c += (b + 1) >> 1
+	a -= d
+	b -= c
+	return a, b, c, d
+}
+
+// jxrPrefilter4Int32Fast 执行纯三十二位无校验一维四点重叠预滤波
+// 入参: a, b, c, d 处于安全范围的四个三十二位样本
+// 返回: int32 四个预滤波结果
+func jxrPrefilter4Int32Fast(a, b, c, d int32) (int32, int32, int32, int32) {
+	a += d
+	b += c
+	d -= (a + 1) >> 1
+	c -= (b + 1) >> 1
+	d -= (c + 1) >> 1
+	c += (d + 1) >> 1
+	d, c = -d, -c
+	a -= d
+	b -= c
+	d += a >> 1
+	c += b >> 1
+	a -= (d*3 + 4) >> 3
+	b -= (c*3 + 4) >> 3
+	d -= (a * 3) >> 4
+	d -= a >> 7
+	d += a >> 10
+	a -= (d * 3) >> 3
+	d = (a >> 1) - d
+	a -= d
+	c -= (b * 3) >> 4
+	c -= b >> 7
+	c += b >> 10
+	b -= (c * 3) >> 3
+	c = (b >> 1) - c
+	b -= c
+	d += (a + 1) >> 1
+	c += (b + 1) >> 1
+	a -= d
+	b -= c
+	return a, b, c, d
+}
+
+// jxrOverlap4V4Int32Scalar 使用标量核对左右四列垂直边缘执行安全检测与一维四点重叠后滤波
+// 入参: topL, botL 左两列上下微块切片, topR, botR 右两列上下微块切片, longWord 是否使用三十二位范围
+// 返回: bool 全部四列均在安全范围内并完成原地滤波时为真
+func jxrOverlap4V4Int32Scalar(topL, botL, topR, botR []int32, longWord bool) bool {
+	offset := jxrSafeLimitInt32(longWord)
+	acc := (uint32(topL[0]) + offset) | (uint32(topL[1]) + offset) | (uint32(topL[4]) + offset) | (uint32(topL[5]) + offset) |
+		(uint32(botL[0]) + offset) | (uint32(botL[1]) + offset) | (uint32(botL[4]) + offset) | (uint32(botL[5]) + offset) |
+		(uint32(topR[0]) + offset) | (uint32(topR[1]) + offset) | (uint32(topR[4]) + offset) | (uint32(topR[5]) + offset) |
+		(uint32(botR[0]) + offset) | (uint32(botR[1]) + offset) | (uint32(botR[4]) + offset) | (uint32(botR[5]) + offset)
+	if acc >= offset<<1 {
+		return false
+	}
+	topL[0], topL[4], botL[0], botL[4] = jxrOverlap4Int32Fast(topL[0], topL[4], botL[0], botL[4])
+	topL[1], topL[5], botL[1], botL[5] = jxrOverlap4Int32Fast(topL[1], topL[5], botL[1], botL[5])
+	topR[0], topR[4], botR[0], botR[4] = jxrOverlap4Int32Fast(topR[0], topR[4], botR[0], botR[4])
+	topR[1], topR[5], botR[1], botR[5] = jxrOverlap4Int32Fast(topR[1], topR[5], botR[1], botR[5])
+	return true
+}
+
+// jxrPrefilter4V4Int32Scalar 使用标量核对左右四列垂直边缘执行安全检测与一维四点重叠预滤波
+// 入参: topL, botL 左两列上下微块切片, topR, botR 右两列上下微块切片, longWord 是否使用三十二位范围
+// 返回: bool 全部四列均在安全范围内并完成原地滤波时为真
+func jxrPrefilter4V4Int32Scalar(topL, botL, topR, botR []int32, longWord bool) bool {
+	offset := jxrSafeLimitInt32(longWord)
+	acc := (uint32(topL[0]) + offset) | (uint32(topL[1]) + offset) | (uint32(topL[4]) + offset) | (uint32(topL[5]) + offset) |
+		(uint32(botL[0]) + offset) | (uint32(botL[1]) + offset) | (uint32(botL[4]) + offset) | (uint32(botL[5]) + offset) |
+		(uint32(topR[0]) + offset) | (uint32(topR[1]) + offset) | (uint32(topR[4]) + offset) | (uint32(topR[5]) + offset) |
+		(uint32(botR[0]) + offset) | (uint32(botR[1]) + offset) | (uint32(botR[4]) + offset) | (uint32(botR[5]) + offset)
+	if acc >= offset<<1 {
+		return false
+	}
+	topL[0], topL[4], botL[0], botL[4] = jxrPrefilter4Int32Fast(topL[0], topL[4], botL[0], botL[4])
+	topL[1], topL[5], botL[1], botL[5] = jxrPrefilter4Int32Fast(topL[1], topL[5], botL[1], botL[5])
+	topR[0], topR[4], botR[0], botR[4] = jxrPrefilter4Int32Fast(topR[0], topR[4], botR[0], botR[4])
+	topR[1], topR[5], botR[1], botR[5] = jxrPrefilter4Int32Fast(topR[1], topR[5], botR[1], botR[5])
+	return true
+}
+
+// jxrOverlap4H2RowInt32Scalar 使用标量核扫描双行水平边缘的一维四点重叠后滤波条带，遇超界立即停止返回已完成块数
+// 入参: base 起始宏块行基址切片, stride 宏块步长, startSub 起始子块号, blocksPerMB 每宏块子块数, count 总块数, longWord 是否使用三十二位范围
+// 返回: int 已完成的水平块数
+func jxrOverlap4H2RowInt32Scalar(base []int32, stride, startSub, blocksPerMB, count int, longWord bool) int {
+	offset := jxrSafeLimitInt32(longWord)
+	limit2 := offset << 1
+	mb, sub := 0, startSub
+	for i := range count {
+		off0 := mb*stride + sub*16 + 2
+		off1 := off0 + 14
+		nextMB, nextSub := mb, sub+1
+		if nextSub == blocksPerMB {
+			nextMB++
+			nextSub = 0
+			off1 = nextMB * stride
+		}
+		acc := (uint32(base[off0]) + offset) | (uint32(base[off0+1]) + offset) | (uint32(base[off1]) + offset) | (uint32(base[off1+1]) + offset) |
+			(uint32(base[off0+4]) + offset) | (uint32(base[off0+5]) + offset) | (uint32(base[off1+4]) + offset) | (uint32(base[off1+5]) + offset)
+		if acc >= limit2 {
+			return i
+		}
+		base[off0], base[off0+1], base[off1], base[off1+1] = jxrOverlap4Int32Fast(base[off0], base[off0+1], base[off1], base[off1+1])
+		base[off0+4], base[off0+5], base[off1+4], base[off1+5] = jxrOverlap4Int32Fast(base[off0+4], base[off0+5], base[off1+4], base[off1+5])
+		mb, sub = nextMB, nextSub
+	}
+	return count
+}
+
+// jxrPrefilter4H2RowInt32Scalar 使用标量核扫描双行水平边缘的一维四点重叠预滤波条带，遇超界立即停止返回已完成块数
+// 入参: base 起始宏块行基址切片, stride 宏块步长, startSub 起始子块号, blocksPerMB 每宏块子块数, count 总块数, longWord 是否使用三十二位范围
+// 返回: int 已完成的水平块数
+func jxrPrefilter4H2RowInt32Scalar(base []int32, stride, startSub, blocksPerMB, count int, longWord bool) int {
+	offset := jxrSafeLimitInt32(longWord)
+	limit2 := offset << 1
+	mb, sub := 0, startSub
+	for i := range count {
+		off0 := mb*stride + sub*16 + 2
+		off1 := off0 + 14
+		nextMB, nextSub := mb, sub+1
+		if nextSub == blocksPerMB {
+			nextMB++
+			nextSub = 0
+			off1 = nextMB * stride
+		}
+		acc := (uint32(base[off0]) + offset) | (uint32(base[off0+1]) + offset) | (uint32(base[off1]) + offset) | (uint32(base[off1+1]) + offset) |
+			(uint32(base[off0+4]) + offset) | (uint32(base[off0+5]) + offset) | (uint32(base[off1+4]) + offset) | (uint32(base[off1+5]) + offset)
+		if acc >= limit2 {
+			return i
+		}
+		base[off0], base[off0+1], base[off1], base[off1+1] = jxrPrefilter4Int32Fast(base[off0], base[off0+1], base[off1], base[off1+1])
+		base[off0+4], base[off0+5], base[off1+4], base[off1+5] = jxrPrefilter4Int32Fast(base[off0+4], base[off0+5], base[off1+4], base[off1+5])
+		mb, sub = nextMB, nextSub
+	}
+	return count
+}
+
+// jxrLoadGrayPlanar8Scalar 使用标量核批量装载连续多行八像素单平面无符号灰度样本至微块布局
+// 入参: src 源首行切片, dst 目标微块切片, rows 行数, rowStride 源行元素步长, mask8 位宽超界掩码, scale 左移位数, biasScaled 缩放偏置
+// 返回: bool 全部样本通过位宽校验并写出时为真
+func jxrLoadGrayPlanar8Scalar(src []uint16, dst []int32, rows, rowStride int, mask8 uint16, scale uint8, biasScaled int32) bool {
+	for r := range rows {
+		s := src[r*rowStride : r*rowStride+8]
+		if (s[0]|s[1]|s[2]|s[3]|s[4]|s[5]|s[6]|s[7])&mask8 != 0 {
+			return false
+		}
+		d0, d1 := dst[r*4:r*4+4], dst[r*4+16:r*4+20]
+		for k := range 4 {
+			d0[k] = (int32(s[k]) << scale) - biasScaled
+			d1[k] = (int32(s[4+k]) << scale) - biasScaled
+		}
+	}
+	return true
+}
+
+// jxrLoadStrided8Scalar 使用标量核批量装载带通道步长的多行八像素无符号样本至微块布局
+// 入参: src 源首行偏移切片, dst 目标微块切片, stride 源像素步长, rows 行数, rowStride 源行元素步长, mask8 位宽超界掩码, scale 左移位数, biasScaled 缩放偏置
+// 返回: bool 全部样本通过位宽校验并写出时为真
+func jxrLoadStrided8Scalar(src []uint16, dst []int32, stride, rows, rowStride int, mask8 uint16, scale uint8, biasScaled int32) bool {
+	for r := range rows {
+		row := src[r*rowStride:]
+		var v [8]uint16
+		var or uint16
+		for k := range 8 {
+			v[k] = row[k*stride]
+			or |= v[k]
+		}
+		if or&mask8 != 0 {
+			return false
+		}
+		d0, d1 := dst[r*4:r*4+4], dst[r*4+16:r*4+20]
+		for k := range 4 {
+			d0[k] = (int32(v[k]) << scale) - biasScaled
+			d1[k] = (int32(v[4+k]) << scale) - biasScaled
+		}
+	}
+	return true
+}
+
+// jxrLoadRGBPlanar8Scalar 使用标量核批量装载多行八像素三平面RGB并执行正向YCoCg变换
+// 入参: r0, g0, b0 三个平面首行切片, dst 目标微块分量零切片, rows 行数, rowStride 源行元素步长, mask8 位宽超界掩码, scale 左移位数, biasScaled 缩放偏置
+// 返回: bool 全部样本通过位宽校验并写出时为真
+func jxrLoadRGBPlanar8Scalar(r0, g0, b0 []uint16, dst []int32, rows, rowStride int, mask8 uint16, scale uint8, biasScaled int32) bool {
+	for row := range rows {
+		sr, sg, sb := r0[row*rowStride:row*rowStride+8], g0[row*rowStride:row*rowStride+8], b0[row*rowStride:row*rowStride+8]
+		var or uint16
+		for k := range 8 {
+			or |= sr[k] | sg[k] | sb[k]
+		}
+		if or&mask8 != 0 {
+			return false
+		}
+		for blk := range 2 {
+			off := row*4 + blk*16
+			for k := range 4 {
+				rv, gv, bv := int32(sr[blk*4+k]), int32(sg[blk*4+k]), int32(sb[blk*4+k])
+				v := (bv - rv) << scale
+				t := ((rv - gv) << scale) + ((v + 1) >> 1)
+				dst[off+k] = (gv << scale) - biasScaled + (t >> 1)
+				dst[off+256+k] = -t
+				dst[off+512+k] = v
+			}
+		}
+	}
+	return true
+}
+
+// jxrLoadRGBInterleaved8Scalar 使用标量核批量装载多行八像素交织RGB或RGBA并执行正向YCoCg变换
+// 入参: src 源首行切片, dst 目标微块分量零切片, stride 源像素步长(3或4), rows 行数, rowStride 源行元素步长, mask8 位宽超界掩码, scale 左移位数, biasScaled 缩放偏置
+// 返回: bool 全部样本通过位宽校验并写出时为真
+func jxrLoadRGBInterleaved8Scalar(src []uint16, dst []int32, stride, rows, rowStride int, mask8 uint16, scale uint8, biasScaled int32) bool {
+	for row := range rows {
+		s := src[row*rowStride:]
+		var or uint16
+		for k := range 8 {
+			p := k * stride
+			or |= s[p] | s[p+1] | s[p+2]
+		}
+		if or&mask8 != 0 {
+			return false
+		}
+		for blk := range 2 {
+			off := row*4 + blk*16
+			for k := range 4 {
+				p := (blk*4 + k) * stride
+				rv, gv, bv := int32(s[p]), int32(s[p+1]), int32(s[p+2])
+				v := (bv - rv) << scale
+				t := ((rv - gv) << scale) + ((v + 1) >> 1)
+				dst[off+k] = (gv << scale) - biasScaled + (t >> 1)
+				dst[off+256+k] = -t
+				dst[off+512+k] = v
+			}
+		}
+	}
+	return true
+}
+
+// jxrLoadCMYKPlanar8Scalar 使用标量核批量装载多行八像素四平面CMYK并执行正向YUVK变换
+// 入参: c0, m0, y0, k0 四个平面首行切片, dst 目标微块分量零切片, rows 行数, rowStride 源行元素步长, mask8 位宽超界掩码, scale 左移位数, halfBiasScaled 半缩放偏置
+// 返回: bool 全部样本通过位宽校验并写出时为真
+func jxrLoadCMYKPlanar8Scalar(c0, m0, y0, k0 []uint16, dst []int32, rows, rowStride int, mask8 uint16, scale uint8, halfBiasScaled int32) bool {
+	for row := range rows {
+		sc, sm, sy, sk := c0[row*rowStride:row*rowStride+8], m0[row*rowStride:row*rowStride+8], y0[row*rowStride:row*rowStride+8], k0[row*rowStride:row*rowStride+8]
+		var or uint16
+		for k := range 8 {
+			or |= sc[k] | sm[k] | sy[k] | sk[k]
+		}
+		if or&mask8 != 0 {
+			return false
+		}
+		for blk := range 2 {
+			off := row*4 + blk*16
+			for k := range 4 {
+				i := blk*4 + k
+				cv := (int32(sc[i]) << scale) - halfBiasScaled
+				mv := (int32(sm[i]) << scale) - halfBiasScaled
+				yv := (int32(sy[i]) << scale) - halfBiasScaled
+				kv := (int32(sk[i]) << scale) + halfBiasScaled
+				v := cv - yv
+				u := cv - mv - (v >> 1)
+				yy := kv - mv - (u >> 1)
+				dst[off+k] = yy
+				dst[off+256+k] = u
+				dst[off+512+k] = v
+				dst[off+768+k] = kv - (yy >> 1)
+			}
+		}
+	}
+	return true
+}
+
+// jxrLoadCMYKInterleaved8Scalar 使用标量核批量装载多行八像素交织CMYK并执行正向YUVK变换
+// 入参: src 源首行切片, dst 目标微块分量零切片, rows 行数, rowStride 源行元素步长, mask8 位宽超界掩码, scale 左移位数, halfBiasScaled 半缩放偏置
+// 返回: bool 全部样本通过位宽校验并写出时为真
+func jxrLoadCMYKInterleaved8Scalar(src []uint16, dst []int32, rows, rowStride int, mask8 uint16, scale uint8, halfBiasScaled int32) bool {
+	for row := range rows {
+		s := src[row*rowStride : row*rowStride+32]
+		var or uint16
+		for k := range 32 {
+			or |= s[k]
+		}
+		if or&mask8 != 0 {
+			return false
+		}
+		for blk := range 2 {
+			off := row*4 + blk*16
+			for k := range 4 {
+				p := (blk*4 + k) * 4
+				cv := (int32(s[p]) << scale) - halfBiasScaled
+				mv := (int32(s[p+1]) << scale) - halfBiasScaled
+				yv := (int32(s[p+2]) << scale) - halfBiasScaled
+				kv := (int32(s[p+3]) << scale) + halfBiasScaled
+				v := cv - yv
+				u := cv - mv - (v >> 1)
+				yy := kv - mv - (u >> 1)
+				dst[off+k] = yy
+				dst[off+256+k] = u
+				dst[off+512+k] = v
+				dst[off+768+k] = kv - (yy >> 1)
+			}
+		}
+	}
+	return true
 }

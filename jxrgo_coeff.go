@@ -1,4 +1,4 @@
-// Copyright 2026 肖其顿 (XIAO QI DUN)
+// Copyright 2026-2027 肖其顿 (XIAO QI DUN)
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -227,6 +227,23 @@ func getJXRInt32Buf(n int) ([]int32, *jxrInt32Buf) {
 	return buf.data[:n:n], buf
 }
 
+// getJXRInt32BufRaw 从分桶池取出未清零的三十二位系数缓冲，仅用于调用方确保全量覆写的目标区域
+// 入参: n 所需三十二位元素数量
+// 返回: []int32 系数切片, *jxrInt32Buf 归还句柄，非池化时为nil
+func getJXRInt32BufRaw(n int) ([]int32, *jxrInt32Buf) {
+	bucket := jxrInt32Bucket(n)
+	if bucket < 0 {
+		return make([]int32, n), nil
+	}
+	if cached := jxrInt32Pools[bucket].Get(); cached != nil {
+		buf := cached.(*jxrInt32Buf)
+		buf.data = buf.data[:n]
+		return buf.data[:n:n], buf
+	}
+	buf := &jxrInt32Buf{data: make([]int32, n, jxrInt32BucketCap(bucket))}
+	return buf.data[:n:n], buf
+}
+
 // putJXRInt32Buf 将合法容量的三十二位系数缓冲归还至对应分桶池
 // 入参: buf 池化缓冲句柄
 func putJXRInt32Buf(buf *jxrInt32Buf) {
@@ -277,6 +294,16 @@ func putJXRMacroInfoBuf(buf *jxrMacroInfoBuf) {
 func newPooledJXRCoefficients(plane *jxrPlane, count int, longWord bool) jxrCoefficients {
 	low, lowPool := getJXRInt32Buf(count * plane.channels * 16)
 	high, highPool := getJXRInt32Buf(count * plane.channels * 256)
+	info, infoPool := getJXRMacroInfoBuf(count)
+	return jxrCoefficients{plane: *plane, longWord: longWord, low: low, high: high, info: info, lowPool: lowPool, highPool: highPool, infoPool: infoPool}
+}
+
+// newPooledJXRCoefficientsRawHigh 从分桶池分配单平面系数缓冲并跳过高通清零，仅用于全采样正变换等确定全覆写路径
+// 入参: plane 图像平面, count 宏块数量, longWord 是否使用三十二位数值范围
+// 返回: jxrCoefficients 低通及状态已清零、高通待全覆写的系数缓冲
+func newPooledJXRCoefficientsRawHigh(plane *jxrPlane, count int, longWord bool) jxrCoefficients {
+	low, lowPool := getJXRInt32Buf(count * plane.channels * 16)
+	high, highPool := getJXRInt32BufRaw(count * plane.channels * 256)
 	info, infoPool := getJXRMacroInfoBuf(count)
 	return jxrCoefficients{plane: *plane, longWord: longWord, low: low, high: high, info: info, lowPool: lowPool, highPool: highPool, infoPool: infoPool}
 }
@@ -948,6 +975,54 @@ func (s *jxrScan) place(position int) uint8 {
 		s.order[position], s.order[position-1] = s.order[position-1], s.order[position]
 	}
 	return at
+}
+
+// gatherInto32 按当前扫描顺序将三十二位非零变长系数直接写入调用方缓冲并更新累计数量
+// 入参: values 长度不少于十六的三十二位系数切片, bits 已校验的细化位数, runs 接收游程系数的目标数组指针
+// 返回: int 非零数量
+func (s *jxrScan) gatherInto32(values []int32, bits uint8, runs *[15]jxrRunValue) int {
+	_ = values[15]
+	order := &s.order
+	totals := &s.totals
+	count, run := 0, uint8(0)
+	if bits == 0 {
+		for k := 1; k < 16; k++ {
+			value := int64(values[order[k]&15])
+			if value != 0 {
+				totals[k]++
+				if k > 1 && totals[k] > totals[k-1] {
+					totals[k], totals[k-1] = totals[k-1], totals[k]
+					order[k], order[k-1] = order[k-1], order[k]
+				}
+				runs[count] = jxrRunValue{run: run, value: value}
+				count++
+				run = 0
+			} else {
+				run++
+			}
+		}
+		return count
+	}
+	thresh := int64(1) << bits
+	for k := 1; k < 16; k++ {
+		value := int64(values[order[k]&15])
+		sign := value >> 63
+		mag := (value ^ sign) - sign
+		if mag >= thresh {
+			totals[k]++
+			if k > 1 && totals[k] > totals[k-1] {
+				totals[k], totals[k-1] = totals[k-1], totals[k]
+				order[k], order[k-1] = order[k-1], order[k]
+			}
+			coarse := ((mag >> bits) ^ sign) - sign
+			runs[count] = jxrRunValue{run: run, value: coarse}
+			count++
+			run = 0
+		} else {
+			run++
+		}
+	}
+	return count
 }
 
 // gatherInto 按当前扫描顺序将非零变长系数直接写入调用方缓冲并更新累计数量，避免数组值拷贝与正负分支预测失误
