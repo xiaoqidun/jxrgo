@@ -22,8 +22,8 @@ import (
 	"slices"
 )
 
-// jxrCoefficientLimit 限制有符号整数重建的计算容量，为后续变换保留运算余量
-const jxrCoefficientLimit int64 = 1 << 50
+// jxrStreamMaxChannels 保存JPEG XR码流平面头12位扩展通道字段可表示的最大分量数
+const jxrStreamMaxChannels = (1 << 12) + 15
 
 // jxrPacketEscape 标记索引表中以VLW_ESC显式省略的频率模式精细位包
 const jxrPacketEscape = ^uint64(0)
@@ -73,10 +73,9 @@ type jxrStream struct {
 	decodeBand Band
 }
 
-// jxrParser 在解析分配发生前共用容量与取消状态，不把输入缓冲区容量误作可用空间
+// jxrParser 在解析过程中维护取消状态与诊断回调
 type jxrParser struct {
 	ctx                      context.Context
-	limit, used              uint64
 	imageOffset, alphaOffset uint64
 	legacyHighpassPrediction bool
 	configOnly               bool
@@ -157,9 +156,9 @@ func jxrNewSliceBits(data []byte, base uint64, parser *jxrParser) jxrBits {
 	return jxrBits{data: data, base: base, dataLimit: dataLimit, safeEnd: safeEnd, parser: parser}
 }
 
-// jxrNormalizeEmptyFlexPackets 将频率模式中物理长度不足四字节的精细位包统一标记为逃逸空包，乱序时临时排序缓冲纳入解析预算
-// 入参: parser 共享解析预算, s 已校验包偏移的码流头, length 码流总字节数
-// 返回: error 内存预算或取消错误
+// jxrNormalizeEmptyFlexPackets 将频率模式中物理长度不足四字节的精细位包统一标记为逃逸空包
+// 入参: parser 共享解析器, s 已校验包偏移的码流头, length 码流总字节数
+// 返回: error 取消错误
 func jxrNormalizeEmptyFlexPackets(parser *jxrParser, s *jxrStream, length uint64) error {
 	if !s.header.frequency || s.primary.bands != 0 || len(s.packets) < 4 {
 		return nil
@@ -235,15 +234,9 @@ func jxrNormalizeEmptyFlexPackets(parser *jxrParser, s *jxrStream, length uint64
 	var stack [32]jxrPacketEntry
 	entries := stack[:0]
 	if validCount > len(stack) {
-		work := uint64(validCount) * 16
-		if err := parser.reserve(work); err != nil {
+		if err := parser.check(); err != nil {
 			return err
 		}
-		defer func() {
-			if parser != nil {
-				parser.used -= work
-			}
-		}()
 		entries = make([]jxrPacketEntry, 0, validCount)
 	}
 	for index, offset := range s.packets {
@@ -301,14 +294,14 @@ func jxrNormalizeEmptyFlexPackets(parser *jxrParser, s *jxrStream, length uint64
 }
 
 // checkJXRImageHeaders 校验图像和平面描述，不要求已有包索引或档次声明
-// 入参: s 待输出的头部和平面, maxPixels 输出像素预算
-// 返回: error 参数、布局、资源或平面对应关系错误
-func checkJXRImageHeaders(s *jxrStream, maxPixels uint64) error {
+// 入参: s 待输出的头部和平面
+// 返回: error 参数、布局或平面对应关系错误
+func checkJXRImageHeaders(s *jxrStream) error {
 	if s == nil {
 		return fmt.Errorf("%w: JPEG XR output stream header", ErrInvalid)
 	}
 	h := &s.header
-	if err := checkJXRHeader(h, maxPixels); err != nil {
+	if err := checkJXRHeader(h); err != nil {
 		return err
 	}
 	if err := checkJXRPlaneHeader(h, &s.primary, false); err != nil {
@@ -377,16 +370,16 @@ func writeJXRHeaderChecked(b *jxrBitWriter, h *jxrHeader) {
 }
 
 // checkJXRHeader 校验待写入头部的字段范围、宏块窗口及分块分区
-// 入参: h 图像头, maxPixels 输出像素上限
-// 返回: error 参数、布局或资源错误
-func checkJXRHeader(h *jxrHeader, maxPixels uint64) error {
+// 入参: h 图像头
+// 返回: error 参数或布局错误
+func checkJXRHeader(h *jxrHeader) error {
 	if h == nil || h.width == 0 || h.height == 0 || h.color > 8 || h.depth > 15 || h.overlap > 2 || h.transform > 7 {
 		return fmt.Errorf("%w: JPEG XR output header fields", ErrInvalid)
 	}
 	if jxrOutputDepth[h.color]&(1<<h.depth) == 0 || h.premultiply && !h.alpha || h.redBlue && (h.color != 7 || h.depth < 8 || h.depth > 10) {
 		return fmt.Errorf("%w: JPEG XR output header format", ErrInvalid)
 	}
-	if err := checkJXRDimensions(h.width, h.height, maxPixels); err != nil {
+	if err := checkJXRDimensions(h.width, h.height); err != nil {
 		return err
 	}
 	if h.short && (h.width > 1<<16 || h.height > 1<<16) || h.top > 63 || h.left > 63 || h.bottom > 63 || h.right > 63 {
@@ -402,7 +395,7 @@ func checkJXRHeader(h *jxrHeader, maxPixels uint64) error {
 	if width%16 != 0 || height%16 != 0 {
 		return fmt.Errorf("%w: JPEG XR output macroblock window alignment", ErrInvalid)
 	}
-	if err := checkJXRDimensions(width, height, ^uint64(0)); err != nil {
+	if err := checkJXRDimensions(width, height); err != nil {
 		return err
 	}
 	if (h.color == 1 || h.color == 2) && (h.width%2 != 0 || h.left%2 != 0 || h.right%2 != 0) || h.color == 1 && (h.height%2 != 0 || h.top%2 != 0 || h.bottom%2 != 0) {
@@ -481,11 +474,11 @@ func writeJXRStreamHeaderChecked(b *jxrBitWriter, s *jxrStream, wideIndex bool) 
 	return indexAt
 }
 
-// checkJXRStreamOutput 校验输出头部、平面、包索引及档次级别，不分配输出缓冲
-// 入参: s 完整码流头部, maxPixels 输出像素上限
-// 返回: error 参数、资源或声明错误
-func checkJXRStreamOutput(s *jxrStream, maxPixels uint64) error {
-	if err := checkJXRImageHeaders(s, maxPixels); err != nil {
+// checkJXRStreamOutput 校验输出头部、平面、包索引及档次级别声明，不分配输出缓冲
+// 入参: s 完整码流头部
+// 返回: error 参数或声明错误
+func checkJXRStreamOutput(s *jxrStream) error {
+	if err := checkJXRImageHeaders(s); err != nil {
 		return err
 	}
 	h := &s.header
@@ -494,7 +487,7 @@ func checkJXRStreamOutput(s *jxrStream, maxPixels uint64) error {
 		count *= uint64(4 - s.primary.bands)
 	}
 	if count > uint64(^uint(0)>>1)/8 {
-		return fmt.Errorf("%w: JPEG XR output packet count", ErrLimit)
+		return fmt.Errorf("%w: JPEG XR output packet count overflow", ErrInvalid)
 	}
 	if uint64(len(s.packets)) != count || count == 1 && s.packets[0] != 0 {
 		return fmt.Errorf("%w: JPEG XR output packet index", ErrInvalid)
@@ -508,19 +501,13 @@ func checkJXRStreamOutput(s *jxrStream, maxPixels uint64) error {
 			return fmt.Errorf("%w: JPEG XR output escaped packet index", ErrInvalid)
 		}
 	}
-	if err := checkJXRProfileDeclarations(s.profiles); err != nil {
-		return err
-	}
-	return s.checkProfile()
+	return checkJXRProfileDeclarations(s.profiles)
 }
 
-// checkJXRProfileDeclarations 检查显式输出的档次级别及重复声明，不采用缺省推导
+// checkJXRProfileDeclarations 检查显式输出的档次级别声明合法性与重复性
 // 入参: profiles 待输出的声明，可为空
-// 返回: error 声明或容量错误
+// 返回: error 声明格式错误
 func checkJXRProfileDeclarations(profiles []jxrProfileLevel) error {
-	if len(profiles) > 4096 {
-		return fmt.Errorf("%w: JPEG XR output profile count", ErrLimit)
-	}
 	var seen [1024]uint64
 	for _, profile := range profiles {
 		key := uint16(profile.profile)<<8 | uint16(profile.level)
@@ -656,7 +643,7 @@ func jxrPlaneColorAllowed(output, depth, internal uint8) bool {
 // 入参: p 平面格式
 // 返回: error 颜色或分量数量错误
 func checkJXRPlaneComponents(p *jxrPlane) error {
-	if p.channels < 1 || p.channels > rasterMaxComponents {
+	if p.channels < 1 || p.channels > jxrStreamMaxChannels {
 		return fmt.Errorf("%w: JPEG XR plane component count", ErrInvalid)
 	}
 	count := p.channels
@@ -681,14 +668,14 @@ func checkJXRPlaneComponents(p *jxrPlane) error {
 // 入参: b 码流读取器, channels 已校验的分量数
 // 返回: []uint8 逐分量量化参数，错误保存在读取器中
 func readJXRQuant(b *jxrBits, channels int) []uint8 {
-	if channels < 1 || channels > rasterMaxComponents {
+	if channels < 1 || channels > jxrStreamMaxChannels {
 		b.fail(fmt.Errorf("%w: JPEG XR quantization component count", ErrInvalid))
 		return nil
 	}
 	if b.err != nil {
 		return nil
 	}
-	if err := b.parser.reserve(uint64(channels)); err != nil {
+	if err := b.parser.check(); err != nil {
 		b.fail(err)
 		return nil
 	}
@@ -861,7 +848,7 @@ func writeJXRQuant(b *jxrBitWriter, values []uint8) {
 	if b.err != nil {
 		return
 	}
-	if len(values) < 1 || len(values) > rasterMaxComponents {
+	if len(values) < 1 || len(values) > jxrStreamMaxChannels {
 		b.err = fmt.Errorf("%w: JPEG XR output quantization component count", ErrInvalid)
 		return
 	}
@@ -1050,6 +1037,11 @@ func quantJXRLow(ctx context.Context, p *jxrPlane, values []int64, dc, lp []uint
 // 返回: error 精度或数值范围错误
 func quantJXRHighChannel32(values []int32, blocks int, factor, low, high int64, exact bool) error {
 	minQ, maxQ := low/factor, high/factor
+	if !exact && factor >= 2 && factor < 1<<20 && (jxrUseAVX2 || jxrUseNEON) {
+		if jxrQuantHighChannel32Fast(values, blocks, int32(factor), int32(minQ), int32(maxQ), high > 32767, nil) {
+			return nil
+		}
+	}
 	half := factor >> 1
 	if factor&(factor-1) == 0 {
 		shift := uint(bits.TrailingZeros64(uint64(factor)))
@@ -1627,16 +1619,6 @@ func writeJXRVLC(b *jxrBitWriter, table *[16]jxrWriteCode, value uint8) {
 	b.err = fmt.Errorf("%w: JPEG XR output VLC symbol", ErrInvalid)
 }
 
-// headerWork 计算已解析头部、索引及量化参数容量，不包含输入字节或系数图像
-// 返回: uint64 头部存储预算
-func (s *jxrStream) headerWork() uint64 {
-	work := uint64(1024) + uint64(cap(s.header.columns)+cap(s.header.rows))*4 + uint64(cap(s.profiles))*4 + uint64(cap(s.packets))*8 + s.primary.quantWork()
-	if s.alpha != nil {
-		work += s.alpha.quantWork() + 256
-	}
-	return work
-}
-
 // separateAlphaPlane 返回独立透明度码流中承载透明度样本的平面
 // 返回: *jxrPlane 透明度平面
 func (s *jxrStream) separateAlphaPlane() *jxrPlane {
@@ -1668,31 +1650,31 @@ func (p *jxrParser) emitWarnings() {
 	}
 }
 
-// stream 在共用预算内解析平面、量化、索引及声明，分配前检查容量
-// 入参: data 独立码流, maxPixels 输出像素预算
-// 返回: jxrStream 解析结果, error 数据、能力或资源错误
-func (parser *jxrParser) stream(data []byte, maxPixels uint64) (jxrStream, error) {
-	return parser.streamReader(jxrNewSliceBits(data, 0, parser), maxPixels)
+// stream 解析平面、量化、索引及声明
+// 入参: data 独立码流
+// 返回: jxrStream 解析结果, error 数据、能力或取消错误
+func (parser *jxrParser) stream(data []byte) (jxrStream, error) {
+	return parser.streamReader(jxrNewSliceBits(data, 0, parser))
 }
 
-// streamView 解析目录已校验的切片或随机码流，两个来源共用相同位语法与容量检查
-// 入参: data 可选完整码流切片, input 可选随机视图, base 码流在完整输入中的起始字节偏移, maxPixels 输出像素预算
-// 返回: jxrStream 已解析码流, error 数据、读取、能力或资源错误
-func (parser *jxrParser) streamView(data []byte, input *jxrReaderAt, base, maxPixels uint64) (jxrStream, error) {
+// streamView 解析目录已校验的切片或随机码流，两个来源共用相同位语法校验
+// 入参: data 可选完整码流切片, input 可选随机视图, base 码流在完整输入中的起始字节偏移
+// 返回: jxrStream 已解析码流, error 数据、读取、能力或取消错误
+func (parser *jxrParser) streamView(data []byte, input *jxrReaderAt, base uint64) (jxrStream, error) {
 	if input == nil {
-		return parser.streamReader(jxrNewSliceBits(data, base, parser), maxPixels)
+		return parser.streamReader(jxrNewSliceBits(data, base, parser))
 	}
-	return parser.streamReader(jxrBits{base: base, input: input, parser: parser}, maxPixels)
+	return parser.streamReader(jxrBits{base: base, input: input, parser: parser})
 }
 
 // streamReader 共用切片及随机输入解析头部、索引和平面，包边界按逻辑范围校验而不下载包数据
-// 入参: b 独立码流起点读取器, maxPixels 输出像素预算
-// 返回: jxrStream 解析结果, error 数据、读取、能力或资源错误
-func (parser *jxrParser) streamReader(b jxrBits, maxPixels uint64) (jxrStream, error) {
+// 入参: b 独立码流起点读取器
+// 返回: jxrStream 解析结果, error 数据、读取、能力或取消错误
+func (parser *jxrParser) streamReader(b jxrBits) (jxrStream, error) {
 	if b.input != nil {
 		b.base = b.input.base
 	}
-	s, err := parser.imageHeaders(&b, maxPixels)
+	s, err := parser.imageHeaders(&b)
 	if err != nil {
 		return s, err
 	}
@@ -1701,17 +1683,18 @@ func (parser *jxrParser) streamReader(b jxrBits, maxPixels uint64) (jxrStream, e
 
 // streamIndex 从明确的索引起点解析后续声明和包偏移，容器扩展字节仍计入逻辑偏移
 // 入参: b 索引起点读取器, s 已解析图像及平面头
-// 返回: jxrStream 完整码流索引, error 数据、读取、能力或资源错误
+// 返回: jxrStream 完整码流索引, error 数据、读取、能力或取消错误
 func (parser *jxrParser) streamIndex(b jxrBits, s jxrStream) (jxrStream, error) {
 	var err error
 	bands := uint64(1)
 	if s.header.frequency {
 		bands = uint64(4 - s.primary.bands)
 	}
-	count := uint64(len(s.header.columns)-1) * uint64(len(s.header.rows)-1) * bands
-	if count > uint64(^uint(0)>>1)/8 {
-		return s, &LimitError{Resource: "JPEG XR packet index budget", Limit: uint64(^uint(0)>>1) / 8, Required: count}
+	tiles := uint64(len(s.header.columns)-1) * uint64(len(s.header.rows)-1)
+	if tiles > uint64(^uint(0)>>1)/8/bands {
+		return s, fmt.Errorf("%w: JPEG XR packet index count overflow", ErrInvalid)
 	}
+	count := tiles * bands
 	if s.header.index {
 		start := b.read(16)
 		if b.err != nil {
@@ -1724,7 +1707,7 @@ func (parser *jxrParser) streamIndex(b jxrBits, s jxrStream) (jxrStream, error) 
 			return s, fmt.Errorf("%w: JPEG XR truncated packet index", ErrInvalid)
 		}
 	}
-	if err := parser.reserve(count * 8); err != nil {
+	if err := parser.check(); err != nil {
 		return s, err
 	}
 	s.packets = make([]uint64, int(count))
@@ -1799,31 +1782,10 @@ func (parser *jxrParser) streamIndex(b jxrBits, s jxrStream) (jxrStream, error) 
 	if err := jxrNormalizeEmptyFlexPackets(parser, &s, b.length()); err != nil {
 		return s, err
 	}
-	if err := s.checkProfile(); err != nil {
-		return s, err
-	}
 	return s, nil
 }
 
-// reserve 在新增解析存储分配前检查剩余预算及累计地址容量，失败时不增加已保留容量
-// 入参: amount 新增活动存储字节数
-// 返回: error 取消或资源错误
-func (p *jxrParser) reserve(amount uint64) error {
-	if p == nil {
-		return nil
-	}
-	if err := p.check(); err != nil {
-		return err
-	}
-	limit := min(p.limit, uint64(^uint(0)))
-	if p.used > limit || amount > limit-p.used {
-		return &LimitError{Resource: "JPEG XR parsing memory", Limit: limit, Required: jxrSaturatedAdd(p.used, amount)}
-	}
-	p.used += amount
-	return nil
-}
-
-// check 在较长索引及声明解析循环中响应取消，不修改内存预算
+// check 在较长索引及声明解析循环中响应取消
 // 返回: error Context取消错误
 func (p *jxrParser) check() error {
 	if p != nil && p.ctx != nil {
@@ -1832,18 +1794,11 @@ func (p *jxrParser) check() error {
 	return nil
 }
 
-// info 在构造分量信息及复制颜色声明前检查共享解析预算
+// info 构造原生图像信息并响应取消状态
 // 入参: source 已绑定的图像源
-// 返回: Info 原生图像信息, error 取消或资源错误
+// 返回: Info 原生图像信息, error 取消错误
 func (p *jxrParser) info(source *jxrRasterSource) (Info, error) {
-	work := uint64(source.container.format.channels) * 128
-	if source.container.format.alpha {
-		work += 128
-	}
-	if source.container.encoding != nil {
-		work += 4
-	}
-	if err := p.reserve(work); err != nil {
+	if err := p.check(); err != nil {
 		return Info{}, err
 	}
 	info := source.info()
@@ -1853,10 +1808,10 @@ func (p *jxrParser) info(source *jxrRasterSource) (Info, error) {
 	return info, nil
 }
 
-// headerReader 从有界位输入读取图像头，切片及随机输入共用相同标准字段与分配预检
-// 入参: b 独立码流起点读取器, maxPixels 输出像素预算
-// 返回: jxrHeader 图像头, error 数据、版本、读取或资源错误
-func (parser *jxrParser) headerReader(b jxrBits, maxPixels uint64) (jxrHeader, error) {
+// headerReader 从有界位输入读取图像头，切片及随机输入共用相同标准字段校验
+// 入参: b 独立码流起点读取器
+// 返回: jxrHeader 图像头, error 数据、版本、读取或取消错误
+func (parser *jxrParser) headerReader(b jxrBits) (jxrHeader, error) {
 	var h jxrHeader
 	first, second := b.read(32), b.read(32)
 	if b.err != nil {
@@ -1909,13 +1864,13 @@ func (parser *jxrParser) headerReader(b jxrBits, maxPixels uint64) (jxrHeader, e
 	if !h.alpha {
 		h.premultiply = false
 	}
-	if err := checkJXRDimensions(h.width, h.height, maxPixels); err != nil {
+	if err := checkJXRDimensions(h.width, h.height); err != nil {
 		return h, err
 	}
 	if (h.frequency || columns > 1 || rows > 1) && !h.index {
 		return h, fmt.Errorf("%w: JPEG XR required tile index", ErrInvalid)
 	}
-	if err := parser.reserve(1024 + uint64(columns+rows+2)*4); err != nil {
+	if err := parser.check(); err != nil {
 		return h, err
 	}
 	h.columns, h.rows = make([]uint32, columns+1), make([]uint32, rows+1)
@@ -1956,7 +1911,7 @@ func (parser *jxrParser) headerReader(b jxrBits, maxPixels uint64) (jxrHeader, e
 	if extendedWidth%16 != 0 || extendedHeight%16 != 0 {
 		return h, fmt.Errorf("%w: JPEG XR macroblock window alignment", ErrInvalid)
 	}
-	if err := checkJXRDimensions(extendedWidth, extendedHeight, ^uint64(0)); err != nil {
+	if err := checkJXRDimensions(extendedWidth, extendedHeight); err != nil {
 		return h, err
 	}
 	if (h.color == 1 || h.color == 2) && (h.width%2 != 0 || h.left%2 != 0 || h.right%2 != 0) || h.color == 1 && (h.height%2 != 0 || h.top%2 != 0 || h.bottom%2 != 0) {
@@ -1971,13 +1926,13 @@ func (parser *jxrParser) headerReader(b jxrBits, maxPixels uint64) (jxrHeader, e
 }
 
 // imageHeaders 共用图像及平面头解析，不读取包索引、后续字节或像素包
-// 入参: b 有界读取器, maxPixels 输出像素预算
-// 返回: jxrStream 头部和平面描述, error 数据、读取、能力、资源或取消错误
-func (parser *jxrParser) imageHeaders(b *jxrBits, maxPixels uint64) (jxrStream, error) {
+// 入参: b 有界读取器
+// 返回: jxrStream 头部和平面描述, error 数据、读取、能力或取消错误
+func (parser *jxrParser) imageHeaders(b *jxrBits) (jxrStream, error) {
 	var s jxrStream
 	var err error
 	s.input = b.input
-	s.header, err = parser.headerReader(*b, maxPixels)
+	s.header, err = parser.headerReader(*b)
 	if err != nil {
 		return s, err
 	}
@@ -1989,7 +1944,7 @@ func (parser *jxrParser) imageHeaders(b *jxrBits, maxPixels uint64) (jxrStream, 
 	}
 	s.primary.legacyHighpassPrediction = parser.legacyHighpassPrediction
 	if s.header.alpha {
-		if err := parser.reserve(256); err != nil {
+		if err := parser.check(); err != nil {
 			return s, err
 		}
 		alpha, err := readJXRPlane(b, &s.header, true)

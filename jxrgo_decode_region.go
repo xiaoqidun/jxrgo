@@ -45,28 +45,23 @@ type jxrRegionRowOutput struct {
 	alphaRows *jxrStripAlphaRows
 }
 
-// jxrRegionInfo 保留原生数值及颜色元数据，建立网格对齐区域的零起点分量描述和存储预算
+// jxrRegionInfo 保留原生数值及颜色元数据，建立网格对齐区域的零起点分量描述
 // 入参: original 原图信息, region 显示区域
-// 返回: Info 区域信息, uint64 样本及元数据工作预算, error 区域或网格错误
-func jxrRegionInfo(original Info, region image.Rectangle) (Info, uint64, error) {
+// 返回: Info 区域信息, error 区域、网格或溢出错误
+func jxrRegionInfo(original Info, region image.Rectangle) (Info, error) {
 	if region.Empty() || !region.In(original.Bounds) || len(original.Components) == 0 {
-		return Info{}, 0, fmt.Errorf("%w: JPEG XR region bounds", ErrInvalid)
-	}
-	work := uint64(512) + uint64(len(original.Components))*256 + uint64(len(original.ICCProfile)) + uint64(len(original.EXIF)) + uint64(len(original.GPS)) + uint64(len(original.XMP)) + uint64(len(original.IPTC)) + jxrDescriptionWork(original.Description)
-	if original.ColorEncoding != nil {
-		work += 4
+		return Info{}, fmt.Errorf("%w: JPEG XR region bounds", ErrInvalid)
 	}
 	for _, component := range original.Components {
 		sx, sy := int(component.XStep), int(component.YStep)
 		if sx < 1 || sy < 1 || region.Min.X%sx != 0 || region.Max.X%sx != 0 || region.Min.Y%sy != 0 || region.Max.Y%sy != 0 {
-			return Info{}, 0, fmt.Errorf("%w: JPEG XR region sampling alignment", ErrInvalid)
+			return Info{}, fmt.Errorf("%w: JPEG XR region sampling alignment", ErrInvalid)
 		}
 		bytes := component.storageBytes()
 		count := uint64(region.Dx()/sx) * uint64(region.Dy()/sy)
-		if count > uint64(^uint(0)>>1)/bytes || count > (^uint64(0)-work)/bytes {
-			return Info{}, 0, fmt.Errorf("%w: JPEG XR region sample storage", ErrLimit)
+		if count > uint64(^uint(0)>>1)/bytes {
+			return Info{}, fmt.Errorf("%w: JPEG XR region sample storage", ErrInvalid)
 		}
-		work += count * bytes
 	}
 	info := original
 	info.Bounds = image.Rect(0, 0, region.Dx(), region.Dy())
@@ -75,7 +70,7 @@ func jxrRegionInfo(original Info, region image.Rectangle) (Info, uint64, error) 
 		component := &info.Components[index]
 		component.Bounds = image.Rect(0, 0, region.Dx()/int(component.XStep), region.Dy()/int(component.YStep))
 	}
-	return info, work, nil
+	return info, nil
 }
 
 // jxrRegionPosition 将编码可见网格中的矩形映射到显示方向，保留半开边界
@@ -107,9 +102,9 @@ func (d *Decoder) DecodeRegion(ctx context.Context, region image.Rectangle) (*Ra
 	return raster, nil
 }
 
-// decodeRegionLocked 在调用方持有锁时重建区域，供显式图像选择共用相同窗口及预算规则
+// decodeRegionLocked 在调用方持有锁时重建区域，供显式图像选择共用
 // 入参: ctx 已规范化Context, region 显示方向区域
-// 返回: *Raster 原生区域, error 区域、数据、资源、取消或关闭错误
+// 返回: *Raster 原生区域, error 区域、数据、取消或关闭错误
 func (d *Decoder) decodeRegionLocked(ctx context.Context, region image.Rectangle) (*Raster, error) {
 	if d.closed {
 		return nil, ErrClosed
@@ -123,9 +118,9 @@ func (d *Decoder) decodeRegionLocked(ctx context.Context, region image.Rectangle
 		return nil, fmt.Errorf("%w: uninitialized decoder", ErrInvalid)
 	}
 	if d.source.container.uncompressed {
-		return d.decodeUncompressedLocked(ctx, region, 0)
+		return d.decodeUncompressedLocked(ctx, region)
 	}
-	info, outputWork, err := jxrRegionInfo(d.info, region)
+	info, err := jxrRegionInfo(d.info, region)
 	if err != nil {
 		return nil, err
 	}
@@ -146,31 +141,7 @@ func (d *Decoder) decodeRegionLocked(ctx context.Context, region image.Rectangle
 		sources[1].container.transform = 0
 		sources[1].setWorkers(d.workers)
 	}
-	retained := d.inputWork() + d.retainedHeaderWork() + uint64(len(d.info.Components))*128 + 3584
-	if retained > d.limits.MaxMemoryBytes || outputWork > d.limits.MaxMemoryBytes-retained {
-		return nil, &LimitError{Resource: "max memory bytes", Limit: d.limits.MaxMemoryBytes, Required: jxrSaturatedAdd(retained, outputWork), Detail: "JPEG XR region output memory"}
-	}
-	available := d.limits.MaxMemoryBytes - retained - outputWork
-	for pass := range passes {
-		source := &sources[pass]
-		h := &source.primary.header
-		bounds := source.regionTileRange(region, uint8(d.source.container.transform))
-		for y := bounds.Min.Y; y < bounds.Max.Y; y++ {
-			for x := bounds.Min.X; x < bounds.Max.X; x++ {
-				if err := ctx.Err(); err != nil {
-					return nil, err
-				}
-				selected, _, err := source.regionTile(y*(len(h.columns)-1) + x)
-				if err != nil {
-					return nil, err
-				}
-				if work := selected.regionDecodeWork(); work > min(available, uint64(^uint(0)>>1)) {
-					return nil, &LimitError{Resource: "max memory bytes", Limit: d.limits.MaxMemoryBytes, Required: jxrSaturatedAdd(jxrSaturatedAdd(retained, outputWork), work), Detail: "JPEG XR region tile memory"}
-				}
-			}
-		}
-	}
-	output, err := newRasterContext(ctx, info, Limits{MaxPixels: d.limits.MaxPixels, MaxMemoryBytes: outputWork})
+	output, err := newRasterContext(ctx, info)
 	if err != nil {
 		return nil, err
 	}
@@ -187,7 +158,7 @@ func (d *Decoder) decodeRegionLocked(ctx context.Context, region image.Rectangle
 				if err != nil {
 					return nil, err
 				}
-				if err := selected.copyRegionTile(ctx, output, coded.Min, region, int(h.width), int(h.height), uint8(d.source.container.transform), pass != 0, available); err != nil {
+				if err := selected.copyRegionTile(ctx, output, coded.Min, region, int(h.width), int(h.height), uint8(d.source.container.transform), pass != 0); err != nil {
 					return nil, err
 				}
 			}
@@ -259,18 +230,13 @@ func (source *jxrRasterSource) regionTile(tile int) (jxrRasterSource, image.Rect
 }
 
 // copyRegionTile 重建单块并复制所需样本，局部图像引用不跨越下一块的分配
-// 入参: ctx Context, target 区域输出, origin 分块编码网格原点, region 显示区域, width, height 原编码尺寸, transform 显示方向, alphaOnly 是否只复制独立透明度, maximum 单块工作预算
+// 入参: ctx Context, target 区域输出, origin 分块编码网格原点, region 显示区域, width, height 原编码尺寸, transform 显示方向, alphaOnly 是否只复制独立透明度
 // 返回: error 重建、网格、样本或取消错误
-func (source *jxrRasterSource) copyRegionTile(ctx context.Context, target *Raster, origin image.Point, region image.Rectangle, width, height int, transform uint8, alphaOnly bool, maximum uint64) error {
+func (source *jxrRasterSource) copyRegionTile(ctx context.Context, target *Raster, origin image.Point, region image.Rectangle, width, height int, transform uint8, alphaOnly bool) error {
 	if source.coefficientRegionRows() {
-		return source.copyCoefficientRegionRows(ctx, target, origin, region, width, height, transform, alphaOnly, maximum)
+		return source.copyCoefficientRegionRows(ctx, target, origin, region, width, height, transform, alphaOnly)
 	}
-	stride := source.container.format.channels
-	if source.container.format.alpha {
-		stride++
-	}
-	units := (uint64(stride)*source.sampleBytes() + 7) / 8
-	tile, err := source.decodeContext(ctx, uint64(source.container.width)*uint64(source.container.height)*units, maximum)
+	tile, err := source.decodeContext(ctx)
 	if err != nil {
 		return err
 	}
@@ -460,37 +426,20 @@ func (source *jxrRasterSource) coefficientRegionRows() bool {
 	return work <= ^uint64(0)-auxiliary && work+auxiliary < source.decodeWork()
 }
 
-// regionDecodeWork 计算局部块实际采用的重建工作，符合行条件时不计整块系数或临时样本图
-// 返回: uint64 工作字节数，溢出返回最大值
-func (source *jxrRasterSource) regionDecodeWork() uint64 {
-	if !source.coefficientRegionRows() {
-		return source.decodeWork()
-	}
-	work := jxrCoefficientRowWork(&source.primary)
-	auxiliary := uint64(max(3, source.primary.primary.channels, source.container.format.channels))*12 + 256
-	if work > ^uint64(0)-auxiliary {
-		return ^uint64(0)
-	}
-	return work + auxiliary
-}
-
 // copyCoefficientRegionRows 逐行解码局部块全部选中包并校验熵与可见样本，仅向目标区域写入原生码值
-// 入参: ctx Context, target 区域输出, origin 局部块编码原点, region 显示区域, width, height 原编码尺寸, transform 显示方向, alphaOnly 是否只复制独立透明度, maximum 当前块预算
-// 返回: error 数据、数值、资源或取消错误
-func (source *jxrRasterSource) copyCoefficientRegionRows(ctx context.Context, target *Raster, origin image.Point, region image.Rectangle, width, height int, transform uint8, alphaOnly bool, maximum uint64) error {
-	if source.regionDecodeWork() > min(maximum, uint64(^uint(0)>>1)) {
-		return fmt.Errorf("%w: JPEG XR region row memory", ErrLimit)
-	}
+// 入参: ctx Context, target 区域输出, origin 局部块编码原点, region 显示区域, width, height 原编码尺寸, transform 显示方向, alphaOnly 是否只复制独立透明度
+// 返回: error 数据、数值或取消错误
+func (source *jxrRasterSource) copyCoefficientRegionRows(ctx context.Context, target *Raster, origin image.Point, region image.Rectangle, width, height int, transform uint8, alphaOnly bool) error {
 	s := &source.primary
 	frame := jxrRowReconstructionStream(s)
 	var reader jxrCoefficientRows
 	var err error
 	if len(s.header.columns) != 2 || len(s.header.rows) != 2 {
-		reader, err = newJXRNeighborhoodRows(ctx, source.container.image, s, maximum)
+		reader, err = newJXRNeighborhoodRows(ctx, source.container.image, s)
 	} else if s.header.frequency {
-		reader, err = newJXRFrequencyRows(ctx, source.container.image, s, 0, maximum)
+		reader, err = newJXRFrequencyRows(ctx, source.container.image, s, 0)
 	} else {
-		reader, err = newJXRSpatialRows(ctx, source.container.image, s, 0, maximum)
+		reader, err = newJXRSpatialRows(ctx, source.container.image, s, 0)
 	}
 	if err != nil {
 		return err
@@ -517,13 +466,13 @@ func (source *jxrRasterSource) copyCoefficientRegionRows(ctx context.Context, ta
 		defer putJXRPixelScratch(pixelPool)
 	}
 	if jxrUpsampleRowWork(&frame) != 0 {
-		output.samples, err = newJXRUpsampleRows(ctx, &frame, maximum)
+		output.samples, err = newJXRUpsampleRows(ctx, &frame)
 		if err != nil {
 			return err
 		}
 		defer output.samples.release()
 	}
-	if err := walkJXRReconstructedRows(ctx, s, reader, maximum, output.accept); err != nil {
+	if err := walkJXRReconstructedRows(ctx, s, reader, output.accept); err != nil {
 		return err
 	}
 	return output.finish(ctx)

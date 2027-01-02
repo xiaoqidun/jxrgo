@@ -17,6 +17,7 @@ package jxrgo
 import (
 	"encoding/binary"
 	"math"
+	"math/bits"
 )
 
 // jxrSafeInt32Limit与jxrSafePixelInt32Limit限制纯三十二位逆变换、重叠滤波与像素打包快路径的安全输入上界
@@ -54,6 +55,7 @@ var (
 		{0x80, 0x80, 0x80, 0x80, 0, 1, 6, 7, 12, 13, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80},
 		{0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 2, 3, 8, 9, 14, 15},
 	}
+	jxrLane0Mask = [8]uint32{0, 0xffffffff, 0xffffffff, 0xffffffff, 0xffffffff, 0xffffffff, 0xffffffff, 0xffffffff}
 )
 
 // jxrUpsampleRowArgs 保存子采样宏块行融合上采样与颜色打包的Go切片参数
@@ -205,6 +207,23 @@ type jxrLoadUnsignedParams struct {
 	mask8          uint32
 	scale          uint32
 	biasScaled     int32
+}
+
+// jxrQuantHighParams 保存三十二位高通量化与块最大绝对值融合SIMD内核的只读参数布局
+type jxrQuantHighParams struct {
+	values   *int32
+	maxAbs   *int32
+	blocks   int64
+	factor   int32
+	inv32    uint32
+	shift    uint32
+	half     int32
+	evenMask int32
+	minQ     int32
+	maxQ     int32
+	limit    uint32
+	isPow2   uint32
+	pad      uint32
 }
 
 // makeJXRFloat32PackParams 构造三十二位浮点向量化位组装的只读位域常量表
@@ -2533,6 +2552,178 @@ func jxrLoadCMYKInterleaved8Scalar(src []uint16, dst []int32, rows, rowStride in
 				dst[off+512+k] = v
 				dst[off+768+k] = kv - (yy >> 1)
 			}
+		}
+	}
+	return true
+}
+
+// jxrPackUint16ToByteRowScalar 使用纯Go标量核将十六位切片低字节连续收缩写入八位字节切片
+// 入参: src 源十六位切片, dst 目标八位字节切片
+func jxrPackUint16ToByteRowScalar(src []uint16, dst []byte) {
+	n := min(len(src), len(dst))
+	if n <= 0 {
+		return
+	}
+	src = src[:n]
+	dst = dst[:n]
+	for i, v := range src {
+		dst[i] = byte(v)
+	}
+}
+
+// jxrPackPlanar8ToRGBA8RowScalar 使用纯Go标量核将三或四平面十六位低字节交织打包为八位RGBA切片
+// 入参: r0, g0, b0 三个颜色平面切片, a0 可选透明度平面切片，为nil时填充255, dst 目标八位RGBA字节切片
+func jxrPackPlanar8ToRGBA8RowScalar(r0, g0, b0, a0 []uint16, dst []byte) {
+	n := min(len(r0), len(g0), len(b0), len(dst)/4)
+	if n <= 0 {
+		return
+	}
+	r0, g0, b0 = r0[:n], g0[:n], b0[:n]
+	dst = dst[:n*4]
+	if a0 == nil {
+		for x := range n {
+			di := x * 4
+			dst[di], dst[di+1], dst[di+2], dst[di+3] = byte(r0[x]), byte(g0[x]), byte(b0[x]), 0xff
+		}
+		return
+	}
+	a0 = a0[:n]
+	for x := range n {
+		di := x * 4
+		dst[di], dst[di+1], dst[di+2], dst[di+3] = byte(r0[x]), byte(g0[x]), byte(b0[x]), byte(a0[x])
+	}
+}
+
+// jxrScaleChroma2xBlocksInt32Scalar 使用纯Go标量核按块位图对最多八个十六元素色度块原地执行二倍缩放
+// 入参: chunk 连续十六元素块切片, mask 低八位中置位对应需乘二缩放的块
+func jxrScaleChroma2xBlocksInt32Scalar(chunk []int32, mask uint8) {
+	for m := mask; m != 0; m &= m - 1 {
+		k := bits.TrailingZeros8(m)
+		blk := chunk[k*16 : k*16+16]
+		for j := range 16 {
+			blk[j] += blk[j]
+		}
+	}
+}
+
+// jxrDequantHighChannel32Scalar 使用纯Go标量核按物理块脏位图校验并原地反量化单通道三十二位高通块
+// 入参: values 单通道长度二百五十六的三十二位高通系数切片, mask 非零物理块位图, factor 不小于一的量化步长, minV, maxV 量化前允许上下界
+// 返回: bool 全部脏块均处于合法范围并完成反量化时为真
+func jxrDequantHighChannel32Scalar(values []int32, mask uint16, factor, minV, maxV int32) bool {
+	if factor == 1 {
+		for m := mask; m != 0; m &= m - 1 {
+			block := bits.TrailingZeros16(m)
+			s := values[block*16 : block*16+16]
+			for j := 1; j < 16; j++ {
+				if s[j] < minV || s[j] > maxV {
+					return false
+				}
+			}
+		}
+		return true
+	}
+	for m := mask; m != 0; m &= m - 1 {
+		block := bits.TrailingZeros16(m)
+		s := values[block*16 : block*16+16]
+		for j := 1; j < 16; j++ {
+			v := s[j]
+			if v == 0 {
+				continue
+			}
+			if v < minV || v > maxV {
+				return false
+			}
+			s[j] = v * factor
+		}
+	}
+	return true
+}
+
+// jxrQuantHighChannel32FastScalar 使用纯Go标量核执行高通块安全检查、原地量化并同步计算各物理块最大绝对值
+// 入参: values 单通道高通系数切片, blocks 有效块数, factor 不小于二且小于二之二十次方的步长, minQ, maxQ 量化上下界, longWord 是否使用三十二位范围, maxAbs 可选输出逐块最大绝对值
+// 返回: bool 全部输入处于安全范围并完成量化时为真
+func jxrQuantHighChannel32FastScalar(values []int32, blocks int, factor, minQ, maxQ int32, longWord bool, maxAbs *[16]int32) bool {
+	limit := uint32(32768)
+	if longWord {
+		limit = 1 << 30
+	}
+	limit2 := limit << 1
+	var acc uint32
+	for block := range blocks {
+		blk := values[block*16 : block*16+16]
+		for j := range 16 {
+			acc |= uint32(blk[j]) + limit
+		}
+	}
+	if acc >= limit2 {
+		return false
+	}
+	if factor&(factor-1) == 0 {
+		shift := uint(bits.TrailingZeros32(uint32(factor)))
+		bias := uint32((factor >> 1) - 1)
+		for block := range blocks {
+			blk := values[block*16 : block*16+16]
+			var mx int32
+			for j := 1; j < 16; j++ {
+				v := blk[j]
+				sign := v >> 31
+				mag := uint32((v ^ sign) - sign)
+				q := int32((mag + bias + ((mag >> shift) & 1)) >> shift)
+				res := (q ^ sign) - sign
+				if res < minQ {
+					res = minQ
+				} else if res > maxQ {
+					res = maxQ
+				}
+				blk[j] = res
+				av := res
+				if av < 0 {
+					av = -av
+				}
+				if av > mx {
+					mx = av
+				}
+			}
+			if maxAbs != nil {
+				maxAbs[block] = mx
+			}
+		}
+		return true
+	}
+	sh := uint(bits.Len32(uint32(factor)) - 1)
+	inv32 := uint64(((uint64(1) << (32 + sh)) + uint64(factor) - 1) / uint64(factor))
+	shift32 := 32 + sh
+	half := factor >> 1
+	evenMask := int32(1 - factor&1)
+	for block := range blocks {
+		blk := values[block*16 : block*16+16]
+		var mx int32
+		for j := 1; j < 16; j++ {
+			v := blk[j]
+			sign := v >> 31
+			mag := int32((v ^ sign) - sign)
+			q := int32((uint64(uint32(mag)) * inv32) >> shift32)
+			rem := mag - q*factor
+			if rem > half-(q&evenMask) {
+				q++
+			}
+			res := (q ^ sign) - sign
+			if res < minQ {
+				res = minQ
+			} else if res > maxQ {
+				res = maxQ
+			}
+			blk[j] = res
+			av := res
+			if av < 0 {
+				av = -av
+			}
+			if av > mx {
+				mx = av
+			}
+		}
+		if maxAbs != nil {
+			maxAbs[block] = mx
 		}
 	}
 	return true

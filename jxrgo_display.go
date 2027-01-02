@@ -21,6 +21,7 @@ import (
 	"image"
 	"image/color"
 	"math"
+	"sync"
 )
 
 // jxrDisplayTargetNRGBA64等常量标识标准解码直出目标图像格式
@@ -31,8 +32,29 @@ const (
 	jxrDisplayTargetNRGBA8
 )
 
-// srgbLinearWordLUT 等变量保存线性与sRGB十六位及八位精确查表，确保与逐像素浮点路径逐位一致
+// jxrDirectModeNone等常量标识解码直出快路径使用的色彩转换管线模式
+const (
+	jxrDirectModeNone uint8 = iota
+	jxrDirectModePremul
+	jxrDirectModeICCFast8
+	jxrDirectModeICCCLUT
+	jxrDirectModeICCMatrix16
+	jxrDirectModeCICP
+)
+
+// srgbLinearWordLUT 等变量保存线性与sRGB十六位及八位精确查表、八位反预乘表与单行复用池，确保与逐像素浮点路径逐位一致
 var (
+	jxrDisplayLinePool sync.Pool
+	jxrUnpremul8To16   = func() [256][256]uint16 {
+		var table [256][256]uint16
+		for a := 1; a < 256; a++ {
+			af := float64(a) / 255.0
+			for c := range 256 {
+				table[a][c] = displayWord((float64(c) / 255.0) / af)
+			}
+		}
+		return table
+	}()
 	srgbLinearWordLUT = func() [4097]float64 {
 		var table [4097]float64
 		for i := range table {
@@ -70,19 +92,18 @@ var (
 // 返回值仅在最终显示输出时裁剪并量化，非nil错误直接中止显示转换
 type ColorTransform func(samples []float64, alpha float64) (red, green, blue float64, err error)
 
-// DisplayOptions 指定原生分量取样、显式颜色变换、ICC意图、HDR峰值亮度及输出限制，零值采用最近邻和内建基本显示策略
+// DisplayOptions 指定原生分量取样、显式颜色变换、ICC意图及HDR峰值亮度，零值采用最近邻和内建基本显示策略
 // Transform非nil时由调用方负责色彩和预乘；ApplyICC启用内建ICC颜色解释并按Intent选择渲染意图，Transform优先
-// HDRPeakNits指定BT.2446方法A的HDR标称峰值亮度（零值对PQ默认10000、对HLG默认1000，不高于100 nit按相对100 nit物理裁剪，100至200 nit连续平滑过渡）；Limits计入输出及库内临时存储
+// HDRPeakNits指定BT.2446方法A的HDR标称峰值亮度（零值对PQ默认10000、对HLG默认1000，不高于100 nit按相对100 nit物理裁剪，100至200 nit连续平滑过渡）
 type DisplayOptions struct {
 	Filter      ResampleFilter
 	Transform   ColorTransform
-	Limits      Limits
 	ApplyICC    bool
 	Intent      RenderingIntent
 	HDRPeakNits float64
 }
 
-// LinearOptions 指定线性浮点行读取的采样滤波、色彩管理、渲染意图、HLG峰值亮度、解预乘及资源限制
+// LinearOptions 指定线性浮点行读取的采样滤波、色彩管理、渲染意图、HLG峰值亮度及解预乘
 // opts为nil时默认采用双线性滤波；ApplyICC启用内建ICC，ApplyCICP启用PTM CICP，ApplyICC优先于ApplyCICP
 // HDRPeakNits指定HLG逆传递与BT.2100 OOTF的参考显示峰值亮度（零值默认1000 nit），Unpremultiply为真时解除预乘，输出未裁剪D65线性scRGB
 type LinearOptions struct {
@@ -92,7 +113,6 @@ type LinearOptions struct {
 	Unpremultiply bool
 	Intent        RenderingIntent
 	HDRPeakNits   float64
-	Limits        Limits
 }
 
 // LinearReader 提供面向文档与HDR渲染引擎的按行线性scRGB浮点读取视图
@@ -110,14 +130,13 @@ type LinearReader struct {
 	useNearest    bool
 }
 
-// RGBOptions 指定设备域非线性RGB行读取的采样滤波、CICP矩阵解码、解预乘及资源限制
+// RGBOptions 指定设备域非线性RGB行读取的采样滤波、CICP矩阵解码及解预乘
 // opts为nil时默认采用双线性滤波；ApplyCICPMatrix为真时对YCC按PTM CICP矩阵与范围解码（无声明或矩阵未指定时回退默认BT.601）而不执行逆传递线性化或基色转换
 // 忽略内嵌ICC与ColorHintUnspecified，保留负色域与大于一扩展范围供外部色彩管理管线使用
 type RGBOptions struct {
 	Filter          ResampleFilter
 	ApplyCICPMatrix bool
 	Unpremultiply   bool
-	Limits          Limits
 }
 
 // RGBReader 提供面向外部色彩管理管线的按行设备域RGB浮点读取视图
@@ -203,27 +222,43 @@ type jxrYCCFastRow struct {
 	nearest      bool
 }
 
+// jxrCICPFastTable 保存八位无符号非HDR CICP灰度或RGB的预计算一维查表
+type jxrCICPFastTable struct {
+	grayWord   [256]uint16
+	rgbWord    [3][256]uint16
+	rgbLin     [3][256]float64
+	directWord bool
+}
+
 // jxrDisplayStreamOutput 持有流式宏块行直出至标准显示图像所需的输出缓冲与缩放参数
 type jxrDisplayStreamOutput struct {
-	source    *jxrRasterSource
-	pix       []byte
-	rowStride int
-	w         int
-	ht        int
-	target    uint8
-	hColor    uint8
-	pColor    uint8
-	scale8    bool
-	off       int64
-	round     int64
-	high      int64
-	scale     uint8
-	aOff      int64
-	aRound    int64
-	aHigh     int64
-	aScale    uint8
-	hasAlpha  bool
-	workers   int
+	source     *jxrRasterSource
+	mapping    *jxrDisplayMapping
+	cicpLUT    *jxrCICPFastTable
+	pix        []byte
+	rowStride  int
+	w          int
+	ht         int
+	aLeft      int
+	inChannels int
+	target     uint8
+	directMode uint8
+	precision  uint8
+	hColor     uint8
+	pColor     uint8
+	scale8     bool
+	off        int64
+	round      int64
+	high       int64
+	scale      uint8
+	aOff       int64
+	aRound     int64
+	aHigh      int64
+	aScale     uint8
+	spec       jxrUnsignedFastSpec
+	aSpec      jxrUnsignedFastSpec
+	hasAlpha   bool
+	workers    int
 }
 
 // jxrCheckAlphaViewRing 校验全分辨率或三槽环形透明度单通道视图的边界与连续布局
@@ -732,6 +767,13 @@ func renderJXRDisplay(ctx context.Context, r *Raster, info Info, mapping jxrDisp
 			}
 			return output, nil
 		}
+		if precision, interleaved, ok := canDisplayJXRPremulDirect(r, info, mapping); ok {
+			output := image.NewNRGBA64(bounds)
+			if err := displayJXRPremulDirect(ctx, r, info, precision, interleaved, output); err != nil {
+				return nil, err
+			}
+			return output, nil
+		}
 		if interleaved, ok := canDisplayJXRFloat32Direct(r, info, mapping); ok {
 			output := image.NewNRGBA64(bounds)
 			if err := displayJXRFloat32Direct(ctx, r, info, mapping.linear, interleaved, output); err != nil {
@@ -739,7 +781,7 @@ func renderJXRDisplay(ctx context.Context, r *Raster, info Info, mapping jxrDisp
 			}
 			return output, nil
 		}
-		if mapping.linear && mapping.cicp.transfer == 0 && mapping.icc.channels == 0 && !info.Premultiplied && bounds.Min == (image.Point{}) && (info.ColorSpace == ColorGray || info.ColorSpace == ColorRGB) {
+		if mapping.linear && mapping.cicp.transfer == 0 && mapping.icc.channels == 0 && !info.Premultiplied && (info.ColorSpace == ColorGray || info.ColorSpace == ColorRGB) {
 			if precision, interleaved, ok := jxrFastFullUnsignedLayout(r, info); ok {
 				output := image.NewNRGBA64(bounds)
 				if err := displayJXRLinearUnsignedDirect(ctx, r, info, precision, interleaved, output); err != nil {
@@ -748,7 +790,7 @@ func renderJXRDisplay(ctx context.Context, r *Raster, info Info, mapping jxrDisp
 				return output, nil
 			}
 		}
-		if mapping.icc.fast8 != nil && bounds.Min == (image.Point{}) {
+		if mapping.icc.fast8 != nil {
 			if interleaved, ok := jxrFastICC8Layout(r, info, &mapping.icc); ok {
 				output := image.NewNRGBA64(bounds)
 				if err := displayJXRICCFast8(ctx, r, &mapping.icc, interleaved, output); err != nil {
@@ -757,7 +799,7 @@ func renderJXRDisplay(ctx context.Context, r *Raster, info Info, mapping jxrDisp
 				return output, nil
 			}
 		}
-		if mapping.icc.canFastCLUTRow() && bounds.Min == (image.Point{}) {
+		if mapping.icc.canFastCLUTRow() {
 			if precision, interleaved, ok := jxrFastICCCLUTLayout(r, info, &mapping.icc); ok {
 				output := image.NewNRGBA64(bounds)
 				if err := displayJXRICCCLUT(ctx, r, &mapping.icc, precision, interleaved, output); err != nil {
@@ -766,7 +808,7 @@ func renderJXRDisplay(ctx context.Context, r *Raster, info Info, mapping jxrDisp
 				return output, nil
 			}
 		}
-		if mapping.icc.canFastMatrix16Row() && bounds.Min == (image.Point{}) {
+		if mapping.icc.canFastMatrix16Row() {
 			if interleaved, ok := jxrFastICCMatrix16Layout(r, info, &mapping.icc); ok {
 				output := image.NewNRGBA64(bounds)
 				if err := displayJXRICCMatrix16(ctx, r, &mapping.icc, interleaved, output); err != nil {
@@ -775,7 +817,14 @@ func renderJXRDisplay(ctx context.Context, r *Raster, info Info, mapping jxrDisp
 				return output, nil
 			}
 		}
-		if mapping.cicp.transfer != 0 && mapping.cicp.transfer != 16 && mapping.cicp.transfer != 18 && info.ColorSpace == ColorYCC && !info.Premultiplied && bounds.Min == (image.Point{}) && jxrIsStandardYCCMatrix(mapping.cicp.matrixCode) {
+		if precision, interleaved, ok := canDisplayJXRCICPDirect(r, info, mapping); ok {
+			output := image.NewNRGBA64(bounds)
+			if err := displayJXRCICPDirect(ctx, r, info, &mapping.cicp, precision, interleaved, output); err != nil {
+				return nil, err
+			}
+			return output, nil
+		}
+		if mapping.cicp.transfer != 0 && mapping.cicp.transfer != 16 && mapping.cicp.transfer != 18 && info.ColorSpace == ColorYCC && !info.Premultiplied && jxrIsStandardYCCMatrix(mapping.cicp.matrixCode) {
 			if precision, interleaved, ok := jxrFastYCCLayout(r, info); ok {
 				output := image.NewNRGBA64(bounds)
 				if err := displayJXRYCCDirect(ctx, r, info, &mapping.cicp, precision, interleaved, filter, output); err != nil {
@@ -820,7 +869,7 @@ func renderJXRDisplay(ctx context.Context, r *Raster, info Info, mapping jxrDisp
 	useNearestFast := filter == ResampleNearest && bounds.Min == (image.Point{})
 	var xTaps [][]jxrAxisTap
 	if !useNearestFast && height > 1 {
-		xTaps = buildJXRAxisTaps(components, width, filter, uint64(1<<20))
+		xTaps = buildJXRAxisTaps(components, width, filter)
 	}
 	renderRange := func(runCtx context.Context, startY, endY int, rowValues []float64, samplers []jxrRowSampler) error {
 		for y := startY; y < endY; y++ {
@@ -920,16 +969,15 @@ func renderJXRDisplay(ctx context.Context, r *Raster, info Info, mapping jxrDisp
 	return output, nil
 }
 
-// buildJXRAxisTaps 在预算范围内为各非直读分量预计算一次水平重采样索引与权重，相同几何的分量共享同一采样表
-// 入参: components 分量视图切片, width 显示宽度, filter 采样策略, maxBytes 预计算表内存上限
-// 返回: [][]jxrAxisTap 逐分量水平采样表，直读分量或预算不足时对应项为nil
-func buildJXRAxisTaps(components []Component, width int, filter ResampleFilter, maxBytes uint64) [][]jxrAxisTap {
-	if width <= 0 || len(components) == 0 || maxBytes == 0 {
+// buildJXRAxisTaps 为各非直读分量预计算一次水平重采样索引与权重，相同几何的分量共享同一采样表
+// 入参: components 分量视图切片, width 显示宽度, filter 采样策略
+// 返回: [][]jxrAxisTap 逐分量水平采样表，直读分量对应项为nil
+func buildJXRAxisTaps(components []Component, width int, filter ResampleFilter) [][]jxrAxisTap {
+	if width <= 0 || len(components) == 0 {
 		return nil
 	}
 	const tapBytes = 24
-	tableBytes := uint64(width) * tapBytes
-	if uint64(width) > maxBytes/tapBytes {
+	if uint64(width) > uint64(^uint(0)>>1)/tapBytes {
 		return nil
 	}
 	type tapKey struct {
@@ -941,7 +989,6 @@ func buildJXRAxisTaps(components []Component, width int, filter ResampleFilter, 
 	var tables [9][]jxrAxisTap
 	keyCount := 0
 	var out [][]jxrAxisTap
-	used := uint64(0)
 	nearest := filter == ResampleNearest
 	for index, comp := range components {
 		info := comp.info
@@ -962,9 +1009,6 @@ func buildJXRAxisTaps(components []Component, width int, filter ResampleFilter, 
 			}
 		}
 		if shared == nil {
-			if tableBytes > maxBytes-used {
-				continue
-			}
 			shared = make([]jxrAxisTap, width)
 			for x := range width {
 				x0, x1, fx := resampleJXRAxis(x, width, width, srcW, offsetX, info.XStep)
@@ -976,7 +1020,6 @@ func buildJXRAxisTaps(components []Component, width int, filter ResampleFilter, 
 				}
 				shared[x] = jxrAxisTap{x0: x0, x1: x1, fx: fx}
 			}
-			used += tableBytes
 			if keyCount < len(keys) {
 				keys[keyCount] = key
 				tables[keyCount] = shared
@@ -1112,7 +1155,7 @@ func canDisplayJXRDirect(raster *Raster, info Info, mapping jxrDisplayMapping) (
 		return 0, false, false
 	}
 	bounds := info.Bounds
-	if bounds.Empty() || bounds.Min != (image.Point{}) {
+	if bounds.Empty() {
 		return 0, false, false
 	}
 	switch info.ColorSpace {
@@ -1216,7 +1259,7 @@ func canDisplayJXRFloat32Direct(raster *Raster, info Info, mapping jxrDisplayMap
 		return false, false
 	}
 	bounds := info.Bounds
-	if bounds.Empty() || bounds.Min != (image.Point{}) {
+	if bounds.Empty() {
 		return false, false
 	}
 	switch info.ColorSpace {
@@ -1449,14 +1492,14 @@ func NewColorConverter(ctx context.Context, info Info, opts *DisplayOptions) (*C
 	return conv, nil
 }
 
-// newColorConverter 执行ColorConverter的参数校验、预算检查与色彩管线预解析，由公开入口归一化错误
+// newColorConverter 执行ColorConverter的参数校验与色彩管线预解析，由公开入口归一化错误
 // 入参: ctx 已规范化Context, info 原生图像元数据, opts 显示选项
-// 返回: *ColorConverter 行级色彩转换器, error 参数、颜色、资源或取消错误
+// 返回: *ColorConverter 行级色彩转换器, error 参数、颜色或取消错误
 func newColorConverter(ctx context.Context, info Info, opts *DisplayOptions) (*ColorConverter, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	if info.Channels < 1 || info.Channels > rasterMaxComponents {
+	if info.Channels < 1 {
 		return nil, fmt.Errorf("%w: color converter channels", ErrInvalid)
 	}
 	count := info.Channels
@@ -1471,10 +1514,10 @@ func newColorConverter(ctx context.Context, info Info, opts *DisplayOptions) (*C
 			return nil, fmt.Errorf("%w: color converter component layout", ErrInvalid)
 		}
 	}
-	filter, limits, intent, peakNits := ResampleNearest, DefaultLimits(), IntentRelative, 0.0
+	filter, intent, peakNits := ResampleNearest, IntentRelative, 0.0
 	var transform ColorTransform
 	if opts != nil {
-		filter, limits, transform, intent, peakNits = opts.Filter, opts.Limits.normalized(), opts.Transform, opts.Intent, opts.HDRPeakNits
+		filter, transform, intent, peakNits = opts.Filter, opts.Transform, opts.Intent, opts.HDRPeakNits
 	}
 	if filter > ResampleBilinear {
 		return nil, fmt.Errorf("%w: color converter filter", ErrInvalid)
@@ -1486,13 +1529,6 @@ func newColorConverter(ctx context.Context, info Info, opts *DisplayOptions) (*C
 		return nil, fmt.Errorf("%w: color converter HDR peak luminance", ErrInvalid)
 	}
 	managed := transform == nil && opts != nil && opts.ApplyICC
-	scratch := uint64(512) + uint64(count)*136
-	if managed && len(info.ICCProfile) != 0 {
-		scratch = jxrSaturatedAdd(scratch, uint64(len(info.ICCProfile)))
-	}
-	if scratch > limits.MaxMemoryBytes {
-		return nil, &LimitError{Resource: "max memory bytes", Limit: limits.MaxMemoryBytes, Required: scratch, Detail: "color converter working memory"}
-	}
 	convInfo := Info{
 		Bounds:        info.Bounds,
 		Channels:      info.Channels,
@@ -1515,7 +1551,7 @@ func newColorConverter(ctx context.Context, info Info, opts *DisplayOptions) (*C
 	if transform == nil {
 		var err error
 		if managed {
-			mapping, err = jxrManagedRasterDisplay(ctx, convInfo, limits.MaxMemoryBytes-scratch, peakNits, intent)
+			mapping, err = jxrManagedRasterDisplay(ctx, convInfo, peakNits, intent)
 		} else {
 			mapping, err = jxrBasicRasterDisplay(convInfo, peakNits)
 		}
@@ -1869,9 +1905,7 @@ func displayJXRDirectRow8(raster *Raster, info Info, target uint8, interleaved b
 		} else {
 			src = raster.planes[0].values[rowBase : rowBase+width]
 		}
-		for x, v := range src {
-			dst[x] = byte(v)
-		}
+		jxrPackUint16ToByteRow(src, dst)
 		return
 	}
 	dst = dst[:width*4]
@@ -1888,11 +1922,7 @@ func displayJXRDirectRow8(raster *Raster, info Info, target uint8, interleaved b
 		}
 		g0 := raster.planes[0].values[rowBase : rowBase+width]
 		a0 := raster.planes[1].values[rowBase : rowBase+width]
-		for x := range width {
-			g, a := byte(g0[x]), byte(a0[x])
-			di := x * 4
-			dst[di], dst[di+1], dst[di+2], dst[di+3] = g, g, g, a
-		}
+		jxrPackPlanar8ToRGBA8Row(g0, g0, g0, a0, dst)
 		return
 	}
 	if interleaved {
@@ -1905,27 +1935,18 @@ func displayJXRDirectRow8(raster *Raster, info Info, target uint8, interleaved b
 			return
 		}
 		src := raster.native.values[rowBase*4 : (rowBase+width)*4]
-		for x := range width {
-			si := x * 4
-			dst[si], dst[si+1], dst[si+2], dst[si+3] = byte(src[si]), byte(src[si+1]), byte(src[si+2]), byte(src[si+3])
-		}
+		jxrPackUint16ToByteRow(src, dst)
 		return
 	}
 	r0 := raster.planes[0].values[rowBase : rowBase+width]
 	g0 := raster.planes[1].values[rowBase : rowBase+width]
 	b0 := raster.planes[2].values[rowBase : rowBase+width]
 	if !info.Alpha {
-		for x := range width {
-			di := x * 4
-			dst[di], dst[di+1], dst[di+2], dst[di+3] = byte(r0[x]), byte(g0[x]), byte(b0[x]), 0xff
-		}
+		jxrPackPlanar8ToRGBA8Row(r0, g0, b0, nil, dst)
 		return
 	}
 	a0 := raster.planes[3].values[rowBase : rowBase+width]
-	for x := range width {
-		di := x * 4
-		dst[di], dst[di+1], dst[di+2], dst[di+3] = byte(r0[x]), byte(g0[x]), byte(b0[x]), byte(a0[x])
-	}
+	jxrPackPlanar8ToRGBA8Row(r0, g0, b0, a0, dst)
 }
 
 // jxrDirectExpand16 将八位或十六位无符号样本转为大端十六位高低字节对
@@ -2740,7 +2761,7 @@ func displayJXRYCCDirect(ctx context.Context, raster *Raster, info Info, display
 	width, height := output.Rect.Dx(), output.Rect.Dy()
 	var taps []jxrAxisTap
 	if !interleaved && height > 1 {
-		if list := buildJXRAxisTaps([]Component{{info: info.Components[1]}}, width, filter, uint64(1<<20)); len(list) > 0 {
+		if list := buildJXRAxisTaps([]Component{{info: info.Components[1]}}, width, filter); len(list) > 0 {
 			taps = list[0]
 		}
 	}
@@ -4381,19 +4402,19 @@ func (r *Raster) Display(ctx context.Context, opts *DisplayOptions) (*image.NRGB
 }
 
 // display 执行原生分量的十六位sRGB显示转换，由公开入口统一归一化错误
-// 入参: ctx 已规范化Context, opts 显示策略及限制
-// 返回: *image.NRGBA64 独立显示图像, error 参数、颜色、数值、资源、变换或取消错误
+// 入参: ctx 已规范化Context, opts 显示策略
+// 返回: *image.NRGBA64 独立显示图像, error 参数、颜色、数值、变换或取消错误
 func (r *Raster) display(ctx context.Context, opts *DisplayOptions) (*image.NRGBA64, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	if r == nil || r.Bounds().Empty() || r.info.Channels < 1 || r.info.Channels > rasterMaxComponents {
+	if r == nil || r.Bounds().Empty() || r.info.Channels < 1 {
 		return nil, fmt.Errorf("%w: display raster", ErrInvalid)
 	}
-	filter, limits, intent, peakNits := ResampleNearest, DefaultLimits(), IntentRelative, 0.0
+	filter, intent, peakNits := ResampleNearest, IntentRelative, 0.0
 	var transform ColorTransform
 	if opts != nil {
-		filter, limits, transform, intent, peakNits = opts.Filter, opts.Limits.normalized(), opts.Transform, opts.Intent, opts.HDRPeakNits
+		filter, transform, intent, peakNits = opts.Filter, opts.Transform, opts.Intent, opts.HDRPeakNits
 	}
 	if filter > ResampleBilinear {
 		return nil, fmt.Errorf("%w: display filter", ErrInvalid)
@@ -4423,23 +4444,16 @@ func (r *Raster) display(ctx context.Context, opts *DisplayOptions) (*image.NRGB
 		}
 	}
 	pixels := uint64(bounds.Dx()) * uint64(bounds.Dy())
-	scratch := uint64(512) + uint64(count)*136
-	if pixels > limits.MaxPixels {
-		return nil, &LimitError{Resource: "max pixels", Limit: limits.MaxPixels, Required: pixels, Detail: "display pixels"}
-	}
 	maxInt := uint64(^uint(0) >> 1)
 	if pixels > maxInt/8 {
-		return nil, &LimitError{Resource: "max memory bytes", Limit: maxInt, Required: jxrSaturatedMul(pixels, 8), Detail: "display output memory"}
-	}
-	if scratch > limits.MaxMemoryBytes || pixels > (limits.MaxMemoryBytes-scratch)/8 {
-		return nil, &LimitError{Resource: "max memory bytes", Limit: limits.MaxMemoryBytes, Required: jxrSaturatedAdd(scratch, jxrSaturatedMul(pixels, 8)), Detail: "display working memory"}
+		return nil, fmt.Errorf("%w: display output memory", ErrInvalid)
 	}
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
 	if managed {
 		var err error
-		mapping, err = jxrManagedRasterDisplay(ctx, info, limits.MaxMemoryBytes-scratch-pixels*8, peakNits, intent)
+		mapping, err = jxrManagedRasterDisplay(ctx, info, peakNits, intent)
 		if err != nil {
 			return nil, err
 		}
@@ -4450,7 +4464,7 @@ func (r *Raster) display(ctx context.Context, opts *DisplayOptions) (*image.NRGB
 // NewLinearReader 为原生图像创建按行读取未裁剪线性scRGB浮点像素的读取器，不修改原图也不分配整幅输出缓冲
 // 支持灰度、RGB、全十六种YCC子采样及CMYK与多通道ICC图像，未知色度相位按标准居中相位处理
 // 入参: ctx Context，nil采用Background, opts 线性读取配置，nil默认双线性滤波
-// 返回: *LinearReader 线性行读取器, error 参数、颜色、资源或取消错误
+// 返回: *LinearReader 线性行读取器, error 参数、颜色或取消错误
 func (r *Raster) NewLinearReader(ctx context.Context, opts *LinearOptions) (*LinearReader, error) {
 	if ctx == nil {
 		ctx = context.Background()
@@ -4462,20 +4476,20 @@ func (r *Raster) NewLinearReader(ctx context.Context, opts *LinearOptions) (*Lin
 	return reader, nil
 }
 
-// newLinearReader 执行LinearReader的预算校验、色彩管线装配与分量绑定，由公开入口归一化错误
+// newLinearReader 执行LinearReader的色彩管线装配与分量绑定，由公开入口归一化错误
 // 入参: ctx 已规范化Context, opts 线性读取配置
-// 返回: *LinearReader 线性行读取器, error 参数、颜色、资源或取消错误
+// 返回: *LinearReader 线性行读取器, error 参数、颜色或取消错误
 func (r *Raster) newLinearReader(ctx context.Context, opts *LinearOptions) (*LinearReader, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	if r == nil || r.Bounds().Empty() || r.info.Channels < 1 || r.info.Channels > rasterMaxComponents {
+	if r == nil || r.Bounds().Empty() || r.info.Channels < 1 {
 		return nil, fmt.Errorf("%w: linear reader raster", ErrInvalid)
 	}
-	filter, limits, intent, peakNits := ResampleBilinear, DefaultLimits(), IntentRelative, 0.0
+	filter, intent, peakNits := ResampleBilinear, IntentRelative, 0.0
 	applyCICP, applyICC, unpremultiply := false, false, false
 	if opts != nil {
-		filter, limits, intent, peakNits = opts.Filter, opts.Limits.normalized(), opts.Intent, opts.HDRPeakNits
+		filter, intent, peakNits = opts.Filter, opts.Intent, opts.HDRPeakNits
 		applyCICP, applyICC, unpremultiply = opts.ApplyCICP, opts.ApplyICC, opts.Unpremultiply
 	}
 	if filter > ResampleBilinear {
@@ -4495,15 +4509,11 @@ func (r *Raster) newLinearReader(ctx context.Context, opts *LinearOptions) (*Lin
 	if count != len(info.Components) {
 		return nil, fmt.Errorf("%w: linear reader components", ErrInvalid)
 	}
-	scratch := uint64(512) + uint64(count)*136
-	if scratch > limits.MaxMemoryBytes {
-		return nil, &LimitError{Resource: "max memory bytes", Limit: limits.MaxMemoryBytes, Required: scratch, Detail: "linear reader working memory"}
-	}
 	var mapping jxrDisplayMapping
 	defaultLinear := false
 	switch {
 	case applyICC && len(info.ICCProfile) != 0:
-		icc, err := jxrReadICCTransform(ctx, info.ICCProfile, info, limits.MaxMemoryBytes-scratch, intent)
+		icc, err := jxrReadICCTransform(ctx, info.ICCProfile, info, intent)
 		if err != nil {
 			return nil, err
 		}
@@ -4560,7 +4570,7 @@ func (r *Raster) newLinearReader(ctx context.Context, opts *LinearOptions) (*Lin
 	useNearest := filter == ResampleNearest && info.Bounds.Min == (image.Point{})
 	var xTaps [][]jxrAxisTap
 	if mapping.icc.channels == 0 && (!useNearest || info.ColorSpace == ColorYCC) {
-		xTaps = buildJXRAxisTaps(components, info.Bounds.Dx(), filter, min(limits.MaxMemoryBytes-scratch, uint64(1<<20)))
+		xTaps = buildJXRAxisTaps(components, info.Bounds.Dx(), filter)
 	}
 	return &LinearReader{
 		raster:        r,
@@ -4795,20 +4805,20 @@ func (r *Raster) NewRGBReader(ctx context.Context, opts *RGBOptions) (*RGBReader
 	return reader, nil
 }
 
-// newRGBReader 执行RGBReader的参数预算校验、YCC矩阵解码器准备与分量绑定，由公开入口归一化错误
+// newRGBReader 执行RGBReader的参数校验、YCC矩阵解码器准备与分量绑定，由公开入口归一化错误
 // 入参: ctx 已规范化Context, opts 设备RGB读取配置
-// 返回: *RGBReader 设备RGB行读取器, error 参数、颜色、资源或取消错误
+// 返回: *RGBReader 设备RGB行读取器, error 参数、颜色或取消错误
 func (r *Raster) newRGBReader(ctx context.Context, opts *RGBOptions) (*RGBReader, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	if r == nil || r.Bounds().Empty() || r.info.Channels < 1 || r.info.Channels > rasterMaxComponents {
+	if r == nil || r.Bounds().Empty() || r.info.Channels < 1 {
 		return nil, fmt.Errorf("%w: RGB reader raster", ErrInvalid)
 	}
-	filter, limits := ResampleBilinear, DefaultLimits()
+	filter := ResampleBilinear
 	applyCICPMatrix, unpremultiply := false, false
 	if opts != nil {
-		filter, limits = opts.Filter, opts.Limits.normalized()
+		filter = opts.Filter
 		applyCICPMatrix, unpremultiply = opts.ApplyCICPMatrix, opts.Unpremultiply
 	}
 	if filter > ResampleBilinear {
@@ -4821,10 +4831,6 @@ func (r *Raster) newRGBReader(ctx context.Context, opts *RGBOptions) (*RGBReader
 	}
 	if count != len(info.Components) {
 		return nil, fmt.Errorf("%w: RGB reader components", ErrInvalid)
-	}
-	scratch := uint64(512) + uint64(count)*136
-	if scratch > limits.MaxMemoryBytes {
-		return nil, &LimitError{Resource: "max memory bytes", Limit: limits.MaxMemoryBytes, Required: scratch, Detail: "RGB reader working memory"}
 	}
 	var ycc jxrYCCDecoder
 	hasYCC := false
@@ -4866,7 +4872,7 @@ func (r *Raster) newRGBReader(ctx context.Context, opts *RGBOptions) (*RGBReader
 	useNearest := filter == ResampleNearest && info.Bounds.Min == (image.Point{})
 	var xTaps [][]jxrAxisTap
 	if !useNearest || info.ColorSpace == ColorYCC {
-		xTaps = buildJXRAxisTaps(components, info.Bounds.Dx(), filter, min(limits.MaxMemoryBytes-scratch, uint64(1<<20)))
+		xTaps = buildJXRAxisTaps(components, info.Bounds.Dx(), filter)
 	}
 	return &RGBReader{
 		raster:        r,
@@ -5874,10 +5880,455 @@ func (c *ColorConverter) xyzPixel(ctx context.Context, info Info, values []float
 	return xyz[0], xyz[1], xyz[2], nil
 }
 
-// decodeDisplayDirect 在满足无旋转无ICC/CICP与非预乘条件时跳过中间Raster直接重建为紧凑八位或十六位标准图像
-// 入参: ctx 已规范化Context, mapping 已选显示映射, target 目标图像格式常量, outBytes 目标图像字节数
-// 返回: image.Image 独立显示图像, bool 是否已由直出快路径完成, error 数据、数值、资源或取消错误
-func (d *Decoder) decodeDisplayDirect(ctx context.Context, mapping jxrDisplayMapping, target uint8, outBytes uint64) (image.Image, bool, error) {
+// getJXRDisplayLineBuf 从复用池获取单行十六位暂存切片，减少流式色彩直出路径的临时堆分配
+// 入参: n 所需元素个数
+// 返回: []uint16 长度为n的工作切片, *[]uint16 归还用池句柄
+func getJXRDisplayLineBuf(n int) ([]uint16, *[]uint16) {
+	if cached := jxrDisplayLinePool.Get(); cached != nil {
+		holder := cached.(*[]uint16)
+		if cap(*holder) >= n {
+			return (*holder)[:n], holder
+		}
+		jxrDisplayLinePool.Put(holder)
+	}
+	buf := make([]uint16, n)
+	holder := &buf
+	return buf, holder
+}
+
+// putJXRDisplayLineBuf 将有界容量的单行暂存切片归还至复用池
+// 入参: holder 池句柄指针
+func putJXRDisplayLineBuf(holder *[]uint16) {
+	if holder == nil || cap(*holder) > 1<<20 {
+		return
+	}
+	jxrDisplayLinePool.Put(holder)
+}
+
+// canDisplayJXRPremulDirect 检查原生图像是否满足无ICC/CICP、无线性、无子采样的预乘无符号整数直通显示条件
+// 入参: raster 原生图像, info 图像元数据, mapping 已选显示映射
+// 返回: uint8 分量位深, bool 是否为交织存储, bool 是否可走预乘快路径
+func canDisplayJXRPremulDirect(raster *Raster, info Info, mapping jxrDisplayMapping) (uint8, bool, bool) {
+	if raster == nil || mapping.linear || mapping.cicp.transfer != 0 || mapping.icc.channels != 0 || !info.Premultiplied || !info.Alpha {
+		return 0, false, false
+	}
+	if info.ColorSpace != ColorGray && info.ColorSpace != ColorRGB {
+		return 0, false, false
+	}
+	return jxrFastFullUnsignedLayout(raster, info)
+}
+
+// displayJXRPremulDirect 将预乘八位或十六位无符号灰度或RGB图像多核批量解预乘并输出至大端十六位NRGBA64图像
+// 入参: ctx Context, raster 源原生图像, info 图像元数据, precision 分量位深, interleaved 是否交织存储, output 目标标准图像
+// 返回: error 取消错误
+func displayJXRPremulDirect(ctx context.Context, raster *Raster, info Info, precision uint8, interleaved bool, output *image.NRGBA64) error {
+	width, height := output.Rect.Dx(), output.Rect.Dy()
+	isGray := info.ColorSpace == ColorGray
+	renderRow := func(y int) {
+		rowBase := y * width
+		dst := output.Pix[y*output.Stride : y*output.Stride+width*8]
+		if isGray {
+			if interleaved {
+				src := raster.native.values[rowBase*2 : (rowBase+width)*2]
+				displayJXRPremulRow64Slices(true, precision, src, nil, nil, src[1:], 2, width, dst)
+				return
+			}
+			displayJXRPremulRow64Slices(true, precision, raster.planes[0].values[rowBase:rowBase+width], nil, nil, raster.planes[1].values[rowBase:rowBase+width], 1, width, dst)
+			return
+		}
+		r0, g0, b0, a0, step := jxrExtractRGBRowSlices(raster, interleaved, y, width)
+		displayJXRPremulRow64Slices(false, precision, r0, g0, b0, a0, step, width, dst)
+	}
+	minPixels := 32768
+	if precision == 8 {
+		minPixels = 131072
+	}
+	if height >= 32 && width*height >= minPixels {
+		minRows := max(16, 32768/max(width, 1))
+		workers, chunkRows, tasks := jxrMacroChunkPlan(height, minRows, normalizeJXRWorkers(0))
+		if workers > 1 {
+			return runJXRWorkers(ctx, workers, tasks, func(runCtx context.Context, task int) error {
+				startY := task * chunkRows
+				endY := min(startY+chunkRows, height)
+				for y := startY; y < endY; y++ {
+					if err := runCtx.Err(); err != nil {
+						return err
+					}
+					renderRow(y)
+				}
+				return runCtx.Err()
+			})
+		}
+	}
+	for y := range height {
+		if y&63 == 0 {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+		}
+		renderRow(y)
+	}
+	return ctx.Err()
+}
+
+// displayJXRPremulRow64Slices 对单行预乘无符号八位或十六位灰度或RGB样本执行与通用浮点路径逐位一致的解预乘并写入大端NRGBA64缓冲
+// 入参: isGray 是否灰度, precision 分量位深, r0, g0, b0 颜色样本切片，灰度仅用r0, a0 透明度样本切片, step 像素步长, width 行宽, dst 目标大端十六位RGBA切片
+func displayJXRPremulRow64Slices(isGray bool, precision uint8, r0, g0, b0, a0 []uint16, step, width int, dst []byte) {
+	if width <= 0 {
+		return
+	}
+	dst = dst[:width*8]
+	_ = dst[width*8-1]
+	last := (width - 1) * step
+	_ = r0[last]
+	_ = a0[last]
+	if isGray {
+		if precision == 8 {
+			for x, si := 0, 0; x < width; x, si = x+1, si+step {
+				a := byte(a0[si])
+				if a == 0 {
+					binary.BigEndian.PutUint64(dst[x*8:], 0)
+					continue
+				}
+				c := byte(r0[si])
+				var v uint64
+				if a == 255 {
+					v = uint64(c) * 0x0101
+				} else {
+					v = uint64(jxrUnpremul8To16[a][c])
+				}
+				av := uint64(a) * 0x0101
+				binary.BigEndian.PutUint64(dst[x*8:], v<<48|v<<32|v<<16|av)
+			}
+			return
+		}
+		for x, si := 0, 0; x < width; x, si = x+1, si+step {
+			a := a0[si]
+			if a == 0 {
+				binary.BigEndian.PutUint64(dst[x*8:], 0)
+				continue
+			}
+			c := r0[si]
+			var v uint64
+			if a == 65535 {
+				v = uint64(c)
+			} else if c >= a {
+				v = 65535
+			} else if c != 0 {
+				v = uint64(displayWord((float64(c) / 65535.0) / (float64(a) / 65535.0)))
+			}
+			binary.BigEndian.PutUint64(dst[x*8:], v<<48|v<<32|v<<16|uint64(a))
+		}
+		return
+	}
+	_ = g0[last]
+	_ = b0[last]
+	if precision == 8 {
+		for x, si := 0, 0; x < width; x, si = x+1, si+step {
+			a := byte(a0[si])
+			if a == 0 {
+				binary.BigEndian.PutUint64(dst[x*8:], 0)
+				continue
+			}
+			rc, gc, bc := byte(r0[si]), byte(g0[si]), byte(b0[si])
+			if a == 255 {
+				rv, gv, bv := uint64(rc)*0x0101, uint64(gc)*0x0101, uint64(bc)*0x0101
+				binary.BigEndian.PutUint64(dst[x*8:], rv<<48|gv<<32|bv<<16|0xffff)
+				continue
+			}
+			tbl := &jxrUnpremul8To16[a]
+			rv, gv, bv := uint64(tbl[rc]), uint64(tbl[gc]), uint64(tbl[bc])
+			av := uint64(a) * 0x0101
+			binary.BigEndian.PutUint64(dst[x*8:], rv<<48|gv<<32|bv<<16|av)
+		}
+		return
+	}
+	for x, si := 0, 0; x < width; x, si = x+1, si+step {
+		a := a0[si]
+		if a == 0 {
+			binary.BigEndian.PutUint64(dst[x*8:], 0)
+			continue
+		}
+		rc, gc, bc := r0[si], g0[si], b0[si]
+		if a == 65535 {
+			binary.BigEndian.PutUint64(dst[x*8:], uint64(rc)<<48|uint64(gc)<<32|uint64(bc)<<16|0xffff)
+			continue
+		}
+		af := float64(a) / 65535.0
+		var rv, gv, bv uint64
+		if rc >= a {
+			rv = 65535
+		} else if rc != 0 {
+			rv = uint64(displayWord((float64(rc) / 65535.0) / af))
+		}
+		if gc >= a {
+			gv = 65535
+		} else if gc != 0 {
+			gv = uint64(displayWord((float64(gc) / 65535.0) / af))
+		}
+		if bc >= a {
+			bv = 65535
+		} else if bc != 0 {
+			bv = uint64(displayWord((float64(bc) / 65535.0) / af))
+		}
+		binary.BigEndian.PutUint64(dst[x*8:], rv<<48|gv<<32|bv<<16|uint64(a))
+	}
+}
+
+// canDisplayJXRCICPDirect 检查原生图像是否满足非HDR CICP无符号灰度或RGB整行批处理显示条件
+// 入参: raster 原生图像, info 图像元数据, mapping 已选显示映射
+// 返回: uint8 分量位深, bool 是否为交织存储, bool 是否可走CICP整行快路径
+func canDisplayJXRCICPDirect(raster *Raster, info Info, mapping jxrDisplayMapping) (uint8, bool, bool) {
+	if raster == nil || mapping.cicp.transfer == 0 || mapping.cicp.transfer == 16 || mapping.cicp.transfer == 18 || info.Premultiplied {
+		return 0, false, false
+	}
+	if info.ColorSpace != ColorGray && info.ColorSpace != ColorRGB {
+		return 0, false, false
+	}
+	return jxrFastFullUnsignedLayout(raster, info)
+}
+
+// buildJXRCICPFastTable 为八位无符号非HDR CICP灰度或RGB预建一维查表
+// 入参: isGray 是否灰度, display CICP显示参数指针
+// 返回: jxrCICPFastTable 预建一维查表
+func buildJXRCICPFastTable(isGray bool, display *jxrCICPColorDisplay) jxrCICPFastTable {
+	var table jxrCICPFastTable
+	if isGray {
+		table.directWord = true
+		for i := range 256 {
+			v := (jxrByteToFloat64[i] - display.offset[0]) * display.scale[0]
+			if display.transfer != jxrCICPDirectSRGB {
+				v = displayLinear(jxrCICPInverseTransfer(v, display.transfer, false))
+			}
+			table.grayWord[i] = displayWord(v)
+		}
+		return table
+	}
+	isIdent := display.matrix == [3][3]float64{{1, 0, 0}, {0, 1, 0}, {0, 0, 1}}
+	if display.transfer == jxrCICPDirectSRGB {
+		table.directWord = true
+		for c := range 3 {
+			for i := range 256 {
+				v := (jxrByteToFloat64[i] - display.offset[c]) * display.scale[c]
+				table.rgbWord[c][i] = displayWord(v)
+			}
+		}
+		return table
+	}
+	if isIdent {
+		table.directWord = true
+		for c := range 3 {
+			for i := range 256 {
+				v := (jxrByteToFloat64[i] - display.offset[c]) * display.scale[c]
+				table.rgbWord[c][i] = displayLinearWord(jxrCICPInverseTransfer(v, display.transfer, false))
+			}
+		}
+		return table
+	}
+	for c := range 3 {
+		for i := range 256 {
+			v := (jxrByteToFloat64[i] - display.offset[c]) * display.scale[c]
+			table.rgbLin[c][i] = jxrCICPInverseTransfer(v, display.transfer, false)
+		}
+	}
+	return table
+}
+
+// displayJXRCICPDirect 对满采样无符号非HDR CICP灰度或RGB图像执行多核整行批量显示转换
+// 入参: ctx 已规范化Context, raster 源图像, info 图像元数据, display CICP显示参数指针, precision 分量位深, interleaved 是否交织存储, output 目标十六位标准图像
+// 返回: error 取消错误
+func displayJXRCICPDirect(ctx context.Context, raster *Raster, info Info, display *jxrCICPColorDisplay, precision uint8, interleaved bool, output *image.NRGBA64) error {
+	width, height := output.Rect.Dx(), output.Rect.Dy()
+	isGray := info.ColorSpace == ColorGray
+	var table jxrCICPFastTable
+	var lut *jxrCICPFastTable
+	if precision == 8 {
+		table = buildJXRCICPFastTable(isGray, display)
+		lut = &table
+	}
+	renderRow := func(y int) {
+		rowBase := y * width
+		dst := output.Pix[y*output.Stride : y*output.Stride+width*8]
+		if isGray {
+			var g0, a0 []uint16
+			step := 1
+			if interleaved {
+				if info.Alpha {
+					step = 2
+				}
+				src := raster.native.values[rowBase*step : (rowBase+width)*step]
+				g0 = src
+				if info.Alpha {
+					a0 = src[1:]
+				}
+			} else {
+				g0 = raster.planes[0].values[rowBase : rowBase+width]
+				if info.Alpha {
+					a0 = raster.planes[1].values[rowBase : rowBase+width]
+				}
+			}
+			displayJXRCICPRow64Slices(true, precision, display, lut, g0, nil, nil, a0, step, width, dst)
+			return
+		}
+		r0, g0, b0, a0, step := jxrExtractRGBRowSlices(raster, interleaved, y, width)
+		displayJXRCICPRow64Slices(false, precision, display, lut, r0, g0, b0, a0, step, width, dst)
+	}
+	minPixels := 16384
+	if lut != nil && lut.directWord {
+		minPixels = 262144
+	}
+	if height >= 32 && width*height >= minPixels {
+		minRows := max(16, 16384/max(width, 1))
+		workers, chunkRows, tasks := jxrMacroChunkPlan(height, minRows, normalizeJXRWorkers(0))
+		if workers > 1 {
+			return runJXRWorkers(ctx, workers, tasks, func(runCtx context.Context, task int) error {
+				startY := task * chunkRows
+				endY := min(startY+chunkRows, height)
+				for y := startY; y < endY; y++ {
+					if err := runCtx.Err(); err != nil {
+						return err
+					}
+					renderRow(y)
+				}
+				return runCtx.Err()
+			})
+		}
+	}
+	for y := range height {
+		if y&31 == 0 {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+		}
+		renderRow(y)
+	}
+	return ctx.Err()
+}
+
+// displayJXRCICPRow64Slices 将单行无符号八位或十六位非HDR CICP灰度或RGB批量转换为大端十六位NRGBA64字节
+// 入参: isGray 是否灰度, precision 分量位深, display CICP显示参数指针, lut 八位预建查表指针, r0, g0, b0 颜色样本切片，灰度仅用r0, a0 可选透明度样本切片, step 像素步长, width 行宽, dst 目标大端十六位RGBA切片
+func displayJXRCICPRow64Slices(isGray bool, precision uint8, display *jxrCICPColorDisplay, lut *jxrCICPFastTable, r0, g0, b0, a0 []uint16, step, width int, dst []byte) {
+	if width <= 0 {
+		return
+	}
+	dst = dst[:width*8]
+	_ = dst[width*8-1]
+	last := (width - 1) * step
+	_ = r0[last]
+	if a0 != nil {
+		_ = a0[last]
+	}
+	if isGray {
+		if precision == 8 && lut != nil {
+			if a0 == nil {
+				for x, si := 0, 0; x < width; x, si = x+1, si+step {
+					v := uint64(lut.grayWord[byte(r0[si])])
+					binary.BigEndian.PutUint64(dst[x*8:], v<<48|v<<32|v<<16|0xffff)
+				}
+				return
+			}
+			for x, si := 0, 0; x < width; x, si = x+1, si+step {
+				v := uint64(lut.grayWord[byte(r0[si])])
+				av := uint64(byte(a0[si])) * 0x0101
+				binary.BigEndian.PutUint64(dst[x*8:], v<<48|v<<32|v<<16|av)
+			}
+			return
+		}
+		off0, sc0, tr := display.offset[0], display.scale[0], display.transfer
+		for x, si := 0, 0; x < width; x, si = x+1, si+step {
+			v := (float64(r0[si])/65535.0 - off0) * sc0
+			var w uint64
+			if tr == jxrCICPDirectSRGB {
+				w = uint64(displayWord(v))
+			} else {
+				w = uint64(displayLinearWord(jxrCICPInverseTransfer(v, tr, false)))
+			}
+			av := uint64(0xffff)
+			if a0 != nil {
+				av = uint64(a0[si])
+			}
+			binary.BigEndian.PutUint64(dst[x*8:], w<<48|w<<32|w<<16|av)
+		}
+		return
+	}
+	_ = g0[last]
+	_ = b0[last]
+	if precision == 8 && lut != nil && lut.directWord {
+		if a0 == nil {
+			for x, si := 0, 0; x < width; x, si = x+1, si+step {
+				rv, gv, bv := uint64(lut.rgbWord[0][byte(r0[si])]), uint64(lut.rgbWord[1][byte(g0[si])]), uint64(lut.rgbWord[2][byte(b0[si])])
+				binary.BigEndian.PutUint64(dst[x*8:], rv<<48|gv<<32|bv<<16|0xffff)
+			}
+			return
+		}
+		for x, si := 0, 0; x < width; x, si = x+1, si+step {
+			rv, gv, bv := uint64(lut.rgbWord[0][byte(r0[si])]), uint64(lut.rgbWord[1][byte(g0[si])]), uint64(lut.rgbWord[2][byte(b0[si])])
+			av := uint64(byte(a0[si])) * 0x0101
+			binary.BigEndian.PutUint64(dst[x*8:], rv<<48|gv<<32|bv<<16|av)
+		}
+		return
+	}
+	var cx, cy, cz [jxrICCRowChunk]float64
+	tr := display.transfer
+	off0, off1, off2 := display.offset[0], display.offset[1], display.offset[2]
+	sc0, sc1, sc2 := display.scale[0], display.scale[1], display.scale[2]
+	is8 := precision == 8
+	for start := 0; start < width; start += jxrICCRowChunk {
+		n := min(jxrICCRowChunk, width-start)
+		if is8 && lut != nil {
+			for i := range n {
+				si := (start + i) * step
+				cx[i] = lut.rgbLin[0][byte(r0[si])]
+				cy[i] = lut.rgbLin[1][byte(g0[si])]
+				cz[i] = lut.rgbLin[2][byte(b0[si])]
+			}
+		} else if tr == jxrCICPDirectSRGB {
+			for i := range n {
+				si := (start + i) * step
+				rv := uint64(displayWord((float64(r0[si])/65535.0 - off0) * sc0))
+				gv := uint64(displayWord((float64(g0[si])/65535.0 - off1) * sc1))
+				bv := uint64(displayWord((float64(b0[si])/65535.0 - off2) * sc2))
+				av := uint64(0xffff)
+				if a0 != nil {
+					av = uint64(a0[si])
+				}
+				binary.BigEndian.PutUint64(dst[(start+i)*8:], rv<<48|gv<<32|bv<<16|av)
+			}
+			continue
+		} else {
+			for i := range n {
+				si := (start + i) * step
+				cx[i] = jxrCICPInverseTransfer((float64(r0[si])/65535.0-off0)*sc0, tr, false)
+				cy[i] = jxrCICPInverseTransfer((float64(g0[si])/65535.0-off1)*sc1, tr, false)
+				cz[i] = jxrCICPInverseTransfer((float64(b0[si])/65535.0-off2)*sc2, tr, false)
+			}
+		}
+		jxrMat3RowF64(cx[:n], cy[:n], cz[:n], &display.matrix, n)
+		if a0 == nil {
+			for i := range n {
+				rv, gv, bv := uint64(displayLinearWord(cx[i])), uint64(displayLinearWord(cy[i])), uint64(displayLinearWord(cz[i]))
+				binary.BigEndian.PutUint64(dst[(start+i)*8:], rv<<48|gv<<32|bv<<16|0xffff)
+			}
+		} else if is8 {
+			for i := range n {
+				rv, gv, bv := uint64(displayLinearWord(cx[i])), uint64(displayLinearWord(cy[i])), uint64(displayLinearWord(cz[i]))
+				av := uint64(byte(a0[(start+i)*step])) * 0x0101
+				binary.BigEndian.PutUint64(dst[(start+i)*8:], rv<<48|gv<<32|bv<<16|av)
+			}
+		} else {
+			for i := range n {
+				rv, gv, bv := uint64(displayLinearWord(cx[i])), uint64(displayLinearWord(cy[i])), uint64(displayLinearWord(cz[i]))
+				av := uint64(a0[(start+i)*step])
+				binary.BigEndian.PutUint64(dst[(start+i)*8:], rv<<48|gv<<32|bv<<16|av)
+			}
+		}
+	}
+}
+
+// decodeDisplayDirect 在满足无旋转条件时跳过中间Raster直接重建为紧凑八位或十六位标准图像，支持预乘、独立透明度、ICC与非HDR CICP
+// 入参: ctx 已规范化Context, mapping 已选显示映射, target 目标图像格式常量
+// 返回: image.Image 独立显示图像, bool 是否已由直出快路径完成, error 数据、数值或取消错误
+func (d *Decoder) decodeDisplayDirect(ctx context.Context, mapping jxrDisplayMapping, target uint8) (image.Image, bool, error) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	if d.closed {
@@ -5890,9 +6341,6 @@ func (d *Decoder) decodeDisplayDirect(ctx context.Context, mapping jxrDisplayMap
 		return nil, false, nil
 	}
 	info := d.info
-	if mapping.cicp.transfer != 0 || mapping.icc.channels != 0 || info.Premultiplied {
-		return nil, false, nil
-	}
 	bounds := info.Bounds
 	if bounds.Empty() || bounds.Min != (image.Point{}) {
 		return nil, false, nil
@@ -5907,8 +6355,42 @@ func (d *Decoder) decodeDisplayDirect(ctx context.Context, mapping jxrDisplayMap
 	c := &d.source.container
 	h, p := &d.source.primary.header, &d.source.primary.primary
 	mode := 0
+	directMode := jxrDirectModeNone
 	prec := info.Components[0].Precision
-	if !mapping.linear && c.format.number == jxrUnsigned && (h.depth == 1 || (h.depth == 2 && p.shift == 0)) {
+	if mapping.icc.channels != 0 {
+		if info.Premultiplied || c.format.number != jxrUnsigned || (h.depth != 1 && (h.depth != 2 || p.shift != 0)) {
+			return nil, false, nil
+		}
+		if mapping.icc.fast8 != nil && info.ColorSpace == ColorRGB && info.Channels == 3 && h.color == 7 && (p.color == 3 || p.color == 1 || p.color == 2) && p.channels == 3 && h.depth == 1 && prec == 8 {
+			mode, directMode = 1, jxrDirectModeICCFast8
+		} else if mapping.icc.canFastCLUTRow() && mapping.icc.channels == info.Channels && (prec == 8 || prec == 16) {
+			if info.ColorSpace == ColorRGB && h.color == 7 && (p.color == 3 || p.color == 1 || p.color == 2) && p.channels == 3 {
+				mode, directMode = 1, jxrDirectModeICCCLUT
+			} else if (info.ColorSpace == ColorCMYK || info.ColorSpace == ColorCMYKDirect) && (h.color == 4 || h.color == 5) && p.color == 4 && p.channels == 4 {
+				mode, directMode = 1, jxrDirectModeICCCLUT
+			}
+		} else if mapping.icc.canFastMatrix16Row() && info.ColorSpace == ColorRGB && info.Channels == 3 && h.color == 7 && (p.color == 3 || p.color == 1 || p.color == 2) && p.channels == 3 && prec == 16 {
+			mode, directMode = 1, jxrDirectModeICCMatrix16
+		}
+	} else if mapping.cicp.transfer != 0 {
+		if mapping.cicp.transfer == 16 || mapping.cicp.transfer == 18 || info.Premultiplied || c.format.number != jxrUnsigned || (h.depth != 1 && (h.depth != 2 || p.shift != 0)) {
+			return nil, false, nil
+		}
+		if info.ColorSpace == ColorGray && h.color == 0 && p.color == 0 && p.channels == 1 && info.Channels == 1 && (prec == 8 || prec == 16) {
+			mode, directMode = 1, jxrDirectModeCICP
+		} else if info.ColorSpace == ColorRGB && h.color == 7 && (p.color == 3 || p.color == 1 || p.color == 2) && p.channels == 3 && info.Channels == 3 && (prec == 8 || prec == 16) {
+			mode, directMode = 1, jxrDirectModeCICP
+		}
+	} else if info.Premultiplied {
+		if mapping.linear || !info.Alpha || c.format.number != jxrUnsigned || (h.depth != 1 && (h.depth != 2 || p.shift != 0)) {
+			return nil, false, nil
+		}
+		if info.ColorSpace == ColorGray && h.color == 0 && p.color == 0 && p.channels == 1 && info.Channels == 1 && (prec == 8 || prec == 16) {
+			mode, directMode = 1, jxrDirectModePremul
+		} else if info.ColorSpace == ColorRGB && h.color == 7 && (p.color == 3 || p.color == 1 || p.color == 2) && p.channels == 3 && info.Channels == 3 && (prec == 8 || prec == 16) {
+			mode, directMode = 1, jxrDirectModePremul
+		}
+	} else if !mapping.linear && c.format.number == jxrUnsigned && (h.depth == 1 || (h.depth == 2 && p.shift == 0)) {
 		switch info.ColorSpace {
 		case ColorGray:
 			if h.color == 0 && p.color == 0 && p.channels == 1 && info.Channels == 1 && (prec == 8 || prec == 16) {
@@ -5923,17 +6405,6 @@ func (d *Decoder) decodeDisplayDirect(ctx context.Context, mapping jxrDisplayMap
 				mode = 1
 			}
 		}
-		if mode == 1 {
-			for _, comp := range info.Components {
-				if comp.Format != SampleUnsigned || comp.Inverted || comp.Precision != prec ||
-					comp.XStep != 1 || comp.YStep != 1 ||
-					jxrEffectiveOffset(comp.XOffset, comp.XStep, comp.XPositionKnown) != 0 ||
-					jxrEffectiveOffset(comp.YOffset, comp.YStep, comp.YPositionKnown) != 0 ||
-					comp.Bounds != bounds {
-					return nil, false, nil
-				}
-			}
-		}
 	} else if c.format.number == jxrFloat && h.depth == 7 && p.mantissa <= 23 && prec == 32 {
 		switch info.ColorSpace {
 		case ColorGray:
@@ -5945,79 +6416,212 @@ func (d *Decoder) decodeDisplayDirect(ctx context.Context, mapping jxrDisplayMap
 				mode = 2
 			}
 		}
-		if mode == 2 {
-			for _, comp := range info.Components {
-				if comp.Format != SampleFloat || comp.Inverted || comp.Precision != 32 ||
-					comp.XStep != 1 || comp.YStep != 1 ||
-					jxrEffectiveOffset(comp.XOffset, comp.XStep, comp.XPositionKnown) != 0 ||
-					jxrEffectiveOffset(comp.YOffset, comp.YStep, comp.YPositionKnown) != 0 ||
-					comp.Bounds != bounds {
-					return nil, false, nil
-				}
-			}
-		}
 	}
 	if mode == 0 {
 		return nil, false, nil
 	}
-	retained := d.inputWork() + d.retainedHeaderWork()
-	if outBytes >= d.limits.MaxMemoryBytes || retained >= d.limits.MaxMemoryBytes-outBytes {
-		return nil, false, nil
+	if mode == 1 {
+		for _, comp := range info.Components {
+			if comp.Format != SampleUnsigned || comp.Inverted || comp.Precision != prec ||
+				comp.XStep != 1 || comp.YStep != 1 ||
+				jxrEffectiveOffset(comp.XOffset, comp.XStep, comp.XPositionKnown) != 0 ||
+				jxrEffectiveOffset(comp.YOffset, comp.YStep, comp.YPositionKnown) != 0 ||
+				comp.Bounds != bounds {
+				return nil, false, nil
+			}
+		}
+	} else if mode == 2 {
+		for _, comp := range info.Components {
+			if comp.Format != SampleFloat || comp.Inverted || comp.Precision != 32 ||
+				comp.XStep != 1 || comp.YStep != 1 ||
+				jxrEffectiveOffset(comp.XOffset, comp.XStep, comp.XPositionKnown) != 0 ||
+				jxrEffectiveOffset(comp.YOffset, comp.YStep, comp.YPositionKnown) != 0 ||
+				comp.Bounds != bounds {
+				return nil, false, nil
+			}
+		}
 	}
-	budget := min(d.limits.MaxMemoryBytes-outBytes-retained, uint64(^uint(0)>>1))
+	if directMode != jxrDirectModeNone {
+		target = jxrDisplayTargetNRGBA64
+	}
 	coeffWork := d.source.primary.coefficientWork()
 	alphaWork := uint64(0)
 	if d.source.alpha != nil {
 		alphaWork = d.source.alpha.coefficientWork()
 	}
-	overBudget := coeffWork == ^uint64(0) || coeffWork > budget || (d.source.alpha != nil && (alphaWork == ^uint64(0) || alphaWork > budget-coeffWork))
-	if overBudget || coeffWork+alphaWork > jxrFullParallelMaxCoeffWork {
+	if coeffWork == ^uint64(0) || (d.source.alpha != nil && (alphaWork == ^uint64(0) || alphaWork > ^uint64(0)-coeffWork)) || coeffWork+alphaWork > jxrFullParallelMaxCoeffWork {
 		if mode == 1 {
-			return d.decodeDisplayDirectStreaming(ctx, target, outBytes, prec == 8)
+			return d.decodeDisplayDirectStreaming(ctx, &mapping, target, directMode, prec)
 		}
 		return nil, false, nil
 	}
-	coeffWork += alphaWork
-	slack := budget - coeffWork
 	d.bindInputContext(ctx)
 	defer d.bindInputContext(nil)
-	state, err := d.source.primary.coefficientsContext(ctx, c.image, jxrSaturatedAdd(slack, d.source.primary.coefficientWork()))
+	state, views, alphaView, alphaState, alphaHeader, alphaPlane, err := decodeJXRSeparateStreamsParallel(ctx, &d.source.primary, d.source.alpha, c.image, c.alpha, d.workers)
 	if err != nil {
 		return nil, true, err
 	}
 	defer state.release()
-	views, alphaView, err := state.reconstructContext(ctx)
-	if err != nil {
-		return nil, true, err
-	}
-	alphaHeader, alphaPlane := &state.header, state.alpha
-	if d.source.alpha != nil {
-		alphaState, err := d.source.alpha.coefficientsContext(ctx, c.alpha, jxrSaturatedAdd(slack, d.source.alpha.coefficientWork()))
-		if err != nil {
-			return nil, true, err
-		}
+	if alphaState != nil {
 		defer alphaState.release()
-		alphaPrimary, interleaved, err := alphaState.reconstructContext(ctx)
-		if err != nil {
-			return nil, true, err
-		}
-		alphaHeader = &alphaState.header
-		if alphaState.alpha != nil {
-			alphaPlane, alphaView = alphaState.alpha, interleaved
-		} else {
-			alphaPlane, alphaView = &alphaState.primary, &alphaPrimary[0]
-		}
 	}
 	if info.Alpha != (alphaView != nil) {
 		return nil, false, nil
 	}
 	if mode == 1 {
+		if directMode != jxrDirectModeNone {
+			return d.decodeDisplayDirectMapped(ctx, state, views, alphaView, alphaHeader, alphaPlane, &mapping, directMode, prec)
+		}
 		if target != jxrDisplayTargetNRGBA64 {
 			return d.decodeDisplayDirect8(ctx, state, views, alphaView, alphaHeader, alphaPlane, target)
 		}
 		return d.decodeDisplayDirectUnsigned(ctx, state, views, alphaView, alphaHeader, alphaPlane, prec == 8)
 	}
 	return d.decodeDisplayDirectFloat32(ctx, state, views, alphaView, alphaHeader, alphaPlane, mapping.linear)
+}
+
+// decodeDisplayDirectMapped 将已重建的无符号整数系数视图经L1行级缓冲直接完成预乘、ICC或非HDR CICP转换并输出为*image.NRGBA64
+// 入参: ctx Context, state 主码流重建状态, views 主分量视图, alphaView 可选透明度视图, alphaHeader 透明度头, alphaPlane 透明度平面, mapping 色彩映射, directMode 色彩直出模式, prec 分量位深
+// 返回: *image.NRGBA64 目标显示图像, bool 是否已由直出路径完成, error 数值范围或取消错误
+func (d *Decoder) decodeDisplayDirectMapped(ctx context.Context, state *jxrCoefficientImage, views []jxrComponentView, alphaView *jxrComponentView, alphaHeader *jxrHeader, alphaPlane *jxrCoefficients, mapping *jxrDisplayMapping, directMode, prec uint8) (*image.NRGBA64, bool, error) {
+	c := &d.source.container
+	h, p := &state.header, &state.primary.plane
+	w, ht := int(c.width), int(c.height)
+	left, top := int(h.left), int(h.top)
+	upsampled := h.color == 7 && (p.color == 1 || p.color == 2)
+	var layout jxrUnsignedViewLayout
+	var spec jxrUnsignedFastSpec
+	var uLayout jxrUpsampledViewLayout
+	if upsampled {
+		var ok bool
+		uLayout, ok = checkJXRUpsampledFast(h, p, jxrUnsigned, 3, views, left, top, w, ht)
+		if !ok {
+			return nil, false, nil
+		}
+	} else {
+		var specOK, viewOK bool
+		spec, specOK = makeJXRUnsignedFastSpec(h, p, jxrUnsigned, c.format.channels, false)
+		layout, viewOK = checkJXRUnsignedViews(views, spec.inChannels, left, top, w, ht)
+		if !specOK || !viewOK {
+			return nil, false, nil
+		}
+	}
+	var aLayout jxrUnsignedViewLayout
+	var aSpec jxrUnsignedFastSpec
+	aLeft, aTop := 0, 0
+	hasAlpha := alphaView != nil
+	if hasAlpha {
+		if alphaPlane == nil || alphaPlane.plane.color != 0 || alphaPlane.plane.channels != 1 {
+			return nil, false, nil
+		}
+		if alphaHeader.depth != 1 && (alphaHeader.depth != 2 || alphaPlane.plane.shift != 0) {
+			return nil, false, nil
+		}
+		aLeft, aTop = int(alphaHeader.left), int(alphaHeader.top)
+		var aSpecOK, aViewOK bool
+		aSpec, aSpecOK = makeJXRUnsignedFastSpec(alphaHeader, &alphaPlane.plane, jxrUnsigned, 1, true)
+		aLayout, aViewOK = checkJXRUnsignedViews([]jxrComponentView{*alphaView}, 1, aLeft, aTop, w, ht)
+		if !aSpecOK || !aViewOK {
+			return nil, false, nil
+		}
+	}
+	var cicpTable jxrCICPFastTable
+	var cicpLUT *jxrCICPFastTable
+	if directMode == jxrDirectModeCICP && prec == 8 {
+		cicpTable = buildJXRCICPFastTable(h.color == 0, &mapping.cicp)
+		cicpLUT = &cicpTable
+	}
+	outCh := c.format.channels
+	bufPlanes := outCh
+	if hasAlpha {
+		bufPlanes++
+	}
+	output := image.NewNRGBA64(image.Rect(0, 0, w, ht))
+	scale8 := prec == 8
+	isGray := h.color == 0
+	runRows := func(runCtx context.Context, startY, endY int) error {
+		lineBuf, holder := getJXRDisplayLineBuf(w * bufPlanes)
+		defer putJXRDisplayLineBuf(holder)
+		c0 := lineBuf[:w]
+		var c1, c2, c3, aRow []uint16
+		if outCh > 1 {
+			c1 = lineBuf[w : 2*w]
+		}
+		if outCh > 2 {
+			c2 = lineBuf[2*w : 3*w]
+		}
+		if outCh > 3 {
+			c3 = lineBuf[3*w : 4*w]
+		}
+		if hasAlpha {
+			aRow = lineBuf[outCh*w : (outCh+1)*w]
+		}
+		for y := startY; y < endY; y++ {
+			if err := runCtx.Err(); err != nil {
+				return err
+			}
+			for start := 0; start < w; start += 1024 {
+				if start > 0 {
+					if err := runCtx.Err(); err != nil {
+						return err
+					}
+				}
+				seg := min(1024, w-start)
+				if upsampled {
+					if err := jxrWriteUpsampledPlanarRow(&uLayout, y+top, left+start, seg, start, 1, c0, c1, c2); err != nil {
+						return err
+					}
+				} else {
+					var d1, d2, d3 []uint16
+					if c1 != nil {
+						d1 = c1[start:]
+					}
+					if c2 != nil {
+						d2 = c2[start:]
+					}
+					if c3 != nil {
+						d3 = c3[start:]
+					}
+					if err := jxrWriteUnsignedPlanarRow(&spec, layout, y+top, left+start, seg, c0[start:], d1, d2, d3); err != nil {
+						return err
+					}
+				}
+				if hasAlpha {
+					if err := jxrWriteUnsignedPlanarRow(&aSpec, aLayout, y+aTop, aLeft+start, seg, aRow[start:], nil, nil, nil); err != nil {
+						return err
+					}
+				}
+			}
+			pixRow := output.Pix[y*output.Stride : y*output.Stride+w*8]
+			switch directMode {
+			case jxrDirectModePremul:
+				displayJXRPremulRow64Slices(isGray, prec, c0, c1, c2, aRow, 1, w, pixRow)
+			case jxrDirectModeICCFast8:
+				mapping.icc.convertRowNRGBA64(c0, c1, c2, aRow, 1, w, pixRow)
+			case jxrDirectModeICCCLUT:
+				mapping.icc.convertRowCLUTNRGBA64(c0, c1, c2, c3, aRow, 1, w, scale8, pixRow)
+			case jxrDirectModeICCMatrix16:
+				mapping.icc.convertRowMatrix16NRGBA64(c0, c1, c2, aRow, 1, w, pixRow)
+			case jxrDirectModeCICP:
+				displayJXRCICPRow64Slices(isGray, prec, &mapping.cicp, cicpLUT, c0, c1, c2, aRow, 1, w, pixRow)
+			}
+		}
+		return runCtx.Err()
+	}
+	var err error
+	if d.workers > 1 && ht >= 32 && w*ht >= 16384 {
+		workers, chunkRows, tasks := jxrMacroChunkPlan(ht, 16, d.workers)
+		err = runJXRWorkers(ctx, workers, tasks, func(runCtx context.Context, task int) error {
+			startY := task * chunkRows
+			return runRows(runCtx, startY, min(startY+chunkRows, ht))
+		})
+	} else {
+		err = runRows(ctx, 0, ht)
+	}
+	if err != nil {
+		return nil, true, err
+	}
+	return output, true, ctx.Err()
 }
 
 // decodeDisplayDirect8 将已重建的八位无符号整数系数视图直接融合输出为*image.Gray、*image.RGBA或*image.NRGBA图像
@@ -6905,13 +7509,10 @@ func (d *Decoder) decodeDisplayDirectUnsignedUpsampled(ctx context.Context, stat
 	return output, true, ctx.Err()
 }
 
-// decodeDisplayDirectStreaming 在整图系数超限时流式重建宏块行并直接融合写入标准显示图像，跳过中间uint16 Raster分配
-// 入参: ctx 已规范化Context, target 目标显示图像格式常量, outBytes 目标图像字节数, scale8 是否八位输入
-// 返回: image.Image 独立显示图像, bool 是否已由流式直出路径完成, error 数据、数值、资源或取消错误
-func (d *Decoder) decodeDisplayDirectStreaming(ctx context.Context, target uint8, outBytes uint64, scale8 bool) (image.Image, bool, error) {
-	if d.source.alpha != nil {
-		return nil, false, nil
-	}
+// decodeDisplayDirectStreaming 在整图系数较大时流式多宏块行并行重建并直接融合写入标准显示图像，跳过中间uint16 Raster分配
+// 入参: ctx 已规范化Context, mapping 色彩显示映射指针, target 目标显示图像格式常量, directMode 色彩直出模式, prec 分量位深
+// 返回: image.Image 独立显示图像, bool 是否已由流式直出路径完成, error 数据、数值或取消错误
+func (d *Decoder) decodeDisplayDirectStreaming(ctx context.Context, mapping *jxrDisplayMapping, target, directMode, prec uint8) (image.Image, bool, error) {
 	c := &d.source.container
 	s := &d.source.primary
 	h, p := &s.header, &s.primary
@@ -6921,56 +7522,80 @@ func (d *Decoder) decodeDisplayDirectStreaming(ctx context.Context, target uint8
 	isGray := h.color == 0 && p.color == 0 && p.channels == 1
 	isRGB444 := h.color == 7 && p.color == 3 && p.channels == 3
 	isUpsampled := h.color == 7 && (p.color == 1 || p.color == 2) && p.channels == 3
-	if !isGray && !isRGB444 && !isUpsampled {
+	isCMYK := (h.color == 4 || h.color == 5) && p.color == 4 && p.channels == 4
+	if !isGray && !isRGB444 && !isUpsampled && !isCMYK {
 		return nil, false, nil
 	}
-	if s.alpha != nil && (s.alpha.color != 0 || s.alpha.channels != 1 || (h.depth == 2 && s.alpha.shift != 0)) {
+	if isCMYK && directMode == jxrDirectModeNone && (h.depth != 1 || prec != 8) {
 		return nil, false, nil
 	}
-	if target != jxrDisplayTargetNRGBA64 && h.depth != 1 {
-		return nil, false, nil
+	scale8 := prec == 8
+	hasAlpha := s.alpha != nil || d.source.alpha != nil
+	var aHeader *jxrHeader
+	var aPlane *jxrPlane
+	if d.source.alpha != nil {
+		if s.alpha != nil {
+			return nil, false, nil
+		}
+		aHeader = &d.source.alpha.header
+		aPlane = d.source.alpha.separateAlphaPlane()
+		if aPlane == nil || aPlane.color != 0 || aPlane.channels != 1 || (aHeader.depth != 1 && (aHeader.depth != 2 || aPlane.shift != 0)) {
+			return nil, false, nil
+		}
+		if aHeader.top != h.top || aHeader.height != h.height {
+			return nil, false, nil
+		}
+	} else if s.alpha != nil {
+		aHeader = h
+		aPlane = s.alpha
+		if aPlane.color != 0 || aPlane.channels != 1 || (h.depth == 2 && aPlane.shift != 0) {
+			return nil, false, nil
+		}
 	}
-	if target == jxrDisplayTargetGray8 && (!isGray || s.alpha != nil) {
-		return nil, false, nil
+	if target != jxrDisplayTargetNRGBA64 {
+		if directMode != jxrDirectModeNone || h.depth != 1 || (aHeader != nil && aHeader.depth != 1) || isCMYK {
+			return nil, false, nil
+		}
+		if target == jxrDisplayTargetGray8 && (!isGray || hasAlpha) {
+			return nil, false, nil
+		}
+		if target == jxrDisplayTargetRGBA8 && (isGray || hasAlpha) {
+			return nil, false, nil
+		}
 	}
-	if target == jxrDisplayTargetRGBA8 && (isGray || s.alpha != nil) {
-		return nil, false, nil
+	var spec jxrUnsignedFastSpec
+	if !isUpsampled {
+		var ok bool
+		spec, ok = makeJXRUnsignedFastSpec(h, p, jxrUnsigned, c.format.channels, false)
+		if !ok {
+			return nil, false, nil
+		}
 	}
-	retained := d.inputWork() + d.retainedHeaderWork()
-	if outBytes >= d.limits.MaxMemoryBytes || retained >= d.limits.MaxMemoryBytes-outBytes {
-		return nil, false, nil
+	var aSpec jxrUnsignedFastSpec
+	var aOff, aRound, aHigh int64
+	var aScale uint8
+	aLeft := int(h.left)
+	if hasAlpha {
+		var ok bool
+		aSpec, ok = makeJXRUnsignedFastSpec(aHeader, aPlane, jxrUnsigned, 1, true)
+		if !ok {
+			return nil, false, nil
+		}
+		aOff, _, aRound, aHigh, aScale = jxrUnsignedFastParams(aHeader.depth, aPlane.scaled)
+		aLeft = int(aHeader.left)
 	}
-	budget := min(d.limits.MaxMemoryBytes-outBytes-retained, uint64(^uint(0)>>1))
+	var cicpTable jxrCICPFastTable
+	var cicpLUT *jxrCICPFastTable
+	if directMode == jxrDirectModeCICP && scale8 {
+		cicpTable = buildJXRCICPFastTable(isGray, &mapping.cicp)
+		cicpLUT = &cicpTable
+	}
 	frame := jxrRowReconstructionStream(s)
-	streamWork := jxrStreamingRowWork(s)
 	upWork := jxrUpsampleRowWork(&frame)
-	totalWork, ok := jxrWorkTotal(budget, streamWork, upWork)
-	if !ok || totalWork > budget {
-		return nil, false, nil
-	}
-	d.bindInputContext(ctx)
-	defer d.bindInputContext(nil)
-	reader, err := newJXRStreamRows(ctx, c.image, s, budget-upWork)
-	if err != nil {
-		return nil, true, err
-	}
-	defer releaseJXRRowReader(reader)
 	workers := 1
 	mbCount := uint64(h.columns[len(h.columns)-1]) * uint64(h.rows[len(h.rows)-1])
 	if d.workers > 1 && mbCount >= 256 {
 		workers = d.workers
-	}
-	if tileRows, ok := reader.(*jxrTileRows); ok {
-		tileRows.workers = workers
-	}
-	rows, err := newJXRReconstructedRows(ctx, s, reader, budget-upWork)
-	if err != nil {
-		return nil, true, err
-	}
-	defer rows.release()
-	rows.workers = workers
-	if rows.pipeline != nil {
-		rows.pipeline.workers = workers
 	}
 	w, ht := int(c.width), int(c.height)
 	rect := image.Rect(0, 0, w, ht)
@@ -6992,35 +7617,98 @@ func (d *Decoder) decodeDisplayDirectStreaming(ctx context.Context, target uint8
 		output, pix, rowStride = out, out.Pix, out.Stride
 	}
 	off, _, round, high, scale := jxrUnsignedFastParams(h.depth, p.scaled)
-	var aOff, aRound, aHigh int64
-	var aScale uint8
-	if s.alpha != nil {
-		aOff, _, aRound, aHigh, aScale = jxrUnsignedFastParams(h.depth, s.alpha.scaled)
-	}
 	sink := jxrDisplayStreamOutput{
-		source:    &d.source,
-		pix:       pix,
-		rowStride: rowStride,
-		w:         w,
-		ht:        ht,
-		target:    target,
-		hColor:    h.color,
-		pColor:    p.color,
-		scale8:    scale8,
-		off:       off,
-		round:     round,
-		high:      high,
-		scale:     scale,
-		aOff:      aOff,
-		aRound:    aRound,
-		aHigh:     aHigh,
-		aScale:    aScale,
-		hasAlpha:  s.alpha != nil,
-		workers:   workers,
+		source:     &d.source,
+		mapping:    mapping,
+		cicpLUT:    cicpLUT,
+		pix:        pix,
+		rowStride:  rowStride,
+		w:          w,
+		ht:         ht,
+		aLeft:      aLeft,
+		inChannels: c.format.channels,
+		target:     target,
+		directMode: directMode,
+		precision:  prec,
+		hColor:     h.color,
+		pColor:     p.color,
+		scale8:     scale8,
+		off:        off,
+		round:      round,
+		high:       high,
+		scale:      scale,
+		aOff:       aOff,
+		aRound:     aRound,
+		aHigh:      aHigh,
+		aScale:     aScale,
+		spec:       spec,
+		aSpec:      aSpec,
+		hasAlpha:   hasAlpha,
+		workers:    workers,
+	}
+	d.bindInputContext(ctx)
+	defer d.bindInputContext(nil)
+	dualAlpha := d.source.alpha == nil || jxrCanDualBandStream(s, d.source.alpha)
+	emitBand := func(runCtx context.Context, rowHeader *jxrHeader, views []jxrComponentView, alpha *jxrComponentView, macroY, rowWorkers int) error {
+		return sink.copyRow(runCtx, rowHeader, views, alpha, macroY, rowWorkers)
+	}
+	if workers > 1 && !h.hardTiles && h.overlap != 0 && (h.index || len(h.columns) == 2 && len(h.rows) == 2) && upWork == 0 && dualAlpha {
+		if done, err := decodeSoftTilesParallelCore(ctx, s, d.source.alpha, c.image, c.alpha, &frame, workers, emitBand); err != nil {
+			return nil, true, err
+		} else if done {
+			return output, true, ctx.Err()
+		}
+	}
+	if workers > 1 && h.overlap == 0 && upWork == 0 && dualAlpha {
+		if done, err := decodeStreamBandParallelCore(ctx, s, d.source.alpha, c.image, c.alpha, &frame, workers, emitBand); err != nil {
+			return nil, true, err
+		} else if done {
+			return output, true, ctx.Err()
+		}
+	}
+	reader, err := newJXRStreamRows(ctx, c.image, s)
+	if err != nil {
+		return nil, true, err
+	}
+	defer releaseJXRRowReader(reader)
+	if tileRows, ok := reader.(*jxrTileRows); ok {
+		tileRows.workers = workers
+	}
+	rows, err := newJXRReconstructedRows(ctx, s, reader)
+	if err != nil {
+		return nil, true, err
+	}
+	defer rows.release()
+	rows.workers = workers
+	if rows.pipeline != nil {
+		rows.pipeline.workers = workers
+	}
+	var alphaRows *jxrReconstructedRows
+	if d.source.alpha != nil {
+		if d.source.alpha.header.rows[len(d.source.alpha.header.rows)-1] != h.rows[len(h.rows)-1] {
+			return nil, false, nil
+		}
+		alphaReader, err := newJXRStreamRows(ctx, c.alpha, d.source.alpha)
+		if err != nil {
+			return nil, true, err
+		}
+		defer releaseJXRRowReader(alphaReader)
+		if tileRows, ok := alphaReader.(*jxrTileRows); ok {
+			tileRows.workers = workers
+		}
+		alphaRows, err = newJXRReconstructedRows(ctx, d.source.alpha, alphaReader)
+		if err != nil {
+			return nil, true, err
+		}
+		defer alphaRows.release()
+		alphaRows.workers = workers
+		if alphaRows.pipeline != nil {
+			alphaRows.pipeline.workers = workers
+		}
 	}
 	var upRows *jxrUpsampleRows
 	if upWork != 0 {
-		upRows, err = newJXRUpsampleRows(ctx, &frame, budget)
+		upRows, err = newJXRUpsampleRows(ctx, &frame)
 		if err != nil {
 			return nil, true, err
 		}
@@ -7033,7 +7721,21 @@ func (d *Decoder) decodeDisplayDirectStreaming(ctx context.Context, target uint8
 		}
 		views := row.primary.componentViewsStorage(&row.header, true, rows.views[:16:16])
 		var alpha *jxrComponentView
-		if row.alpha != nil {
+		if alphaRows != nil {
+			aRowState, aMacroY, err := alphaRows.next(ctx)
+			if err != nil {
+				return nil, true, err
+			}
+			if aMacroY != macroY {
+				return nil, true, fmt.Errorf("%w: JPEG XR separate alpha display row alignment", ErrInvalid)
+			}
+			aTarget := aRowState.alpha
+			if aTarget == nil {
+				aTarget = &aRowState.primary
+			}
+			alphaViews := aTarget.componentViewsStorage(&aRowState.header, true, rows.views[16:17:17])
+			alpha = &alphaViews[0]
+		} else if row.alpha != nil {
 			alphaViews := row.alpha.componentViewsStorage(&row.header, true, rows.views[16:17:17])
 			alpha = &alphaViews[0]
 		}
@@ -7041,7 +7743,7 @@ func (d *Decoder) decodeDisplayDirectStreaming(ctx context.Context, target uint8
 			if err := upRows.accept(ctx, jxrSampleRowOutput{display: &sink}, &row.header, views, alpha, macroY); err != nil {
 				return nil, true, err
 			}
-		} else if err := sink.copy(ctx, &row.header, views, alpha, macroY); err != nil {
+		} else if err := sink.copyRow(ctx, &row.header, views, alpha, macroY, workers); err != nil {
 			return nil, true, err
 		}
 	}
@@ -7053,10 +7755,17 @@ func (d *Decoder) decodeDisplayDirectStreaming(ctx context.Context, target uint8
 	return output, true, ctx.Err()
 }
 
-// copy 将流式单宏块行全分辨率或子采样样本直接融合打包写入目标显示图像行缓冲
-// 入参: ctx Context, h 当前样本窗口头, views 主分量样本视图, alpha 可选交织透明度视图, macroY 原始宏块行号
+// copy 按默认行内并发度将流式单宏块行样本直接融合打包写入目标显示图像行缓冲
+// 入参: ctx Context, h 当前样本窗口头, views 主分量样本视图, alpha 可选透明度视图, macroY 原始宏块行号
 // 返回: error 数值范围或取消错误
 func (o *jxrDisplayStreamOutput) copy(ctx context.Context, h *jxrHeader, views []jxrComponentView, alpha *jxrComponentView, macroY int) error {
+	return o.copyRow(ctx, h, views, alpha, macroY, o.workers)
+}
+
+// copyRow 将流式单宏块行全分辨率或子采样样本直接融合打包写入目标显示图像行缓冲，支持预乘、ICC与非HDR CICP
+// 入参: ctx Context, h 当前样本窗口头, views 主分量样本视图, alpha 可选透明度视图, macroY 原始宏块行号, rowWorkers 行内并发度
+// 返回: error 数值范围或取消错误
+func (o *jxrDisplayStreamOutput) copyRow(ctx context.Context, h *jxrHeader, views []jxrComponentView, alpha *jxrComponentView, macroY, rowWorkers int) error {
 	s := &o.source.primary
 	y0 := max(0, int(s.header.top)-macroY*16)
 	y1 := min(16, int(s.header.top)+o.ht-macroY*16)
@@ -7070,16 +7779,20 @@ func (o *jxrDisplayStreamOutput) copy(ctx context.Context, h *jxrHeader, views [
 	var aRingRows [3]uint8
 	if o.hasAlpha {
 		var aOK bool
-		aLayout, aRing, aRingRows, aOK = jxrCheckAlphaViewRing(alpha, left, hTop+y0, o.w, y1-y0)
+		aLayout, aRing, aRingRows, aOK = jxrCheckAlphaViewRing(alpha, o.aLeft, hTop+y0, o.w, y1-y0)
 		if !aOK {
 			return fmt.Errorf("%w: JPEG XR alpha display stream layout", ErrInvalid)
 		}
+	}
+	if o.directMode != jxrDirectModeNone || o.pColor == 4 {
+		return o.copyMappedRow(ctx, h, views, aLayout, aRing, aRingRows, left, hTop, macroY, y0, y1, rowWorkers)
 	}
 	if o.pColor == 0 || o.pColor == 3 {
 		layout, ok := checkJXRUnsignedViews(views, s.primary.channels, left, hTop+y0, o.w, y1-y0)
 		if !ok {
 			return fmt.Errorf("%w: JPEG XR direct display stream layout", ErrInvalid)
 		}
+		alignedAlpha := o.hasAlpha && left&7 == o.aLeft&7
 		emitLine := func(runCtx context.Context, dy int) error {
 			py := macroY*16 + dy - int(s.header.top)
 			sy := hTop + dy
@@ -7098,14 +7811,14 @@ func (o *jxrDisplayStreamOutput) copy(ctx context.Context, h *jxrHeader, views [
 					rowBytes = o.w
 				}
 				pixRow := o.pix[py*o.rowStride : py*o.rowStride+rowBytes]
-				return jxrWriteDirect8Row(runCtx, o.hColor, o.target, layout.data, layout.stride, rowBase, left, o.w, o.off, o.round, o.high, o.scale, o.hasAlpha, o.hasAlpha, aLayout.data, aLayout.stride, aRowBase, left, o.aOff, o.aRound, o.aHigh, o.aScale, pixRow)
+				return jxrWriteDirect8Row(runCtx, o.hColor, o.target, layout.data, layout.stride, rowBase, left, o.w, o.off, o.round, o.high, o.scale, o.hasAlpha, alignedAlpha, aLayout.data, aLayout.stride, aRowBase, o.aLeft, o.aOff, o.aRound, o.aHigh, o.aScale, pixRow)
 			}
 			pixRow := o.pix[py*o.rowStride : py*o.rowStride+o.w*8]
-			return jxrWriteDirect64Row(runCtx, o.hColor, layout.data, layout.stride, rowBase, left, o.w, o.off, o.round, o.high, o.scale, o.scale8, o.hasAlpha, aLayout.data, aLayout.stride, aRowBase, left, o.aOff, o.aRound, o.aHigh, o.aScale, pixRow)
+			return jxrWriteDirect64Row(runCtx, o.hColor, layout.data, layout.stride, rowBase, left, o.w, o.off, o.round, o.high, o.scale, o.scale8, o.hasAlpha, aLayout.data, aLayout.stride, aRowBase, o.aLeft, o.aOff, o.aRound, o.aHigh, o.aScale, pixRow)
 		}
 		lineCount := y1 - y0
-		if o.workers > 1 && lineCount >= 4 && o.w*lineCount >= 16384 {
-			return runJXRWorkers(ctx, min(o.workers, lineCount), lineCount, func(runCtx context.Context, idx int) error {
+		if rowWorkers > 1 && lineCount >= 4 && o.w*lineCount >= 16384 {
+			return runJXRWorkers(ctx, min(rowWorkers, lineCount), lineCount, func(runCtx context.Context, idx int) error {
 				return emitLine(runCtx, y0+idx)
 			})
 		}
@@ -7123,6 +7836,7 @@ func (o *jxrDisplayStreamOutput) copy(ctx context.Context, h *jxrHeader, views [
 	if !ok {
 		return fmt.Errorf("%w: JPEG XR upsampled display stream layout", ErrInvalid)
 	}
+	alignedAlpha := o.hasAlpha && left&15 == o.aLeft&15
 	for dy := y0; dy < y1; dy++ {
 		if err := ctx.Err(); err != nil {
 			return err
@@ -7139,15 +7853,132 @@ func (o *jxrDisplayStreamOutput) copy(ctx context.Context, h *jxrHeader, views [
 		}
 		if o.target != jxrDisplayTargetNRGBA64 {
 			pixRow := o.pix[py*o.rowStride : py*o.rowStride+o.w*4]
-			if err := jxrWriteUpsampledDirect8Row(ctx, &uLayout, sy, left, o.w, o.hasAlpha, o.hasAlpha, aLayout.data, aRowBase, aLayout.stride, left, o.aOff, o.aRound, o.aHigh, o.aScale, pixRow); err != nil {
+			if err := jxrWriteUpsampledDirect8Row(ctx, &uLayout, sy, left, o.w, o.hasAlpha, alignedAlpha, aLayout.data, aRowBase, aLayout.stride, o.aLeft, o.aOff, o.aRound, o.aHigh, o.aScale, pixRow); err != nil {
 				return err
 			}
 			continue
 		}
 		pixRow := o.pix[py*o.rowStride : py*o.rowStride+o.w*8]
-		if err := jxrWriteUpsampledDirect64Row(ctx, &uLayout, sy, left, o.w, o.scale8, o.hasAlpha, aLayout.data, aRowBase, aLayout.stride, left, o.aOff, o.aRound, o.aHigh, o.aScale, pixRow); err != nil {
+		if err := jxrWriteUpsampledDirect64Row(ctx, &uLayout, sy, left, o.w, o.scale8, o.hasAlpha, aLayout.data, aRowBase, aLayout.stride, o.aLeft, o.aOff, o.aRound, o.aHigh, o.aScale, pixRow); err != nil {
 			return err
 		}
 	}
 	return ctx.Err()
+}
+
+// copyMappedRow 复用L1级单行十六位缓冲将流式宏块行样本直接执行CMYK、预乘、ICC或非HDR CICP转换并写入大端NRGBA64
+// 入参: ctx Context, h 当前样本窗口头, views 主分量样本视图, aLayout 透明度布局, aRing 透明度环标志, aRingRows 透明度环槽映射, left 源左偏移, hTop 窗口顶偏移, macroY 宏块行号, y0, y1 有效行范围, rowWorkers 行内并发度
+// 返回: error 数值范围或取消错误
+func (o *jxrDisplayStreamOutput) copyMappedRow(ctx context.Context, h *jxrHeader, views []jxrComponentView, aLayout jxrUnsignedViewLayout, aRing uint8, aRingRows [3]uint8, left, hTop, macroY, y0, y1, rowWorkers int) error {
+	s := &o.source.primary
+	upsampled := o.pColor == 1 || o.pColor == 2
+	var layout jxrUnsignedViewLayout
+	var uLayout jxrUpsampledViewLayout
+	if upsampled {
+		var ok bool
+		uLayout, ok = checkJXRUpsampledFast(h, &s.primary, jxrUnsigned, 3, views, left, hTop+y0, o.w, y1-y0)
+		if !ok {
+			return fmt.Errorf("%w: JPEG XR upsampled display stream layout", ErrInvalid)
+		}
+	} else {
+		var ok bool
+		layout, ok = checkJXRUnsignedViews(views, o.spec.inChannels, left, hTop+y0, o.w, y1-y0)
+		if !ok {
+			return fmt.Errorf("%w: JPEG XR direct display stream layout", ErrInvalid)
+		}
+	}
+	outCh := o.inChannels
+	bufPlanes := outCh
+	if o.hasAlpha {
+		bufPlanes++
+	}
+	isGray := o.hColor == 0
+	emitRange := func(runCtx context.Context, startDY, endDY int) error {
+		lineBuf, holder := getJXRDisplayLineBuf(o.w * bufPlanes)
+		defer putJXRDisplayLineBuf(holder)
+		c0 := lineBuf[:o.w]
+		var c1, c2, c3, aRow []uint16
+		if outCh > 1 {
+			c1 = lineBuf[o.w : 2*o.w]
+		}
+		if outCh > 2 {
+			c2 = lineBuf[2*o.w : 3*o.w]
+		}
+		if outCh > 3 {
+			c3 = lineBuf[3*o.w : 4*o.w]
+		}
+		if o.hasAlpha {
+			aRow = lineBuf[outCh*o.w : (outCh+1)*o.w]
+		}
+		for dy := startDY; dy < endDY; dy++ {
+			if err := runCtx.Err(); err != nil {
+				return err
+			}
+			py := macroY*16 + dy - int(s.header.top)
+			sy := hTop + dy
+			aSy := sy
+			if o.hasAlpha && aRing != 0 {
+				aSy = int(aRingRows[sy>>4])*16 + (sy & 15)
+			}
+			for start := 0; start < o.w; start += 1024 {
+				if start > 0 {
+					if err := runCtx.Err(); err != nil {
+						return err
+					}
+				}
+				seg := min(1024, o.w-start)
+				if upsampled {
+					if err := jxrWriteUpsampledPlanarRow(&uLayout, sy, left+start, seg, start, 1, c0, c1, c2); err != nil {
+						return err
+					}
+				} else {
+					var d1, d2, d3 []uint16
+					if c1 != nil {
+						d1 = c1[start:]
+					}
+					if c2 != nil {
+						d2 = c2[start:]
+					}
+					if c3 != nil {
+						d3 = c3[start:]
+					}
+					if err := jxrWriteUnsignedPlanarRow(&o.spec, layout, sy, left+start, seg, c0[start:], d1, d2, d3); err != nil {
+						return err
+					}
+				}
+				if o.hasAlpha {
+					if err := jxrWriteUnsignedPlanarRow(&o.aSpec, aLayout, aSy, o.aLeft+start, seg, aRow[start:], nil, nil, nil); err != nil {
+						return err
+					}
+				}
+			}
+			pixRow := o.pix[py*o.rowStride : py*o.rowStride+o.w*8]
+			switch o.directMode {
+			case jxrDirectModeNone:
+				jxrWriteDirectCMYK8Row(c0, c1, c2, c3, aRow, 1, o.w, true, pixRow)
+			case jxrDirectModePremul:
+				displayJXRPremulRow64Slices(isGray, o.precision, c0, c1, c2, aRow, 1, o.w, pixRow)
+			case jxrDirectModeICCFast8:
+				o.mapping.icc.convertRowNRGBA64(c0, c1, c2, aRow, 1, o.w, pixRow)
+			case jxrDirectModeICCCLUT:
+				o.mapping.icc.convertRowCLUTNRGBA64(c0, c1, c2, c3, aRow, 1, o.w, o.scale8, pixRow)
+			case jxrDirectModeICCMatrix16:
+				o.mapping.icc.convertRowMatrix16NRGBA64(c0, c1, c2, aRow, 1, o.w, pixRow)
+			case jxrDirectModeCICP:
+				displayJXRCICPRow64Slices(isGray, o.precision, &o.mapping.cicp, o.cicpLUT, c0, c1, c2, aRow, 1, o.w, pixRow)
+			}
+		}
+		return runCtx.Err()
+	}
+	lineCount := y1 - y0
+	if rowWorkers > 1 && lineCount >= 4 && o.w*lineCount >= 16384 {
+		w := min(rowWorkers, lineCount)
+		chunk := (lineCount + w - 1) / w
+		tasks := (lineCount + chunk - 1) / chunk
+		return runJXRWorkers(ctx, w, tasks, func(runCtx context.Context, task int) error {
+			start := y0 + task*chunk
+			return emitRange(runCtx, start, min(start+chunk, y1))
+		})
+	}
+	return emitRange(ctx, y0, y1)
 }

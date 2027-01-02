@@ -33,25 +33,21 @@ type jxrAlphaRowStorage struct {
 	sampleBytes int
 }
 
-// jxrSeparateInput 保存独立透明度的真实样本、两个编码计划及共同常驻容量，不保存完整压缩结果
+// jxrSeparateInput 保存独立透明度的真实样本与两个编码计划，不保存完整压缩结果
 type jxrSeparateInput struct {
 	primary Raster
 	alpha   *Raster
 	layout  [2]jxrStream
 	output  [2]jxrStreamOutput
-	working uint64
 }
 
-// jxrSeparateOutput 明确双流目录布局和前缀预算，将样本装载方式与压缩包提交分离
+// jxrSeparateOutput 明确双流目录布局，将样本装载方式与压缩包提交分离
 type jxrSeparateOutput struct {
-	info         Info
-	layout       [2]jxrStream
-	maximum      uint64
-	prefixMemory uint64
-	maxPixels    uint64
+	info   Info
+	layout [2]jxrStream
 }
 
-// jxrSeparateTileInput 保存有界双流提供器的独占元数据、编码计划和共用工作额度，不保存整幅样本
+// jxrSeparateTileInput 保存双流提供器的独占元数据与编码计划，不保存整幅样本
 type jxrSeparateTileInput struct {
 	file   jxrSeparateOutput
 	info   [2]Info
@@ -60,14 +56,14 @@ type jxrSeparateTileInput struct {
 
 // encodeJXRSeparateAlpha 将颜色与透明度写入独立码流并返回独占JXR文件字节，单次精确拼接消除多余整包拷贝
 // 入参: ctx Context, raster 原生图像, options 文件编码选项
-// 返回: []byte 完整JXR文件, error 参数、精度、资源或取消错误
+// 返回: []byte 完整JXR文件, error 参数、精度或取消错误
 func encodeJXRSeparateAlpha(ctx context.Context, raster *Raster, options EncodeOptions) ([]byte, error) {
 	return encodeJXRSeparateAlphaCore(ctx, nil, raster, options)
 }
 
 // encodeJXRSeparateAlphaTo 将颜色与透明度写入独立码流并流式拼装写出到目标输出流，消除容器封装整包拷贝
 // 入参: ctx Context, w 目标输出流, raster 原生图像, options 文件编码选项
-// 返回: error 参数、精度、资源、取消或写入错误
+// 返回: error 参数、精度、取消或写入错误
 func encodeJXRSeparateAlphaTo(ctx context.Context, w io.Writer, raster *Raster, options EncodeOptions) error {
 	_, err := encodeJXRSeparateAlphaCore(ctx, w, raster, options)
 	return err
@@ -75,16 +71,14 @@ func encodeJXRSeparateAlphaTo(ctx context.Context, w io.Writer, raster *Raster, 
 
 // encodeJXRSeparateAlphaCore 共用独立透明度流式容器写出与精确切片拼装
 // 入参: ctx Context, w 非空时流式直写否则返回切片, raster 原生图像, options 文件编码选项
-// 返回: []byte w为空时的独占JXR文件切片, error 参数、精度、资源、取消或写入错误
+// 返回: []byte w为空时的独占JXR文件切片, error 参数、精度、取消或写入错误
 func encodeJXRSeparateAlphaCore(ctx context.Context, w io.Writer, raster *Raster, options EncodeOptions) ([]byte, error) {
 	if err := checkJXREncodeOptions(options); err != nil {
 		return nil, err
 	}
 	options = jxrResolveEncodeOptions(options)
-	limits := options.Limits.normalized()
-	inputWork, err := jxrRasterWork(raster, limits.MaxMemoryBytes)
-	if err != nil {
-		return nil, err
+	if raster == nil || raster.Bounds().Empty() || len(raster.info.Components) == 0 || raster.native == nil && len(raster.planes) == 0 || raster.native != nil && len(raster.planes) != 0 {
+		return nil, fmt.Errorf("%w: JPEG XR input raster storage", ErrInvalid)
 	}
 	if !raster.info.Alpha || raster.info.Channels < 1 || len(raster.info.Components) != raster.info.Channels+1 {
 		return nil, fmt.Errorf("%w: separate alpha source components", ErrInvalid)
@@ -96,133 +90,67 @@ func encodeJXRSeparateAlphaCore(ctx context.Context, w io.Writer, raster *Raster
 	primary := *raster
 	primary.info.Alpha, primary.info.Premultiplied, primary.info.PixelFormat = false, false, ""
 	primary.info.Components = primary.info.Components[:raster.info.Channels:raster.info.Channels]
-	primaryWork, err := jxrRasterWork(&primary, limits.MaxMemoryBytes)
+	alpha, err := newJXRAlphaRaster(ctx, raster)
 	if err != nil {
 		return nil, err
 	}
-	if inputWork >= limits.MaxMemoryBytes {
-		return nil, &LimitError{Resource: "separate alpha input memory", Limit: limits.MaxMemoryBytes, Required: jxrSaturatedAdd(inputWork, 1)}
-	}
-	alpha, err := newJXRAlphaRaster(ctx, raster, limits.MaxMemoryBytes-inputWork, limits.MaxPixels)
+	alphaOptions, err := jxrSeparateAlphaOptions(ctx, options)
 	if err != nil {
 		return nil, err
-	}
-	alphaWork, err := jxrRasterWork(alpha, limits.MaxMemoryBytes-inputWork)
-	if err != nil {
-		return nil, err
-	}
-	additional := inputWork - primaryWork + alphaWork
-	alphaOptions, alphaOptionsWork, err := jxrSeparateAlphaOptions(ctx, options, limits.MaxMemoryBytes-inputWork-alphaWork)
-	if err != nil {
-		return nil, err
-	}
-	if inputWork+alphaWork+alphaOptionsWork >= limits.MaxMemoryBytes {
-		return nil, &LimitError{Resource: "separate alpha options memory", Limit: limits.MaxMemoryBytes, Required: jxrSaturatedAdd(inputWork+alphaWork+alphaOptionsWork, 1)}
 	}
 	mainOptions := options
 	mainOptions.Format, mainOptions.SeparateAlpha, mainOptions.Alpha = FormatCodestream, false, nil
-	mainOptions.Limits = limits
-	mainOptions.Limits.MaxMemoryBytes -= additional + alphaOptionsWork
 	main, mainOutput, err := makeJXREncodingPlan(ctx, &primary, &mainOptions)
 	if err != nil {
-		return nil, jxrPlanLimitError(err, mainOutput.stream.maxMemory, primaryWork)
+		return nil, err
 	}
-	if main.headerWork() >= mainOutput.stream.maxMemory {
-		return nil, &LimitError{Resource: "separate alpha primary plan memory", Limit: mainOutput.stream.maxMemory, Required: jxrSaturatedAdd(main.headerWork(), 1)}
-	}
-	mainOutput.stream.maxMemory -= main.headerWork()
-	mainEnc, mainHdr, _, _, _, err := encodeJXRNativePackets(ctx, &primary, main, mainOutput)
+	mainEnc, mainHdr, _, _, err := encodeJXRNativePackets(ctx, &primary, main, mainOutput)
 	if err != nil {
 		return nil, err
 	}
 	defer mainEnc.close()
 	mainSize := uint64(len(mainHdr)) + mainEnc.payloadBytes
-	mainHeld := uint64(cap(mainHdr)) + mainEnc.payloadBytes
-	settingsWork, err := mainOutput.stream.tileWork(ctx, limits.MaxMemoryBytes)
+	alphaOptions.Orientation, alphaOptions.Window = Orientation(main.header.transform), jxrHeaderWindow(&main.header)
+	secondary, alphaOutput, err := makeJXREncodingPlan(ctx, alpha, &alphaOptions)
 	if err != nil {
 		return nil, err
 	}
-	retained := inputWork + alphaOptionsWork
-	for _, amount := range []uint64{mainHeld, main.headerWork(), settingsWork} {
-		if amount >= limits.MaxMemoryBytes-retained {
-			return nil, &LimitError{Resource: "separate alpha retained primary memory", Limit: limits.MaxMemoryBytes, Required: jxrSaturatedAdd(retained, jxrSaturatedAdd(amount, 1))}
-		}
-		retained += amount
-	}
-	alphaOptions.Orientation, alphaOptions.Window = Orientation(main.header.transform), jxrHeaderWindow(&main.header)
-	alphaOptions.Limits = limits
-	alphaOptions.Limits.MaxMemoryBytes -= retained
-	secondary, alphaOutput, err := makeJXREncodingPlan(ctx, alpha, &alphaOptions)
-	if err != nil {
-		return nil, jxrPlanLimitError(err, alphaOutput.stream.maxMemory, alphaWork)
-	}
 	prepareJXRSeparateAlphaPrimary(&secondary, &alphaOutput.stream)
-	if secondary.headerWork() >= alphaOutput.stream.maxMemory {
-		return nil, &LimitError{Resource: "separate alpha secondary plan memory", Limit: alphaOutput.stream.maxMemory, Required: jxrSaturatedAdd(secondary.headerWork(), 1)}
-	}
-	alphaOutput.stream.maxMemory -= secondary.headerWork()
-	alphaEnc, alphaHdr, _, _, _, err := encodeJXRNativePackets(ctx, alpha, secondary, alphaOutput)
+	alphaEnc, alphaHdr, _, _, err := encodeJXRNativePackets(ctx, alpha, secondary, alphaOutput)
 	if err != nil {
 		return nil, err
 	}
 	defer alphaEnc.close()
 	alphaSize := uint64(len(alphaHdr)) + alphaEnc.payloadBytes
-	alphaHeld := uint64(cap(alphaHdr)) + alphaEnc.payloadBytes
-	alphaSettings, err := alphaOutput.stream.tileWork(ctx, limits.MaxMemoryBytes)
-	if err != nil {
-		return nil, err
-	}
-	for _, amount := range []uint64{alphaWork, alphaHeld, secondary.headerWork(), alphaSettings, 32768} {
-		if amount >= limits.MaxMemoryBytes-retained {
-			return nil, &LimitError{Resource: "separate alpha container working memory", Limit: limits.MaxMemoryBytes, Required: jxrSaturatedAdd(retained, jxrSaturatedAdd(amount, 1))}
-		}
-		retained += amount
-	}
-	nextRetained, required, ok := jxrContainerMetadataRetained(retained, limits.MaxMemoryBytes, raster.info, &options)
-	if !ok || nextRetained >= limits.MaxMemoryBytes {
-		return nil, &LimitError{Resource: "separate alpha container metadata memory", Limit: limits.MaxMemoryBytes, Required: max(required, jxrSaturatedAdd(nextRetained, 1))}
-	}
-	retained = nextRetained
 	c := jxrContainer{width: main.header.width, height: main.header.height, format: format, pixelFormat: identifier, transform: uint32(main.header.transform), profiles: main.profiles, imageBands: uint32(main.primary.bands), alphaBands: uint32(secondary.primary.bands)}
 	c.setInfoMetadata(jxrWithContainerMetadata(raster.info, &options))
-	prefixMem := limits.MaxMemoryBytes - retained
-	exifNode, gpsNode, err := checkJXRContainerMetadataLayout(ctx, &c, limits.MaxPixels, prefixMem, true)
+	exifNode, gpsNode, err := checkJXRContainerMetadataLayout(ctx, &c, true)
 	if err != nil {
 		return nil, err
 	}
-	channels := format.channels
-	if format.alpha {
-		channels++
-	}
-	if err := mainEnc.stream.checkProfileList(main.profiles, format.alpha, channels); err != nil {
-		return nil, err
-	}
-	pw := newJXRBitWriter(ctx, mainOutput.stream.maxBytes, prefixMem)
-	if pw.err != nil {
-		return nil, pw.err
-	}
+	pw := newJXRBitWriter(ctx)
 	var offsets jxrContainerOffsets
 	writeJXRContainerBytes(&pw, &c, true, true, &offsets, exifNode, gpsNode)
 	if pw.err != nil {
 		return nil, pw.err
 	}
 	prefix := pw.data
-	maxOut := min(mainOutput.stream.maxBytes, uint64(math.MaxUint32))
+	maxOut := uint64(math.MaxUint32)
 	if mainSize > maxOut || uint64(len(prefix)) > maxOut-mainSize {
-		return nil, &LimitError{Resource: "max output bytes", Limit: maxOut, Required: jxrSaturatedAdd(uint64(len(prefix)), mainSize), Detail: "separate alpha main stream size"}
+		return nil, fmt.Errorf("%w: separate alpha main stream size", ErrInvalid)
 	}
 	pos := uint64(len(prefix)) + mainSize
 	padMain := false
 	if pos&1 != 0 {
 		if pos >= maxOut {
-			return nil, &LimitError{Resource: "max output bytes", Limit: maxOut, Required: jxrSaturatedAdd(pos, 1), Detail: "separate alpha alignment"}
+			return nil, fmt.Errorf("%w: separate alpha alignment", ErrInvalid)
 		}
 		pos++
 		padMain = true
 	}
 	alphaOffset := pos
 	if alphaSize > maxOut-pos {
-		return nil, &LimitError{Resource: "max output bytes", Limit: maxOut, Required: jxrSaturatedAdd(pos, alphaSize), Detail: "separate alpha file size"}
+		return nil, fmt.Errorf("%w: separate alpha file size", ErrInvalid)
 	}
 	totalBytes := pos + alphaSize
 	binary.LittleEndian.PutUint32(prefix[offsets.imageSize:], uint32(mainSize))
@@ -251,8 +179,8 @@ func encodeJXRSeparateAlphaCore(ctx context.Context, w io.Writer, raster *Raster
 		}
 		return nil, alphaEnc.writePayloadTo(ctx, w)
 	}
-	if totalBytes > prefixMem || totalBytes > uint64(^uint(0)>>1) {
-		return nil, &LimitError{Resource: "max memory bytes", Limit: prefixMem, Required: totalBytes, Detail: "separate alpha file memory"}
+	if totalBytes > uint64(^uint(0)>>1) {
+		return nil, fmt.Errorf("%w: separate alpha file memory", ErrInvalid)
 	}
 	out := make([]byte, 0, int(totalBytes))
 	out = append(out, prefix...)
@@ -267,15 +195,15 @@ func encodeJXRSeparateAlphaCore(ctx context.Context, w io.Writer, raster *Raster
 }
 
 // newJXRAlphaRaster 创建标准单平面独立透明度光栅，十位格式采用RGB输出及单分量内部主平面
-// 入参: ctx Context, raster 原始图像, maxMemory 新图像字节上限, maxPixels 像素上限
-// 返回: *Raster 单平面独立透明度光栅, error 参数、资源或取消错误
-func newJXRAlphaRaster(ctx context.Context, raster *Raster, maxMemory, maxPixels uint64) (*Raster, error) {
+// 入参: ctx Context, raster 原始图像
+// 返回: *Raster 单平面独立透明度光栅, error 参数或取消错误
+func newJXRAlphaRaster(ctx context.Context, raster *Raster) (*Raster, error) {
 	component, err := raster.component(raster.info.Channels)
 	if err != nil {
 		return nil, err
 	}
 	info := jxrAlphaRasterInfo(raster.Bounds(), component.Info())
-	output, err := newRasterContext(ctx, info, Limits{MaxMemoryBytes: maxMemory, MaxPixels: maxPixels})
+	output, err := newRasterContext(ctx, info)
 	if err != nil {
 		return nil, err
 	}
@@ -317,10 +245,10 @@ func jxrHeaderWindow(h *jxrHeader) *WindowMargins {
 	return &WindowMargins{Top: uint8(h.top), Left: uint8(h.left), Bottom: uint8(h.bottom), Right: uint8(h.right)}
 }
 
-// jxrSeparateAlphaOptions 在预算内快照独立透明度单平面编码选项，同步展开质量预设，默认逐组继承主平面首分量及完整宏块索引
-// 入参: ctx Context, o 原始文件编码选项, maximum 原配置与独占副本的共同容量上限
-// 返回: EncodeOptions 独立透明度单平面选项, uint64 原配置与副本的保守常驻容量, error 资源或取消错误
-func jxrSeparateAlphaOptions(ctx context.Context, o EncodeOptions, maximum uint64) (EncodeOptions, uint64, error) {
+// jxrSeparateAlphaOptions 快照独立透明度单平面编码选项，同步展开质量预设，默认逐组继承主平面首分量及完整宏块索引
+// 入参: ctx Context, o 原始文件编码选项
+// 返回: EncodeOptions 独立透明度单平面选项, error 参数或取消错误
+func jxrSeparateAlphaOptions(ctx context.Context, o EncodeOptions) (EncodeOptions, error) {
 	alphaLossy := o.Lossy || o.Quality > 0 && o.Quality < 100
 	p := PlaneOptions{Band: o.Band, Scaled: o.Scaled, Shift: o.Shift, Float: o.Float}
 	var q *Quantization
@@ -345,16 +273,12 @@ func jxrSeparateAlphaOptions(ctx context.Context, o EncodeOptions, maximum uint6
 	}
 	if !first && q != nil {
 		if err := checkJXRAlphaQuantChannels(ctx, q); err != nil {
-			return EncodeOptions{}, 0, err
+			return EncodeOptions{}, err
 		}
 	}
-	retained, err := jxrQuantizationWork(ctx, q, maximum)
+	quantization, err := snapshotJXRQuantization(ctx, q, first)
 	if err != nil {
-		return EncodeOptions{}, 0, err
-	}
-	quantization, owned, err := snapshotJXRQuantization(ctx, q, maximum-retained, first)
-	if err != nil {
-		return EncodeOptions{}, 0, err
+		return EncodeOptions{}, err
 	}
 	if p.Float != nil {
 		value := *p.Float
@@ -367,7 +291,7 @@ func jxrSeparateAlphaOptions(ctx context.Context, o EncodeOptions, maximum uint6
 	}
 	return EncodeOptions{Format: FormatCodestream, Layout: o.Layout, Overlap: o.Overlap, Orientation: o.Orientation, TileSize: o.TileSize,
 		HardTiles: o.HardTiles, Lossy: alphaLossy, LegacyHighpassPrediction: o.LegacyHighpassPrediction, Workers: o.Workers,
-		Band: p.Band, Trim: o.Trim, Scaled: p.Scaled, Shift: p.Shift, Float: p.Float, Quantization: quantization, Window: window, MaxOutputBytes: o.MaxOutputBytes}, retained + owned, ctx.Err()
+		Band: p.Band, Trim: o.Trim, Scaled: p.Scaled, Shift: p.Shift, Float: p.Float, Quantization: quantization, Window: window}, ctx.Err()
 }
 
 // checkJXRAlphaQuantChannels 校验显式透明度量化配置的所有向量分量数不超过单通道
@@ -431,17 +355,17 @@ func prepareJXRSeparateAlphaPrimary(layout *jxrStream, output *jxrStreamOutput) 
 	}
 }
 
-// makeJXRAlphaRowStorage 预留完整透明度缓存或固定大小I/O缓冲，不分配整幅颜色图像
-// 入参: info 已规范化的原生描述, scratch 可选暂存, maximum 可用工作额度
-// 返回: jxrAlphaRowStorage 透明度暂存, uint64 常驻额度, error 参数或资源错误
-func makeJXRAlphaRowStorage(info Info, scratch io.ReadWriteSeeker, maximum uint64) (jxrAlphaRowStorage, uint64, error) {
+// makeJXRAlphaRowStorage 分配完整透明度缓存或固定大小I/O缓冲，不分配整幅颜色图像
+// 入参: info 已规范化的原生描述, scratch 可选暂存
+// 返回: jxrAlphaRowStorage 透明度暂存, error 参数或容量溢出错误
+func makeJXRAlphaRowStorage(info Info, scratch io.ReadWriteSeeker) (jxrAlphaRowStorage, error) {
 	var result jxrAlphaRowStorage
 	if !info.Alpha || info.Channels < 1 || len(info.Components) != info.Channels+1 {
-		return result, 0, fmt.Errorf("%w: row alpha source components", ErrInvalid)
+		return result, fmt.Errorf("%w: row alpha source components", ErrInvalid)
 	}
 	component := info.Components[info.Channels]
 	if component.XStep != 1 || component.YStep != 1 {
-		return result, 0, fmt.Errorf("%w: row alpha sample grid", ErrInvalid)
+		return result, fmt.Errorf("%w: row alpha sample grid", ErrInvalid)
 	}
 	result.sampleBytes = 2
 	if component.Precision == 32 {
@@ -449,44 +373,44 @@ func makeJXRAlphaRowStorage(info Info, scratch io.ReadWriteSeeker, maximum uint6
 	}
 	pixels := uint64(info.Bounds.Dx()) * uint64(info.Bounds.Dy())
 	if pixels > uint64(^uint64(0)>>1)/uint64(result.sampleBytes) {
-		return result, 0, &LimitError{Resource: "row alpha scratch extent", Limit: uint64(^uint64(0) >> 1), Required: jxrSaturatedMul(pixels, uint64(result.sampleBytes))}
+		return result, fmt.Errorf("%w: row alpha scratch extent", ErrInvalid)
 	}
 	result.length, result.storage = pixels*uint64(result.sampleBytes), scratch
 	capacity := result.length
 	if scratch != nil {
 		capacity = min(capacity, 32768)
 	}
-	if maximum < 512 || capacity >= maximum-512 || capacity > uint64(^uint(0)>>1) {
-		return result, 0, &LimitError{Resource: "row alpha scratch memory", Limit: maximum, Required: jxrSaturatedAdd(512, jxrSaturatedAdd(capacity, 1))}
+	if capacity > uint64(^uint(0)>>1) {
+		return result, fmt.Errorf("%w: row alpha scratch memory", ErrInvalid)
 	}
 	if scratch == nil {
 		result.data = make([]byte, int(capacity))
 	} else {
 		result.buffer = make([]byte, int(capacity))
 	}
-	return result, 512 + capacity, nil
+	return result, nil
 }
 
 // encodeJXRSeparateRows 复用主图行缓存，首遍暂存透明度，次遍不再读取原始行源
 // 入参: ctx Context, w 文件输出, info 完整描述, source 共用行缓存, alpha 透明度暂存, options 文件选项
-// 返回: error 参数、资源、源、暂存、取消或输出错误
+// 返回: error 参数、源、暂存、取消或输出错误
 func encodeJXRSeparateRows(ctx context.Context, w io.WriteSeeker, info Info, source *jxrRowInput, alpha *jxrAlphaRowStorage, options EncodeOptions) error {
 	if info.ImageType&ImageTypePreview != 0 {
 		return fmt.Errorf("%w: JPEG XR preview requires corresponding image", ErrInvalid)
 	}
-	info, retained, err := prepareJXRTileInfo(ctx, info, options)
+	info, err := prepareJXRTileInfo(ctx, info, options)
 	if err != nil {
 		return err
 	}
-	_, _, err = encodeJXRSeparateRowsPreparedAt(ctx, w, info, retained, source, alpha, options, 8)
+	_, _, err = encodeJXRSeparateRowsPreparedAt(ctx, w, info, source, alpha, options, 8)
 	return err
 }
 
-// encodeJXRSeparateRowsPreparedAt 复用已准备的描述与常驻额度，在指定目录起点单遍流式写入独立透明度图像
-// 入参: ctx Context, w 文件输出, info 已准备原生描述, retained 常驻元数据额度, source 共用行缓存, alpha 透明度暂存, options 文件选项, directory 目录起点
-// 返回: uint64 图像结束位置, uint64 当前目录链接位置, error 参数、资源、源、暂存、取消或输出错误
-func encodeJXRSeparateRowsPreparedAt(ctx context.Context, w io.WriteSeeker, info Info, retained uint64, source *jxrRowInput, alpha *jxrAlphaRowStorage, options EncodeOptions, directory uint64) (uint64, uint64, error) {
-	input, err := makeJXRSeparateTileInput(ctx, info, options, retained)
+// encodeJXRSeparateRowsPreparedAt 复用已准备的描述，在指定目录起点单遍流式写入独立透明度图像
+// 入参: ctx Context, w 文件输出, info 已准备原生描述, source 共用行缓存, alpha 透明度暂存, options 文件选项, directory 目录起点
+// 返回: uint64 图像结束位置, uint64 当前目录链接位置, error 参数、源、暂存、取消或输出错误
+func encodeJXRSeparateRowsPreparedAt(ctx context.Context, w io.WriteSeeker, info Info, source *jxrRowInput, alpha *jxrAlphaRowStorage, options EncodeOptions, directory uint64) (uint64, uint64, error) {
+	input, err := makeJXRSeparateTileInput(ctx, info, options)
 	if err != nil {
 		return 0, 0, err
 	}
@@ -505,7 +429,7 @@ func encodeJXRSeparateRowsPreparedAt(ctx context.Context, w io.WriteSeeker, info
 		}
 		return alpha.transfer(ctx, &source.row.planes[info.Channels], true)
 	}
-	return writeJXRSeparatePacketsAt(ctx, w, input.file, directory, func(index int, maximum uint64) error {
+	return writeJXRSeparatePacketsAt(ctx, w, input.file, directory, func(index int) error {
 		if index == 1 {
 			if source.next != source.height || alpha.position != alpha.length {
 				return fmt.Errorf("%w: incomplete row alpha scratch", ErrInvalid)
@@ -521,7 +445,7 @@ func encodeJXRSeparateRowsPreparedAt(ctx context.Context, w io.WriteSeeker, info
 			}
 		}
 		selected := input.output[index]
-		selected.maxBytes, selected.rowOrder = maximum, true
+		selected.rowOrder = true
 		return encodeJXRProjectedTilesTo(ctx, w, input.file.info, input.info[index], &input.file.layout[index], selected, source.load, index == 1)
 	})
 }
@@ -564,16 +488,14 @@ func readJXRAlphaRowStorage(ctx context.Context, source io.Reader, target []byte
 	return ctx.Err()
 }
 
-// makeJXRSeparateInput 在共用预算内建立主图视图和标准单平面独立透明度副本
+// makeJXRSeparateInput 建立主图视图和标准单平面独立透明度副本
 // 入参: ctx Context, raster 原生图像, options 已校验文件选项
-// 返回: jxrSeparateInput 常驻输入和编码计划, error 参数、能力、资源或取消错误
+// 返回: jxrSeparateInput 常驻输入和编码计划, error 参数、能力或取消错误
 func makeJXRSeparateInput(ctx context.Context, raster *Raster, options EncodeOptions) (jxrSeparateInput, error) {
 	options = jxrResolveEncodeOptions(options)
 	var result jxrSeparateInput
-	limits := options.Limits.normalized()
-	inputWork, err := jxrRasterWork(raster, limits.MaxMemoryBytes)
-	if err != nil {
-		return result, err
+	if raster == nil || raster.Bounds().Empty() || len(raster.info.Components) == 0 || raster.native == nil && len(raster.planes) == 0 || raster.native != nil && len(raster.planes) != 0 {
+		return result, fmt.Errorf("%w: JPEG XR input raster storage", ErrInvalid)
 	}
 	if !raster.info.Alpha || raster.info.Channels < 1 || len(raster.info.Components) != raster.info.Channels+1 {
 		return result, fmt.Errorf("%w: separate alpha source components", ErrInvalid)
@@ -581,38 +503,19 @@ func makeJXRSeparateInput(ctx context.Context, raster *Raster, options EncodeOpt
 	if _, _, err := jxrRasterIdentifier(raster.info, [16]byte{}); err != nil {
 		return result, err
 	}
-	if inputWork >= limits.MaxMemoryBytes || 32768 >= limits.MaxMemoryBytes-inputWork {
-		return result, &LimitError{Resource: "separate alpha input memory", Limit: limits.MaxMemoryBytes, Required: jxrSaturatedAdd(inputWork, 32769)}
-	}
-	working, required, ok := jxrContainerMetadataRetained(inputWork+32768, limits.MaxMemoryBytes, raster.info, &options)
-	if !ok || working >= limits.MaxMemoryBytes {
-		return result, &LimitError{Resource: "separate alpha metadata memory", Limit: limits.MaxMemoryBytes, Required: max(required, jxrSaturatedAdd(working, 1))}
-	}
-	result.working = working
 	result.primary = *raster
 	result.primary.info.Alpha, result.primary.info.Premultiplied, result.primary.info.PixelFormat = false, false, ""
 	result.primary.info.Components = result.primary.info.Components[:raster.info.Channels:raster.info.Channels]
-	result.alpha, err = newJXRAlphaRaster(ctx, raster, limits.MaxMemoryBytes-result.working, limits.MaxPixels)
+	var err error
+	result.alpha, err = newJXRAlphaRaster(ctx, raster)
 	if err != nil {
 		return result, err
 	}
-	alphaWork, err := jxrRasterWork(result.alpha, limits.MaxMemoryBytes-result.working)
-	if err != nil {
-		return result, err
-	}
-	if alphaWork >= limits.MaxMemoryBytes-result.working {
-		return result, &LimitError{Resource: "separate alpha copy memory", Limit: limits.MaxMemoryBytes, Required: jxrSaturatedAdd(result.working, jxrSaturatedAdd(alphaWork, 1))}
-	}
-	result.working += alphaWork
 	mainOptions := options
 	mainOptions.Format, mainOptions.SeparateAlpha, mainOptions.Alpha = FormatCodestream, false, nil
-	alphaOptions, alphaOptionsWork, err := jxrSeparateAlphaOptions(ctx, options, limits.MaxMemoryBytes-result.working)
+	alphaOptions, err := jxrSeparateAlphaOptions(ctx, options)
 	if err != nil {
 		return result, err
-	}
-	result.working += alphaOptionsWork
-	if result.working >= limits.MaxMemoryBytes {
-		return result, &LimitError{Resource: "separate alpha metadata memory", Limit: limits.MaxMemoryBytes, Required: jxrSaturatedAdd(result.working, 1)}
 	}
 	for index, source := range [2]*Raster{&result.primary, result.alpha} {
 		selected := mainOptions
@@ -620,44 +523,21 @@ func makeJXRSeparateInput(ctx context.Context, raster *Raster, options EncodeOpt
 			selected = alphaOptions
 			selected.Orientation, selected.Window = Orientation(result.layout[0].header.transform), jxrHeaderWindow(&result.layout[0].header)
 		}
-		sourceWork, err := jxrRasterWork(source, limits.MaxMemoryBytes)
-		if err != nil {
-			return result, err
-		}
-		selected.Limits = limits
-		selected.Limits.MaxMemoryBytes -= result.working - sourceWork
 		layout, output, err := makeJXREncodingPlan(ctx, source, &selected)
 		if err != nil {
-			return result, jxrPlanLimitError(err, output.stream.maxMemory, sourceWork)
+			return result, err
 		}
 		if index == 1 {
 			prepareJXRSeparateAlphaPrimary(&layout, &output.stream)
 		}
-		settingsWork, err := output.stream.tileWork(ctx, limits.MaxMemoryBytes-result.working)
-		if err != nil {
-			return result, err
-		}
-		for _, amount := range [2]uint64{layout.headerWork(), settingsWork} {
-			if amount >= limits.MaxMemoryBytes-result.working {
-				return result, &LimitError{Resource: "separate alpha plan memory", Limit: limits.MaxMemoryBytes, Required: jxrSaturatedAdd(result.working, jxrSaturatedAdd(amount, 1))}
-			}
-			result.working += amount
-		}
 		result.layout[index], result.output[index] = layout, output.stream
-	}
-	for index, source := range [2]*Raster{&result.primary, result.alpha} {
-		sourceWork, err := jxrRasterWork(source, limits.MaxMemoryBytes)
-		if err != nil {
-			return result, err
-		}
-		result.output[index].maxMemory = limits.MaxMemoryBytes - result.working + sourceWork
 	}
 	return result, ctx.Err()
 }
 
 // writeJXRSeparateFileAt 在指定目录位置写出真实双码流，将目录地址回填为全文件坐标且不重复非首图文件头
 // 入参: ctx Context, w 当前可定位输出, raster 原生图像, options 当前图像已合并的选项, directory 当前目录位置，首图为八
-// 返回: uint64 图像结束位置, uint64 当前目录链接位置, error 参数、资源、取消、定位或写入错误
+// 返回: uint64 图像结束位置, uint64 当前目录链接位置, error 参数、取消、定位或写入错误
 func writeJXRSeparateFileAt(ctx context.Context, w io.WriteSeeker, raster *Raster, options EncodeOptions, directory uint64) (uint64, uint64, error) {
 	if directory < 8 || directory&1 != 0 || directory > math.MaxUint32 {
 		return 0, 0, fmt.Errorf("%w: incremental separate alpha directory position", ErrInvalid)
@@ -666,30 +546,26 @@ func writeJXRSeparateFileAt(ctx context.Context, w io.WriteSeeker, raster *Raste
 	if err != nil {
 		return 0, 0, err
 	}
-	limits := options.Limits.normalized()
-	file := jxrSeparateOutput{info: jxrWithContainerMetadata(raster.info, &options), layout: input.layout, maximum: input.output[0].maxBytes, prefixMemory: limits.MaxMemoryBytes - input.working, maxPixels: limits.MaxPixels}
-	return writeJXRSeparatePacketsAt(ctx, w, file, directory, func(index int, maximum uint64) error {
+	file := jxrSeparateOutput{info: jxrWithContainerMetadata(raster.info, &options), layout: input.layout}
+	return writeJXRSeparatePacketsAt(ctx, w, file, directory, func(index int) error {
 		source := &input.primary
 		if index == 1 {
 			source = input.alpha
 		}
-		selected := input.output[index]
-		selected.maxBytes = maximum
-		return encodeJXRCodestreamTo(ctx, w, source, input.layout[index], selected)
+		return encodeJXRCodestreamTo(ctx, w, source, input.layout[index], input.output[index])
 	})
 }
 
 // writeJXRSeparatePacketsAt 共用双流文件前缀、偶数边界及三个字段的全文件回填，具体样本源由编码器提供
-// 入参: ctx Context, w 当前可定位输出, file 双流布局和资源, directory 当前目录位置, encode 按序提交主图或透明度包的编码器
-// 返回: uint64 图像结束位置, uint64 当前目录链接位置, error 元数据、资源、取消或I/O错误
-func writeJXRSeparatePacketsAt(ctx context.Context, w io.WriteSeeker, file jxrSeparateOutput, directory uint64, encode func(int, uint64) error) (uint64, uint64, error) {
+// 入参: ctx Context, w 当前可定位输出, file 双流布局, directory 当前目录位置, encode 按序提交主图或透明度包的编码器
+// 返回: uint64 图像结束位置, uint64 当前目录链接位置, error 元数据、取消或I/O错误
+func writeJXRSeparatePacketsAt(ctx context.Context, w io.WriteSeeker, file jxrSeparateOutput, directory uint64, encode func(int) error) (uint64, uint64, error) {
 	if directory < 8 || directory&1 != 0 || directory > math.MaxUint32 || encode == nil {
 		return 0, 0, fmt.Errorf("%w: incremental separate alpha directory position", ErrInvalid)
 	}
 	delta := directory - 8
-	localMaximum := min(file.maximum, uint64(math.MaxUint32)-delta)
-	maximum := delta + localMaximum
-	header, offsets, err := makeJXRFilePrefixParts(ctx, file.info, &file.layout[0], &file.layout[1], file.maxPixels, localMaximum, file.prefixMemory)
+	maximum := uint64(math.MaxUint32)
+	header, offsets, err := makeJXRFilePrefixParts(ctx, file.info, &file.layout[0], &file.layout[1])
 	if err != nil {
 		return 0, 0, err
 	}
@@ -710,7 +586,7 @@ func writeJXRSeparatePacketsAt(ctx context.Context, w io.WriteSeeker, file jxrSe
 	}
 	start := delta + uint64(len(header))
 	if start >= maximum {
-		return 0, 0, &LimitError{Resource: "incremental separate alpha file capacity", Limit: maximum, Required: jxrSaturatedAdd(start, 1)}
+		return 0, 0, fmt.Errorf("%w: incremental separate alpha file capacity", ErrInvalid)
 	}
 	if directory != 8 {
 		header = header[8:]
@@ -722,10 +598,10 @@ func writeJXRSeparatePacketsAt(ctx context.Context, w io.WriteSeeker, file jxrSe
 	var starts, sizes [2]uint64
 	for index := range 2 {
 		if start >= maximum {
-			return 0, 0, &LimitError{Resource: "incremental separate alpha stream capacity", Limit: maximum, Required: jxrSaturatedAdd(start, 1)}
+			return 0, 0, fmt.Errorf("%w: incremental separate alpha stream capacity", ErrInvalid)
 		}
 		starts[index] = start
-		if err := encode(index, maximum-start); err != nil {
+		if err := encode(index); err != nil {
 			return 0, 0, err
 		}
 		if err := ctx.Err(); err != nil {
@@ -742,7 +618,7 @@ func writeJXRSeparatePacketsAt(ctx context.Context, w io.WriteSeeker, file jxrSe
 		start = uint64(end)
 		if index == 0 && start&1 != 0 {
 			if start == maximum {
-				return 0, 0, &LimitError{Resource: "incremental separate alpha alignment", Limit: maximum, Required: jxrSaturatedAdd(start, 1)}
+				return 0, 0, fmt.Errorf("%w: incremental separate alpha alignment", ErrInvalid)
 			}
 			if err := writeEncoderOutput(ctx, w, []byte{0}); err != nil {
 				return 0, 0, err
@@ -777,33 +653,24 @@ func patchJXRSeparateAlphaFields(ctx context.Context, w io.WriteSeeker, delta ui
 	return ctx.Err()
 }
 
-// makeJXRSeparateTileInput 在常驻元数据预算后建立两个仅布局计划，浮点参数已由逐块入口显式校验
-// 入参: ctx Context, info 已复制原生元数据, options 已校验文件选项, retained 原始元数据及ICC容量
-// 返回: jxrSeparateTileInput 两个真实码流的布局, error 参数、能力、资源或取消错误
-func makeJXRSeparateTileInput(ctx context.Context, info Info, options EncodeOptions, retained uint64) (jxrSeparateTileInput, error) {
+// makeJXRSeparateTileInput 建立两个仅布局计划，浮点参数已由逐块入口显式校验
+// 入参: ctx Context, info 已复制原生元数据, options 已校验文件选项
+// 返回: jxrSeparateTileInput 两个真实码流的布局, error 参数、能力或取消错误
+func makeJXRSeparateTileInput(ctx context.Context, info Info, options EncodeOptions) (jxrSeparateTileInput, error) {
 	options = jxrResolveEncodeOptions(options)
 	var result jxrSeparateTileInput
 	if !info.Alpha || info.Channels < 1 || len(info.Components) != info.Channels+1 {
 		return result, fmt.Errorf("%w: separate tile alpha source components", ErrInvalid)
 	}
-	limits := options.Limits.normalized()
-	if retained >= limits.MaxMemoryBytes || 34816 >= limits.MaxMemoryBytes-retained {
-		return result, &LimitError{Resource: "separate tile alpha metadata memory", Limit: limits.MaxMemoryBytes, Required: jxrSaturatedAdd(retained, 34817)}
-	}
-	working := retained + 34816
 	result.info[0] = info
 	result.info[0].Alpha, result.info[0].Premultiplied, result.info[0].PixelFormat = false, false, ""
 	result.info[0].Components = result.info[0].Components[:info.Channels:info.Channels]
 	result.info[1] = jxrAlphaRasterInfo(info.Bounds, info.Components[info.Channels])
 	mainOptions := options
 	mainOptions.Format, mainOptions.SeparateAlpha, mainOptions.Alpha = FormatCodestream, false, nil
-	alphaOptions, alphaOptionsWork, err := jxrSeparateAlphaOptions(ctx, options, limits.MaxMemoryBytes-working)
+	alphaOptions, err := jxrSeparateAlphaOptions(ctx, options)
 	if err != nil {
 		return result, err
-	}
-	working += alphaOptionsWork
-	if working >= limits.MaxMemoryBytes {
-		return result, &LimitError{Resource: "separate tile alpha metadata memory", Limit: limits.MaxMemoryBytes, Required: jxrSaturatedAdd(working, 1)}
 	}
 	for index := range 2 {
 		selected := mainOptions
@@ -811,41 +678,25 @@ func makeJXRSeparateTileInput(ctx context.Context, info Info, options EncodeOpti
 			selected = alphaOptions
 			selected.Orientation, selected.Window = Orientation(result.file.layout[0].header.transform), jxrHeaderWindow(&result.file.layout[0].header)
 		}
-		selected.Limits = limits
-		selected.Limits.MaxMemoryBytes -= working
 		metadata := Raster{info: result.info[index]}
-		layout, output, err := makeJXREncodingPlanRetained(ctx, &metadata, &selected, 0)
+		layout, output, err := makeJXREncodingPlanChecked(ctx, &metadata, &selected)
 		if err != nil {
-			return result, jxrPlanLimitError(err, limits.MaxMemoryBytes, working)
+			return result, err
 		}
 		if index == 1 {
 			prepareJXRSeparateAlphaPrimary(&layout, &output.stream)
 		}
-		settingsWork, err := output.stream.tileWork(ctx, limits.MaxMemoryBytes-working)
-		if err != nil {
-			return result, err
-		}
-		for _, amount := range [2]uint64{layout.headerWork(), settingsWork} {
-			if amount >= limits.MaxMemoryBytes-working {
-				return result, &LimitError{Resource: "separate tile alpha plan memory", Limit: limits.MaxMemoryBytes, Required: jxrSaturatedAdd(working, jxrSaturatedAdd(amount, 1))}
-			}
-			working += amount
-		}
 		result.file.layout[index], result.output[index] = layout, output.stream
 	}
-	for index := range result.output {
-		result.output[index].maxMemory = limits.MaxMemoryBytes - working
-	}
-	result.file.info, result.file.maximum, result.file.maxPixels = info, result.output[0].maxBytes, limits.MaxPixels
-	result.file.prefixMemory = limits.MaxMemoryBytes - working
+	result.file.info = info
 	return result, ctx.Err()
 }
 
 // encodeJXRSeparateTileFileTo 将有界提供器分两遍读取为独立主图和透明度，复用双流目录提交而不分配完整原图
-// 入参: ctx Context, w 起点为零的输出, info 独占原生元数据, options 已校验选项, retained 常驻描述容量, read 稳定逐块提供器
-// 返回: error 元数据、布局、资源、提供器、取消或I/O错误
-func encodeJXRSeparateTileFileTo(ctx context.Context, w io.WriteSeeker, info Info, options EncodeOptions, retained uint64, read RasterTileReader) error {
-	input, err := makeJXRSeparateTileInput(ctx, info, options, retained)
+// 入参: ctx Context, w 起点为零的输出, info 独占原生元数据, options 已校验选项, read 稳定逐块提供器
+// 返回: error 元数据、布局、提供器、取消或I/O错误
+func encodeJXRSeparateTileFileTo(ctx context.Context, w io.WriteSeeker, info Info, options EncodeOptions, read RasterTileReader) error {
+	input, err := makeJXRSeparateTileInput(ctx, info, options)
 	if err != nil {
 		return err
 	}
@@ -855,18 +706,16 @@ func encodeJXRSeparateTileFileTo(ctx context.Context, w io.WriteSeeker, info Inf
 
 // writeJXRSeparateTileAt 复用已校验且独占的双流逐块计划，在任意合法目录位置提交两个真实码流
 // 入参: ctx Context, w 当前可定位输出, input 双流元数据与计划, directory 当前目录位置, read 稳定提供器
-// 返回: uint64 图像结束位置, uint64 当前链接位置, error 资源、提供器、取消或I/O错误
+// 返回: uint64 图像结束位置, uint64 当前链接位置, error 提供器、取消或I/O错误
 func writeJXRSeparateTileAt(ctx context.Context, w io.WriteSeeker, input *jxrSeparateTileInput, directory uint64, read RasterTileReader) (uint64, uint64, error) {
-	return writeJXRSeparatePacketsAt(ctx, w, input.file, directory, func(index int, maximum uint64) error {
-		selected := input.output[index]
-		selected.maxBytes = maximum
-		return encodeJXRProjectedTilesTo(ctx, w, input.file.info, input.info[index], &input.file.layout[index], selected, read, index == 1)
+	return writeJXRSeparatePacketsAt(ctx, w, input.file, directory, func(index int) error {
+		return encodeJXRProjectedTilesTo(ctx, w, input.file.info, input.info[index], &input.file.layout[index], input.output[index], read, index == 1)
 	})
 }
 
 // encodeJXRProjectedTilesTo 保留有界原始块供回调写入，再只复制当前码流需要的颜色或透明度
-// 入参: ctx Context, w 当前码流输出, original 回调原生描述, coded 当前码流原生描述, source 完整头部, options 除全局元数据外的额度, read 稳定提供器, alpha 是否只提取透明度
-// 返回: error 原生网格、容量、样本、提供器、取消或I/O错误
+// 入参: ctx Context, w 当前码流输出, original 回调原生描述, coded 当前码流原生描述, source 完整头部, options 码流选项, read 稳定提供器, alpha 是否只提取透明度
+// 返回: error 原生网格、样本、提供器、取消或I/O错误
 func encodeJXRProjectedTilesTo(ctx context.Context, w io.WriteSeeker, original, coded Info, source *jxrStream, options jxrStreamOutput, read RasterTileReader, alpha bool) error {
 	tiles := (len(source.header.columns) - 1) * (len(source.header.rows) - 1)
 	var largest jxrHardTileInput
@@ -882,22 +731,16 @@ func encodeJXRProjectedTilesTo(ctx context.Context, w io.WriteSeeker, original, 
 			largest = plan
 		}
 	}
-	if largest.rawWork >= options.maxMemory || jxrHardTileReserve >= options.maxMemory-largest.rawWork {
-		return &LimitError{Resource: "separate tile alpha source working memory", Limit: options.maxMemory, Required: jxrSaturatedAdd(largest.rawWork, jxrSaturatedAdd(jxrHardTileReserve, 1))}
-	}
-	options.maxMemory -= largest.rawWork + jxrHardTileReserve
 	var raw *Raster
-	return encodeJXRHardTileSourceTo(ctx, w, coded, source, options, false, func(loadCtx context.Context, plan jxrHardTileInput, maximum uint64, local *Raster) (*Raster, error) {
+	return encodeJXRHardTileSourceTo(ctx, w, coded, source, options, false, func(loadCtx context.Context, plan jxrHardTileInput, local *Raster) (*Raster, error) {
 		var err error
 		if raw == nil {
-			raw, err = resizeJXRHardTile(loadCtx, original, largest, largest.rawWork, nil)
+			raw, err = resizeJXRHardTile(loadCtx, original, largest, nil)
 			if err != nil {
 				return nil, err
 			}
 		}
-		originalPlan := plan
-		originalPlan.rawWork = largest.rawWork
-		raw, err = resizeJXRHardTile(loadCtx, original, originalPlan, largest.rawWork, raw)
+		raw, err = resizeJXRHardTile(loadCtx, original, plan, raw)
 		if err != nil {
 			return nil, err
 		}
@@ -915,7 +758,7 @@ func encodeJXRProjectedTilesTo(ctx context.Context, w io.WriteSeeker, original, 
 		if err := loadCtx.Err(); err != nil {
 			return nil, err
 		}
-		local, err = resizeJXRHardTile(loadCtx, coded, plan, maximum, local)
+		local, err = resizeJXRHardTile(loadCtx, coded, plan, local)
 		if err != nil {
 			return nil, err
 		}

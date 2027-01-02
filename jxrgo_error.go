@@ -17,7 +17,6 @@ package jxrgo
 import (
 	"context"
 	"errors"
-	"fmt"
 	"strings"
 )
 
@@ -35,17 +34,6 @@ type UnsupportedError struct {
 	Op     string
 	Detail string
 	err    error
-}
-
-// LimitError 表示输入、输出、像素或工作内存超出上限
-// Resource说明受限资源名称，Limit和Required在非零时分别表示上限与需求量，单位按Resource语义为字节、像素或数量
-// Detail补充具体超限操作或场景说明
-type LimitError struct {
-	Resource string
-	Limit    uint64
-	Required uint64
-	Detail   string
-	err      error
 }
 
 // jxrCallbackError 标记来自外部回调的原始错误以便在公开入口原样透传
@@ -72,19 +60,8 @@ func wrapJXRError(op string, err error) error {
 	if errors.As(err, &unsupportedErr) {
 		return err
 	}
-	var limitErr *LimitError
-	if errors.As(err, &limitErr) {
-		return err
-	}
 	if errors.Is(err, ErrClosed) || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
 		return err
-	}
-	if errors.Is(err, ErrLimit) {
-		detail := jxrErrorDetail(err, ErrLimit)
-		if detail == "" {
-			return &LimitError{Resource: op, err: err}
-		}
-		return &LimitError{Resource: detail, Detail: op, err: err}
 	}
 	if errors.Is(err, ErrUnsupported) {
 		return &UnsupportedError{Op: op, Detail: jxrErrorDetail(err, ErrUnsupported), err: err}
@@ -93,37 +70,6 @@ func wrapJXRError(op string, err error) error {
 		return &FormatError{Op: op, Detail: jxrErrorDetail(err, ErrInvalid), err: err}
 	}
 	return err
-}
-
-// jxrSaturatedAdd 计算两个无符号整数的和并在溢出时饱和为最大值
-// 入参: a, b 无符号加数
-// 返回: uint64 饱和求和结果
-func jxrSaturatedAdd(a, b uint64) uint64 {
-	if a > ^uint64(0)-b {
-		return ^uint64(0)
-	}
-	return a + b
-}
-
-// jxrSaturatedMul 计算两个无符号整数的积并在溢出时饱和为最大值
-// 入参: a, b 无符号乘数
-// 返回: uint64 饱和求积结果
-func jxrSaturatedMul(a, b uint64) uint64 {
-	if a == 0 || b == 0 {
-		return 0
-	}
-	if a > ^uint64(0)/b {
-		return ^uint64(0)
-	}
-	return a * b
-}
-
-// isJXRMaxOutputBytesError 判断错误是否为输出字节上限超限
-// 入参: err 待判断错误
-// 返回: bool 是否由输出字节上限触发
-func isJXRMaxOutputBytesError(err error) bool {
-	var limitErr *LimitError
-	return errors.As(err, &limitErr) && limitErr.Resource == "max output bytes"
 }
 
 // jxrErrorDetail 从已包装哨兵的错误文本中剥离重复的哨兵前缀
@@ -208,46 +154,4 @@ func (e *UnsupportedError) Unwrap() error {
 		return e.err
 	}
 	return ErrUnsupported
-}
-
-// Error 返回资源超限错误描述
-// 返回: string 错误描述
-func (e *LimitError) Error() string {
-	if e == nil {
-		return ErrLimit.Error()
-	}
-	if e.Limit != 0 || e.Required != 0 {
-		if e.Detail != "" && e.Resource != "" {
-			return fmt.Sprintf("%s limit exceeded: need %d, limit %d (%s)", e.Resource, e.Required, e.Limit, e.Detail)
-		}
-		if e.Resource != "" {
-			return fmt.Sprintf("%s limit exceeded: need %d, limit %d", e.Resource, e.Required, e.Limit)
-		}
-		if e.Detail != "" {
-			return fmt.Sprintf("limit exceeded: need %d, limit %d (%s)", e.Required, e.Limit, e.Detail)
-		}
-		return fmt.Sprintf("limit exceeded: need %d, limit %d", e.Required, e.Limit)
-	}
-	if e.Detail != "" && e.Resource != "" {
-		return e.Detail + ": " + e.Resource + " limit exceeded"
-	}
-	if e.Resource != "" {
-		return e.Resource + " limit exceeded"
-	}
-	if e.Detail != "" {
-		return e.Detail + ": limit exceeded"
-	}
-	return ErrLimit.Error()
-}
-
-// Unwrap 返回底层原因错误或通用资源上限错误以便通过errors.Is匹配
-// 返回: error 底层错误或ErrLimit
-func (e *LimitError) Unwrap() error {
-	if e == nil {
-		return nil
-	}
-	if e.err != nil {
-		return e.err
-	}
-	return ErrLimit
 }

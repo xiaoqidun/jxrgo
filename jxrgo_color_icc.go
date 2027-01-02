@@ -25,19 +25,11 @@ import (
 	"sort"
 )
 
-// jxrICCDisplayWork 保存ICC显示映射解析基础预算字节数
-const jxrICCDisplayWork = uint64(512)
-
-// jxrICCMaxChannels 等常量定义ICC整数查表的通道上限、网格轴上限及基础工作预算
+// jxrICCMaxChannels 等常量定义ICC整数查表的标准通道与网格轴字段数
 const (
-	jxrICCMaxChannels  = 15
-	jxrICCMaxGridAxes  = 16
-	jxrICCLUTWork      = uint64(1536)
-	jxrICCMultiLUTWork = uint64(4096)
+	jxrICCMaxChannels = 15
+	jxrICCMaxGridAxes = 16
 )
-
-// jxrICCFloatWork 保存ICC浮点管线基础结构工作内存估算字节数
-const jxrICCFloatWork = uint64(2048)
 
 // jxrICCSampledSegment 标识ICC浮点分段曲线中的采样查表段类型
 const jxrICCSampledSegment = uint16(3)
@@ -52,9 +44,6 @@ const (
 
 // jxrICCMinFloat32 保存ICC单精度规格化最小正数，用于对数公式段定义域保护
 const jxrICCMinFloat32 = 1.1754943508222875e-38
-
-// jxrICCMatrixFast8Work 保存三通道八位矩阵曲线预乘查找表的内存预算字节数
-const jxrICCMatrixFast8Work = uint64(24576)
 
 // jxrICCRowChunk 定义CLUT与十六位矩阵曲线整行批处理的栈上分块像素宽度
 const jxrICCRowChunk = 128
@@ -205,10 +194,10 @@ type jxrICCStageLayout struct {
 	count   int
 }
 
-// jxrReadICCTransform 在预算内按指定渲染意图读取ICC设备到PCS或目标空间的矩阵曲线、整数查表或浮点转换
-// 入参: ctx 已规范化Context, profile 原始ICC, info 解码分量, maximum 活动工作内存, intent 渲染意图
-// 返回: jxrICCTransform 转换, error 配置格式、转换能力、资源或取消错误
-func jxrReadICCTransform(ctx context.Context, profile []byte, info Info, maximum uint64, intent RenderingIntent) (jxrICCTransform, error) {
+// jxrReadICCTransform 按指定渲染意图读取ICC设备到PCS或目标空间的矩阵曲线、整数查表或浮点转换
+// 入参: ctx 已规范化Context, profile 原始ICC, info 解码分量, intent 渲染意图
+// 返回: jxrICCTransform 转换, error 配置格式、转换能力或取消错误
+func jxrReadICCTransform(ctx context.Context, profile []byte, info Info, intent RenderingIntent) (jxrICCTransform, error) {
 	var result jxrICCTransform
 	if err := ctx.Err(); err != nil {
 		return result, err
@@ -252,7 +241,7 @@ func jxrReadICCTransform(ctx context.Context, profile []byte, info Info, maximum
 		}
 		result.yccPre = &yccPre
 	}
-	tags, err := jxrReadICCDirectory(ctx, profile, maximum)
+	tags, err := jxrReadICCDirectory(ctx, profile)
 	if err != nil {
 		return jxrICCTransform{}, err
 	}
@@ -264,7 +253,6 @@ func jxrReadICCTransform(ctx context.Context, profile []byte, info Info, maximum
 			return jxrICCTransform{}, fmt.Errorf("%w: ICC media white point", ErrInvalid)
 		}
 	}
-	available := maximum - uint64(len(tags))*16
 	baseMatrix := jxrXYZD50ToSRGB
 	outMatrix := baseMatrix
 	pcsScale := [3]float64{1, 1, 1}
@@ -279,7 +267,7 @@ func jxrReadICCTransform(ctx context.Context, profile []byte, info Info, maximum
 	if profile[8] == 4 {
 		if intent == IntentAbsolute && class != "link" && class != "abst" {
 			if data := jxrICCData(profile, tags, 0x44324233); data != nil {
-				result.floating, err = jxrReadICCFloatTransformTarget(ctx, data, result.channels, outputs, target, available)
+				result.floating, err = jxrReadICCFloatTransformTarget(ctx, data, result.channels, outputs, target)
 				if err == nil {
 					result.matrix = baseMatrix
 					result.pcsScale = [3]float64{1, 1, 1}
@@ -291,7 +279,7 @@ func jxrReadICCTransform(ctx context.Context, profile []byte, info Info, maximum
 			}
 		}
 		if data := jxrICCData(profile, tags, d2bTag); data != nil {
-			result.floating, err = jxrReadICCFloatTransformTarget(ctx, data, result.channels, outputs, target, available)
+			result.floating, err = jxrReadICCFloatTransformTarget(ctx, data, result.channels, outputs, target)
 			if err == nil {
 				result.matrix = outMatrix
 				result.pcsScale = pcsScale
@@ -307,7 +295,7 @@ func jxrReadICCTransform(ctx context.Context, profile []byte, info Info, maximum
 			continue
 		}
 		if data := jxrICCData(profile, tags, id); data != nil {
-			result.lut, err = jxrReadICCLUTTarget(data, result.channels, outputs, target, device == "XYZ ", available)
+			result.lut, err = jxrReadICCLUTTarget(data, result.channels, outputs, target, device == "XYZ ")
 			if err != nil {
 				return jxrICCTransform{}, err
 			}
@@ -331,7 +319,7 @@ func jxrReadICCTransform(ctx context.Context, profile []byte, info Info, maximum
 			return jxrICCTransform{}, err
 		}
 		if !result.extended {
-			result.curves[0].buildLUT(info.Components[0].Precision, available)
+			result.curves[0].buildLUT(info.Components[0].Precision)
 		}
 		result.grayXYZ = [3]float64{jxrICCD50White[0] * pcsScale[0], jxrICCD50White[1] * pcsScale[1], jxrICCD50White[2] * pcsScale[2]}
 		if intent == IntentAbsolute {
@@ -350,7 +338,6 @@ func jxrReadICCTransform(ctx context.Context, profile []byte, info Info, maximum
 			return jxrICCTransform{}, err
 		}
 	}
-	rem := available
 	if !result.extended {
 		for col := range 3 {
 			precision := info.Components[col].Precision
@@ -364,8 +351,7 @@ func jxrReadICCTransform(ctx context.Context, profile []byte, info Info, maximum
 				}
 			}
 			if !shared {
-				used := result.curves[col].buildLUT(precision, rem)
-				rem -= used
+				result.curves[col].buildLUT(precision)
 			}
 		}
 	}
@@ -385,8 +371,7 @@ func jxrReadICCTransform(ctx context.Context, profile []byte, info Info, maximum
 	if !result.extended && !result.directOutput && result.yccPre == nil &&
 		info.Components[0].Format == SampleUnsigned && info.Components[0].Precision == 8 && !info.Components[0].Inverted &&
 		info.Components[1].Format == SampleUnsigned && info.Components[1].Precision == 8 && !info.Components[1].Inverted &&
-		info.Components[2].Format == SampleUnsigned && info.Components[2].Precision == 8 && !info.Components[2].Inverted &&
-		rem > jxrICCDisplayWork && jxrICCMatrixFast8Work <= rem-jxrICCDisplayWork {
+		info.Components[2].Format == SampleUnsigned && info.Components[2].Precision == 8 && !info.Components[2].Inverted {
 		result.fast8 = buildJXRICCMatrixFast8(&result)
 	}
 	return result, ctx.Err()
@@ -876,16 +861,16 @@ func jxrICCDeviceChannels(device string, info Info) int {
 }
 
 // jxrReadICCDirectory 校验标签边界与重叠，允许多个签名引用同一完整标签
-// 入参: ctx 已规范化Context, profile 已限定的ICC范围, maximum 工作额度
-// 返回: []jxrICCTag 按签名排序的目录, error 格式、资源或取消错误
-func jxrReadICCDirectory(ctx context.Context, profile []byte, maximum uint64) ([]jxrICCTag, error) {
+// 入参: ctx 已规范化Context, profile 已限定的ICC范围
+// 返回: []jxrICCTag 按签名排序的目录, error 格式、溢出或取消错误
+func jxrReadICCDirectory(ctx context.Context, profile []byte) ([]jxrICCTag, error) {
 	count := uint64(binary.BigEndian.Uint32(profile[128:]))
 	size := uint64(len(profile))
 	if count > (size-132)/12 {
 		return nil, fmt.Errorf("%w: ICC tag count", ErrInvalid)
 	}
-	if maximum < jxrICCDisplayWork || count > (maximum-jxrICCDisplayWork)/16 || count > uint64(^uint(0)>>1)/16 {
-		return nil, fmt.Errorf("%w: ICC tag directory storage", ErrLimit)
+	if count > uint64(^uint(0)>>1)/16 {
+		return nil, fmt.Errorf("%w: ICC tag directory storage overflow", ErrInvalid)
 	}
 	first := 132 + 12*count
 	tags := make([]jxrICCTag, int(count))
@@ -991,13 +976,13 @@ func jxrBasicRasterDisplay(info Info, peakNits float64) (jxrDisplayMapping, erro
 }
 
 // jxrManagedRasterDisplay 启用支持的ICC模型，缺少ICC时沿用基本显示策略
-// 入参: ctx 已规范化Context, info 原生元数据, maximum 色彩转换工作额度, peakNits 可选HDR峰值亮度, intent ICC渲染意图
-// 返回: jxrDisplayMapping 显示转换, error 颜色、格式、资源或取消错误
-func jxrManagedRasterDisplay(ctx context.Context, info Info, maximum uint64, peakNits float64, intent RenderingIntent) (jxrDisplayMapping, error) {
+// 入参: ctx 已规范化Context, info 原生元数据, peakNits 可选HDR峰值亮度, intent ICC渲染意图
+// 返回: jxrDisplayMapping 显示转换, error 颜色、格式或取消错误
+func jxrManagedRasterDisplay(ctx context.Context, info Info, peakNits float64, intent RenderingIntent) (jxrDisplayMapping, error) {
 	if len(info.ICCProfile) == 0 {
 		return jxrBasicRasterDisplay(info, peakNits)
 	}
-	icc, err := jxrReadICCTransform(ctx, info.ICCProfile, info, maximum, intent)
+	icc, err := jxrReadICCTransform(ctx, info.ICCProfile, info, intent)
 	return jxrDisplayMapping{icc: icc}, err
 }
 
@@ -1094,24 +1079,18 @@ func jxrICCFixed(data []byte) float64 {
 }
 
 // jxrReadICCLUTTarget 读取ICC整数查表模型，支持1或3输出通道、目标空间类别及XYZ输入矩阵
-// 入参: data 完整标签, channels 源设备通道数, outputs 输出通道数, target 输出目标空间类别, xyzInput 输入空间是否为XYZ, maximum 查表工作额度
-// 返回: *jxrICCLUT 已验证查表, error 格式、能力或额度错误
-func jxrReadICCLUTTarget(data []byte, channels, outputs int, target uint8, xyzInput bool, maximum uint64) (*jxrICCLUT, error) {
+// 入参: data 完整标签, channels 源设备通道数, outputs 输出通道数, target 输出目标空间类别, xyzInput 输入空间是否为XYZ
+// 返回: *jxrICCLUT 已验证查表, error 格式或能力错误
+func jxrReadICCLUTTarget(data []byte, channels, outputs int, target uint8, xyzInput bool) (*jxrICCLUT, error) {
 	if len(data) < 12 || binary.BigEndian.Uint32(data[4:]) != 0 || int(data[8]) != channels || int(data[9]) != outputs {
 		return nil, fmt.Errorf("%w: ICC lookup header or channels", ErrInvalid)
 	}
 	switch string(data[:4]) {
 	case "mAB ":
-		if maximum < jxrICCMultiLUTWork {
-			return nil, fmt.Errorf("%w: ICC multi-stage lookup storage", ErrLimit)
-		}
 		return jxrReadICCStages(data, channels, outputs, target)
 	case "mft1", "mft2":
 	default:
 		return nil, fmt.Errorf("%w: ICC lookup type", ErrUnsupported)
-	}
-	if maximum < jxrICCLUTWork {
-		return nil, fmt.Errorf("%w: ICC lookup storage", ErrLimit)
 	}
 	return jxrReadICCLegacyLUT(data, channels, outputs, target, xyzInput)
 }
@@ -1250,15 +1229,15 @@ func jxrICCLabInverse(value float64) float64 {
 }
 
 // jxrReadICCFloatTransformTarget 读取ICC多处理元素浮点管线，支持1或3输出通道及多种目标空间
-// 入参: ctx Context, data 完整mpet标签, channels 设备输入数, outputs 输出通道数, target 输出目标空间类别, maximum 工作额度
-// 返回: *jxrICCFloatTransform 已验证模型, error 结构、能力、资源或取消错误
-func jxrReadICCFloatTransformTarget(ctx context.Context, data []byte, channels, outputs int, target uint8, maximum uint64) (*jxrICCFloatTransform, error) {
+// 入参: ctx Context, data 完整mpet标签, channels 设备输入数, outputs 输出通道数, target 输出目标空间类别
+// 返回: *jxrICCFloatTransform 已验证模型, error 结构、能力或取消错误
+func jxrReadICCFloatTransformTarget(ctx context.Context, data []byte, channels, outputs int, target uint8) (*jxrICCFloatTransform, error) {
 	if len(data) < 16 || string(data[:4]) != "mpet" || binary.BigEndian.Uint32(data[4:]) != 0 ||
 		int(binary.BigEndian.Uint16(data[8:])) != channels || int(binary.BigEndian.Uint16(data[10:])) != outputs {
 		return nil, fmt.Errorf("%w: ICC floating-point transform header", ErrInvalid)
 	}
-	p := jxrParser{ctx: ctx, limit: maximum}
-	if err := p.reserve(jxrICCFloatWork); err != nil {
+	p := jxrParser{ctx: ctx}
+	if err := p.check(); err != nil {
 		return nil, err
 	}
 	count := uint64(binary.BigEndian.Uint32(data[12:]))
@@ -1287,8 +1266,8 @@ func jxrReadICCFloatTransformTarget(ctx context.Context, data []byte, channels, 
 	if width != outputs {
 		return nil, fmt.Errorf("%w: ICC floating-point output channels", ErrInvalid)
 	}
-	if err := p.reserve(count * 96); err != nil {
-		return nil, err
+	if count > uint64(^uint(0)>>1)/96 {
+		return nil, fmt.Errorf("%w: ICC floating-point stage storage overflow", ErrInvalid)
 	}
 	stages := make([]jxrICCFloatStage, len(positions))
 	width = channels
@@ -1308,24 +1287,20 @@ func jxrReadICCFloatTransformTarget(ctx context.Context, data []byte, channels, 
 		}
 		width = max(width, stages[index].outputs)
 	}
-	p.used -= count * 32
-	if err := p.reserve(uint64(width) * 16); err != nil {
-		return nil, err
-	}
 	return &jxrICCFloatTransform{stages: stages, maxWidth: width, outputs: outputs, target: target}, nil
 }
 
 // jxrReadICCPositions 读取位置表，按物理位置验证重叠后恢复逻辑顺序
-// 入参: p 工作预算, data 含位置表及数据的元素, begin 位置表起始字节, count 元素数
-// 返回: []jxrICCPosition 已验证范围, error 格式、资源或取消错误
+// 入参: p 取消状态, data 含位置表及数据的元素, begin 位置表起始字节, count 元素数
+// 返回: []jxrICCPosition 已验证范围, error 格式、溢出或取消错误
 func jxrReadICCPositions(p *jxrParser, data []byte, begin int, count uint64) ([]jxrICCPosition, error) {
 	if count == 0 || count > uint64(len(data)-begin)/8 {
 		return nil, fmt.Errorf("%w: ICC element position count", ErrInvalid)
 	}
 	if count > uint64(^uint(0)>>1)/32 {
-		return nil, fmt.Errorf("%w: ICC element position storage", ErrLimit)
+		return nil, fmt.Errorf("%w: ICC element position storage overflow", ErrInvalid)
 	}
-	if err := p.reserve(count * 32); err != nil {
+	if err := p.check(); err != nil {
 		return nil, err
 	}
 	positions := make([]jxrICCPosition, int(count))
@@ -1372,8 +1347,8 @@ func jxrReadICCPositions(p *jxrParser, data []byte, begin int, count uint64) ([]
 }
 
 // jxrReadICCFloatStage 校验一个已知浮点元素的字节范围及系数
-// 入参: p 工作预算, data 单个已定位元素
-// 返回: jxrICCFloatStage 已验证元素, error 格式、能力、资源或取消错误
+// 入参: p 取消状态, data 单个已定位元素
+// 返回: jxrICCFloatStage 已验证元素, error 格式、能力或取消错误
 func jxrReadICCFloatStage(p *jxrParser, data []byte) (jxrICCFloatStage, error) {
 	inputs := int(binary.BigEndian.Uint16(data[8:]))
 	stage := jxrICCFloatStage{kind: string(data[:4]), outputs: int(binary.BigEndian.Uint16(data[10:]))}
@@ -1403,9 +1378,6 @@ func jxrReadICCFloatStage(p *jxrParser, data []byte) (jxrICCFloatStage, error) {
 			return stage, fmt.Errorf("%w: ICC floating-point grid extent", ErrInvalid)
 		}
 		if err := jxrCheckICCFloat32(p, grid.data); err != nil {
-			return stage, err
-		}
-		if err := p.reserve(256); err != nil {
 			return stage, err
 		}
 		stage.grid = &grid
@@ -1443,15 +1415,11 @@ func jxrICCFloat32(data []byte) float64 {
 }
 
 // jxrReadICCSegmentedCurves 按曲线集的位置表读取各通道，复用共享曲线
-// 入参: p 工作预算, data 完整cvst元素, count 曲线数
-// 返回: []jxrICCSegmentedCurve 已验证曲线, error 格式、能力、资源或取消错误
+// 入参: p 取消状态, data 完整cvst元素, count 曲线数
+// 返回: []jxrICCSegmentedCurve 已验证曲线, error 格式、能力或取消错误
 func jxrReadICCSegmentedCurves(p *jxrParser, data []byte, count int) ([]jxrICCSegmentedCurve, error) {
 	positions, err := jxrReadICCPositions(p, data, 12, uint64(count))
 	if err != nil {
-		return nil, err
-	}
-	defer func() { p.used -= uint64(count) * 32 }()
-	if err := p.reserve(uint64(count) * 32); err != nil {
 		return nil, err
 	}
 	curves := make([]jxrICCSegmentedCurve, count)
@@ -1474,8 +1442,8 @@ func jxrReadICCSegmentedCurves(p *jxrParser, data []byte, count int) ([]jxrICCSe
 }
 
 // jxrReadICCSegmentedCurve 读取ICC浮点分段曲线的分段定义及隐含采样端点
-// 入参: p 工作预算, data 完整curf数据
-// 返回: jxrICCSegmentedCurve 已验证曲线, error 格式、能力、资源或取消错误
+// 入参: p 取消状态, data 完整curf数据
+// 返回: jxrICCSegmentedCurve 已验证曲线, error 格式、能力或取消错误
 func jxrReadICCSegmentedCurve(p *jxrParser, data []byte) (jxrICCSegmentedCurve, error) {
 	var curve jxrICCSegmentedCurve
 	if len(data) < 12 || string(data[:4]) != "curf" || binary.BigEndian.Uint32(data[4:]) != 0 || binary.BigEndian.Uint16(data[10:]) != 0 {
@@ -1487,9 +1455,6 @@ func jxrReadICCSegmentedCurve(p *jxrParser, data []byte) (jxrICCSegmentedCurve, 
 	}
 	header := 8 + 4*count
 	if err := jxrCheckICCFloat32(p, data[12:header]); err != nil {
-		return curve, err
-	}
-	if err := p.reserve(uint64(count) * 64); err != nil {
 		return curve, err
 	}
 	segments := make([]jxrICCFloatSegment, count)
@@ -2565,21 +2530,16 @@ func (mapping *jxrDisplayMapping) colorBytes(ctx context.Context, info Info, sam
 	return displayLinearByte(red), displayLinearByte(green), displayLinearByte(blue), nil
 }
 
-// buildLUT 在预算允许时为八位、十二位或十六位无符号输入预建一维精确浮点查找表，恒等曲线或预算不足时跳过
-// 入参: precision 无符号输入位深, available 当前剩余可用字节预算
-// 返回: uint64 实际占用的查找表字节数
-func (curve *jxrICCCurve) buildLUT(precision uint8, available uint64) uint64 {
+// buildLUT 为八位、十二位或十六位无符号输入预建一维精确浮点查找表，恒等曲线跳过
+// 入参: precision 无符号输入位深
+func (curve *jxrICCCurve) buildLUT(precision uint8) {
 	if precision != 8 && precision != 12 && precision != 16 {
-		return 0
+		return
 	}
 	if len(curve.table) == 0 && curve.function == 0 && curve.params[0] == 1 {
-		return 0
+		return
 	}
 	size := 1 << precision
-	need := uint64(size) * 8
-	if available <= jxrICCDisplayWork || need > available-jxrICCDisplayWork {
-		return 0
-	}
 	lut := make([]float64, size)
 	scale := float64(size - 1)
 	for index := range size {
@@ -2587,7 +2547,6 @@ func (curve *jxrICCCurve) buildLUT(precision uint8, available uint64) uint64 {
 	}
 	curve.lut = lut
 	curve.lutScale = scale
-	return need
 }
 
 // checkDomain 验证参数化曲线幂函数在实际输入区间中有定义

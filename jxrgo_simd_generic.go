@@ -467,3 +467,35 @@ func jxrLoadCMYKPlanar8(c0, m0, y0, k0 []uint16, dst []int32, rows, rowStride in
 func jxrLoadCMYKInterleaved8(src []uint16, dst []int32, rows, rowStride int, mask8 uint16, scale uint8, halfBiasScaled int32) bool {
 	return jxrLoadCMYKInterleaved8Scalar(src, dst, rows, rowStride, mask8, scale, halfBiasScaled)
 }
+
+// jxrPackUint16ToByteRow 在无SIMD回退平台将十六位切片低字节连续收缩写入八位字节切片
+// 入参: src 源十六位切片, dst 目标八位字节切片
+func jxrPackUint16ToByteRow(src []uint16, dst []byte) {
+	jxrPackUint16ToByteRowScalar(src, dst)
+}
+
+// jxrPackPlanar8ToRGBA8Row 在无SIMD回退平台将三或四平面十六位低字节交织打包为八位RGBA切片
+// 入参: r0, g0, b0 三个颜色平面切片, a0 可选透明度平面切片，为nil时填充255, dst 目标八位RGBA字节切片
+func jxrPackPlanar8ToRGBA8Row(r0, g0, b0, a0 []uint16, dst []byte) {
+	jxrPackPlanar8ToRGBA8RowScalar(r0, g0, b0, a0, dst)
+}
+
+// jxrScaleChroma2xBlocksInt32 在无SIMD回退平台按块位图对最多八个十六元素色度块原地执行二倍缩放
+// 入参: chunk 连续十六元素块切片, mask 低八位中置位对应需乘二缩放的块
+func jxrScaleChroma2xBlocksInt32(chunk []int32, mask uint8) {
+	jxrScaleChroma2xBlocksInt32Scalar(chunk, mask)
+}
+
+// jxrDequantHighChannel32 在无SIMD回退平台按物理块脏位图校验并原地反量化单通道三十二位高通块
+// 入参: values 单通道长度二百五十六的三十二位高通系数切片, mask 非零物理块位图, factor 量化步长, minV, maxV 允许上下界
+// 返回: bool 全部脏块均处于合法范围并完成反量化时为真
+func jxrDequantHighChannel32(values []int32, mask uint16, factor, minV, maxV int32) bool {
+	return jxrDequantHighChannel32Scalar(values, mask, factor, minV, maxV)
+}
+
+// jxrQuantHighChannel32Fast 在无SIMD回退平台执行高通块安全检查、原地量化并同步计算各物理块最大绝对值
+// 入参: values 单通道高通系数切片, blocks 有效块数, factor 量化步长, minQ, maxQ 量化上下界, longWord 是否使用三十二位范围, maxAbs 可选输出逐块最大绝对值
+// 返回: bool 全部输入处于安全范围并完成量化时为真
+func jxrQuantHighChannel32Fast(values []int32, blocks int, factor, minQ, maxQ int32, longWord bool, maxAbs *[16]int32) bool {
+	return jxrQuantHighChannel32FastScalar(values, blocks, factor, minQ, maxQ, longWord, maxAbs)
+}

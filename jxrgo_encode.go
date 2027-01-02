@@ -16,7 +16,6 @@ package jxrgo
 
 import (
 	"context"
-	"crypto/sha256"
 	"encoding/binary"
 	"errors"
 	"fmt"
@@ -27,15 +26,6 @@ import (
 	"math/bits"
 	"slices"
 )
-
-// jxrInputHeaderReserve 为编码头、临时布局、量化描述及验证状态预留固定容量
-const jxrInputHeaderReserve uint64 = 32768
-
-// errJXRInputHeaderMemory 预构造固定容量错误，预算不足时不再为格式化诊断分配堆存储
-var errJXRInputHeaderMemory = fmt.Errorf("%w: JPEG XR input header fixed memory", ErrLimit)
-
-// errJXREncodingPlanMemory 预构造原图扣减后的额度错误，资源拒绝路径不再临时分配诊断
-var errJXREncodingPlanMemory = fmt.Errorf("%w: encoding plan retained source memory", ErrLimit)
 
 // jxrNativeOutput 保存原生编码的文件类型、可选格式标识、容器元数据及完整码流输出参数
 type jxrNativeOutput struct {
@@ -53,29 +43,7 @@ type jxrNativeOutput struct {
 	stream        jxrStreamOutput
 }
 
-// jxrForwardPacket 保存首遍得到的包偏移、长度及内容校验摘要
-type jxrForwardPacket struct {
-	offset uint64
-	length uint64
-	digest [sha256.Size]byte
-}
-
-// jxrForwardPlan 保存有界非定位输出所需的包目录及固定头部身份，不驻留任何完整压缩包
-type jxrForwardPlan struct {
-	packets     []jxrForwardPacket
-	prefix      [sha256.Size]byte
-	prefixBytes uint64
-	total       uint64
-	ready       bool
-}
-
-// jxrCountingSeeker 仅计算现有逐包编码器的实际写入和回填位置，不保存压缩字节
-type jxrCountingSeeker struct {
-	position int64
-	length   int64
-}
-
-// jxrForwardWriter 为已规划索引的编码路径提供只允许查询当前位置的顺序输出
+// jxrForwardWriter 为无索引顺序码流提供只允许查询当前位置的顺序输出
 type jxrForwardWriter struct {
 	writer   io.Writer
 	position int64
@@ -109,16 +77,14 @@ func encodeContextCore(ctx context.Context, w io.Writer, m image.Image, opts *En
 	if w == nil || m == nil {
 		return fmt.Errorf("%w: nil output or image", ErrInvalid)
 	}
-	limits := DefaultLimits()
 	preserveYCbCr := false
 	if opts != nil {
 		if err := checkJXREncodeOptions(*opts); err != nil {
 			return err
 		}
-		limits = opts.Limits.normalized()
 		preserveYCbCr = opts.PreserveYCbCr
 	}
-	raster, err := standardImageRasterWithOptions(ctx, m, limits, preserveYCbCr)
+	raster, err := standardImageRasterWithOptions(ctx, m, preserveYCbCr)
 	if err != nil {
 		return err
 	}
@@ -126,20 +92,20 @@ func encodeContextCore(ctx context.Context, w io.Writer, m image.Image, opts *En
 }
 
 // standardImageRasterWithOptions 将标准图像读取为独立原生样本，preserveYCbCr为真时保留对齐YCbCr原生子采样分量
-// 入参: ctx Context, m 标准图像, limits 内部原生图像资源限制, preserveYCbCr 是否保留原生YCbCr子采样分量
-// 返回: *Raster 原点为零的原生图像, error 颜色、资源、能力或取消错误
-func standardImageRasterWithOptions(ctx context.Context, m image.Image, limits Limits, preserveYCbCr bool) (*Raster, error) {
+// 入参: ctx Context, m 标准图像, preserveYCbCr 是否保留原生YCbCr子采样分量
+// 返回: *Raster 原点为零的原生图像, error 颜色、能力或取消错误
+func standardImageRasterWithOptions(ctx context.Context, m image.Image, preserveYCbCr bool) (*Raster, error) {
 	bounds := m.Bounds()
 	width, height := bounds.Dx(), bounds.Dy()
 	if width <= 0 || height <= 0 {
 		return nil, fmt.Errorf("%w: standard image bounds", ErrInvalid)
 	}
-	if err := checkJXRDimensions(uint64(width), uint64(height), limits.MaxPixels); err != nil {
+	if err := checkJXRDimensions(uint64(width), uint64(height)); err != nil {
 		return nil, err
 	}
 	if preserveYCbCr {
 		if src, ok := m.(*image.YCbCr); ok {
-			return standardYCbCrNativeRaster(ctx, src, bounds, limits)
+			return standardYCbCrNativeRaster(ctx, src, bounds)
 		}
 	}
 	precision, count, space, alpha, premultiply := uint8(16), 4, ColorRGB, true, true
@@ -173,7 +139,7 @@ func standardImageRasterWithOptions(ctx context.Context, m image.Image, limits L
 	for index := range info.Components {
 		info.Components[index] = ComponentInfo{Format: SampleUnsigned, Precision: precision}
 	}
-	raster, err := newRasterContext(ctx, info, limits)
+	raster, err := newRasterContext(ctx, info)
 	if err != nil {
 		return nil, err
 	}
@@ -586,9 +552,9 @@ func copyStandardYCbCr(ctx context.Context, src *image.YCbCr, bounds image.Recta
 }
 
 // standardYCbCrNativeRaster 将边界对齐的4:4:4、4:2:2或4:2:0标准YCbCr图像直接保留为原生YCC分量存储
-// 入参: ctx Context, src 源YCbCr图像, bounds 有效矩形, limits 内部原生图像资源限制
-// 返回: *Raster 原点为零的原生YCC图像, error 格式、缓冲、资源或取消错误
-func standardYCbCrNativeRaster(ctx context.Context, src *image.YCbCr, bounds image.Rectangle, limits Limits) (*Raster, error) {
+// 入参: ctx Context, src 源YCbCr图像, bounds 有效矩形
+// 返回: *Raster 原点为零的原生YCC图像, error 格式、缓冲或取消错误
+func standardYCbCrNativeRaster(ctx context.Context, src *image.YCbCr, bounds image.Rectangle) (*Raster, error) {
 	width, height := bounds.Dx(), bounds.Dy()
 	var sx, sy uint8
 	switch src.SubsampleRatio {
@@ -616,7 +582,7 @@ func standardYCbCrNativeRaster(ctx context.Context, src *image.YCbCr, bounds ima
 			{Format: SampleUnsigned, Precision: 8, XStep: sx, YStep: sy},
 		},
 	}
-	raster, err := newRasterContext(ctx, info, limits)
+	raster, err := newRasterContext(ctx, info)
 	if err != nil {
 		return nil, err
 	}
@@ -701,38 +667,6 @@ func copyStandardPaletted(ctx context.Context, pix []byte, stride, offset0, widt
 		}
 	}
 	return ctx.Err()
-}
-
-// jxrContainerMetadataRetained 累加编码选项覆盖容器元数据及描述标签引入的常驻内存增量
-// 入参: retained 当前已计入的常驻内存, limit 总内存上限, base 原始图像信息, opts 编码选项
-// 返回: uint64 累加后的常驻内存, uint64 超限时的需求总量, bool 是否处于上限内
-func jxrContainerMetadataRetained(retained, limit uint64, base Info, opts *EncodeOptions) (uint64, uint64, bool) {
-	for _, pair := range [5][2][]byte{{opts.ICCProfile, base.ICCProfile}, {opts.EXIF, base.EXIF}, {opts.GPS, base.GPS}, {opts.XMP, base.XMP}, {opts.IPTC, base.IPTC}} {
-		if len(pair[0]) != 0 && uint64(cap(pair[0])) > uint64(cap(pair[1])) {
-			delta := uint64(cap(pair[0])) - uint64(cap(pair[1]))
-			if retained > limit || delta > limit-retained {
-				return retained, jxrSaturatedAdd(retained, delta), false
-			}
-			retained += delta
-		}
-	}
-	if opts.ColorEncoding != nil && base.ColorEncoding == nil {
-		if retained > limit || 4 > limit-retained {
-			return retained, jxrSaturatedAdd(retained, 4), false
-		}
-		retained += 4
-	}
-	if !jxrDescriptionEmpty(opts.Description) {
-		nextWork, prevWork := jxrDescriptionWork(opts.Description), jxrDescriptionWork(base.Description)
-		if nextWork > prevWork {
-			delta := nextWork - prevWork
-			if retained > limit || delta > limit-retained {
-				return retained, jxrSaturatedAdd(retained, delta), false
-			}
-			retained += delta
-		}
-	}
-	return retained, retained, true
 }
 
 // jxrWithContainerMetadata 合并编码选项覆盖的分辨率、色彩、EXIF、GPS、XMP、IPTC及描述标签，不修改原Info
@@ -843,13 +777,13 @@ func jxrInputTransform(info Info, color, transform uint8) (uint8, error) {
 }
 
 // newJXRInputStream 从原生图像及布局建立编码头部与包索引空间，未指定的内部颜色采用对应可逆格式
-// 入参: ctx 已规范化Context, raster 显示方向的原生图像, layout 编码布局, maxPixels 像素上限, maxMemory 新头部内存上限
-// 返回: jxrStream 独立头部与包索引空间, error 格式、布局、资源或取消错误
-func newJXRInputStream(ctx context.Context, raster *Raster, layout jxrStream, maxPixels, maxMemory uint64) (jxrStream, error) {
+// 入参: ctx 已规范化Context, raster 显示方向的原生图像, layout 编码布局
+// 返回: jxrStream 独立头部与包索引空间, error 格式、布局或取消错误
+func newJXRInputStream(ctx context.Context, raster *Raster, layout jxrStream) (jxrStream, error) {
 	if raster == nil {
 		return jxrStream{}, fmt.Errorf("%w: JPEG XR native input image", ErrInvalid)
 	}
-	source, err := newJXRInputHeader(ctx, raster.info, layout, maxPixels, maxMemory)
+	source, err := newJXRInputHeader(ctx, raster.info, layout)
 	if err != nil {
 		return jxrStream{}, err
 	}
@@ -872,16 +806,16 @@ func newJXRInputStream(ctx context.Context, raster *Raster, layout jxrStream, ma
 }
 
 // newJXRInputHeader 按已明确来源的完整元数据建立编码头，不触碰不存在于逐块源中的整图样本
-// 入参: ctx 已规范化Context, info 原生元数据, layout 编码布局, maxPixels 像素上限, maxMemory 新头部内存上限
-// 返回: jxrStream 独立头部及包目录, error 元数据、布局、资源或取消错误
-func newJXRInputHeader(ctx context.Context, info Info, layout jxrStream, maxPixels, maxMemory uint64) (jxrStream, error) {
-	return newJXRInputHeaderWithTiles(ctx, info, layout, image.Point{}, maxPixels, maxMemory)
+// 入参: ctx 已规范化Context, info 原生元数据, layout 编码布局
+// 返回: jxrStream 独立头部及包目录, error 元数据、布局或取消错误
+func newJXRInputHeader(ctx context.Context, info Info, layout jxrStream) (jxrStream, error) {
+	return newJXRInputHeaderWithTiles(ctx, info, layout, image.Point{})
 }
 
 // newJXRInputHeaderWithTiles 按原生元数据与可选分块尺寸一次建立编码头与包目录，消除二次建表
-// 入参: ctx 已规范化Context, info 原生元数据, layout 编码布局, tileSize 可选十六对齐分块尺寸, maxPixels 像素上限, maxMemory 新头部内存上限
-// 返回: jxrStream 独立头部及包目录, error 元数据、布局、资源或取消错误
-func newJXRInputHeaderWithTiles(ctx context.Context, info Info, layout jxrStream, tileSize image.Point, maxPixels, maxMemory uint64) (jxrStream, error) {
+// 入参: ctx 已规范化Context, info 原生元数据, layout 编码布局, tileSize 可选十六对齐分块尺寸
+// 返回: jxrStream 独立头部及包目录, error 元数据、布局或取消错误
+func newJXRInputHeaderWithTiles(ctx context.Context, info Info, layout jxrStream, tileSize image.Point) (jxrStream, error) {
 	if err := ctx.Err(); err != nil {
 		return jxrStream{}, err
 	}
@@ -894,9 +828,6 @@ func newJXRInputHeaderWithTiles(ctx context.Context, info Info, layout jxrStream
 	}
 	if info.Channels < 1 || len(info.Components) != components {
 		return jxrStream{}, fmt.Errorf("%w: JPEG XR native input components", ErrInvalid)
-	}
-	if maxMemory < jxrInputHeaderReserve {
-		return jxrStream{}, errJXRInputHeaderMemory
 	}
 	f, err := rasterPixelFormat(info)
 	if err != nil {
@@ -913,7 +844,7 @@ func newJXRInputHeaderWithTiles(ctx context.Context, info Info, layout jxrStream
 	if h.transform&4 != 0 {
 		h.width, h.height = h.height, h.width
 	}
-	if err := checkJXRDimensions(h.width, h.height, maxPixels); err != nil {
+	if err := checkJXRDimensions(h.width, h.height); err != nil {
 		return jxrStream{}, err
 	}
 	h.color, h.depth, h.alpha, h.premultiply = f.color, f.depth, f.alpha, f.premultiply
@@ -939,7 +870,7 @@ func newJXRInputHeaderWithTiles(ctx context.Context, info Info, layout jxrStream
 		extent := totalW / 16
 		if tileSize.X != 0 && h.left <= 63 && h.right <= 63 && totalW%16 == 0 && extent > 0 && extent <= jxrDimensionLimit/16 {
 			adjustCols := h.hardTiles && h.overlap == 2 && (internalColor == 1 || internalColor == 2)
-			h.columns, err = jxrTileColumnBoundaries(uint32(extent), uint32(tileSize.X/16), adjustCols, maxMemory)
+			h.columns, err = jxrTileColumnBoundaries(uint32(extent), uint32(tileSize.X/16), adjustCols)
 			if err != nil {
 				return jxrStream{}, err
 			}
@@ -954,7 +885,7 @@ func newJXRInputHeaderWithTiles(ctx context.Context, info Info, layout jxrStream
 		totalH := h.height + uint64(h.top) + uint64(h.bottom)
 		extent := totalH / 16
 		if tileSize.Y != 0 && h.top <= 63 && h.bottom <= 63 && totalH%16 == 0 && extent > 0 && extent <= jxrDimensionLimit/16 {
-			h.rows, err = jxrTileColumnBoundaries(uint32(extent), uint32(tileSize.Y/16), false, maxMemory)
+			h.rows, err = jxrTileColumnBoundaries(uint32(extent), uint32(tileSize.Y/16), false)
 			if err != nil {
 				return jxrStream{}, err
 			}
@@ -975,7 +906,7 @@ func newJXRInputHeaderWithTiles(ctx context.Context, info Info, layout jxrStream
 		}
 	}
 	h.short = h.short || short
-	if err := checkJXRHeader(h, maxPixels); err != nil {
+	if err := checkJXRHeader(h); err != nil {
 		return jxrStream{}, err
 	}
 	if s.primary.channels == 0 {
@@ -986,7 +917,6 @@ func newJXRInputHeaderWithTiles(ctx context.Context, info Info, layout jxrStream
 		alpha.color, alpha.channels, alpha.chromaX, alpha.chromaY = 0, 1, 0, 0
 		s.alpha = &alpha
 	}
-	quantMemory := uint64(0)
 	for _, p := range []*jxrPlane{&s.primary, s.alpha} {
 		if p == nil {
 			continue
@@ -1004,14 +934,6 @@ func newJXRInputHeaderWithTiles(ctx context.Context, info Info, layout jxrStream
 			} else if n == 2 {
 				uniform = p.hpUniform
 			}
-			amount := uint64(len(*target))
-			if uniform && *target == nil {
-				amount = uint64(p.channels)
-			}
-			if amount > maxMemory-quantMemory {
-				return jxrStream{}, fmt.Errorf("%w: JPEG XR input quantization memory", ErrLimit)
-			}
-			quantMemory += amount
 			if uniform && *target == nil {
 				*target = make([]uint8, p.channels)
 			} else {
@@ -1065,11 +987,6 @@ func newJXRInputHeaderWithTiles(ctx context.Context, info Info, layout jxrStream
 		}
 		alpha.color, alpha.channels, alpha.chromaX, alpha.chromaY = 0, 1, 0, 0
 		if layout.alpha == nil {
-			amount := uint64(min(1, len(alpha.dcQuant)) + min(1, len(alpha.lpQuant)) + min(1, len(alpha.hpQuant)))
-			if amount > maxMemory-quantMemory {
-				return jxrStream{}, &LimitError{Resource: "JPEG XR input alpha quantization memory", Limit: maxMemory, Required: jxrSaturatedAdd(quantMemory, amount)}
-			}
-			quantMemory += amount
 			alpha.dcQuant, alpha.lpQuant, alpha.hpQuant = cloneJXRQuant(alpha.dcQuant[:min(1, len(alpha.dcQuant))]), cloneJXRQuant(alpha.lpQuant[:min(1, len(alpha.lpQuant))]), cloneJXRQuant(alpha.hpQuant[:min(1, len(alpha.hpQuant))])
 		}
 		s.alpha = &alpha
@@ -1087,14 +1004,7 @@ func newJXRInputHeaderWithTiles(ctx context.Context, info Info, layout jxrStream
 		count *= uint64(4 - s.primary.bands)
 	}
 	if count > uint64(^uint(0)>>1)/8 {
-		return jxrStream{}, &LimitError{Resource: "JPEG XR input header packet count", Limit: uint64(^uint(0)>>1) / 8, Required: count}
-	}
-	if len(s.profiles) > 4096 {
-		return jxrStream{}, &LimitError{Resource: "JPEG XR input header profile count", Limit: 4096, Required: uint64(len(s.profiles))}
-	}
-	memory := jxrInputHeaderReserve + count*8 + uint64(len(h.columns)+len(h.rows)+len(s.profiles))*4
-	if memory > maxMemory || quantMemory > maxMemory-memory {
-		return jxrStream{}, &LimitError{Resource: "JPEG XR input header memory", Limit: maxMemory, Required: jxrSaturatedAdd(memory, quantMemory)}
+		return jxrStream{}, fmt.Errorf("%w: JPEG XR input header packet count", ErrInvalid)
 	}
 	if err := ctx.Err(); err != nil {
 		return jxrStream{}, err
@@ -1102,7 +1012,7 @@ func newJXRInputHeaderWithTiles(ctx context.Context, info Info, layout jxrStream
 	h.columns, h.rows = slices.Clone(h.columns), slices.Clone(h.rows)
 	s.profiles = slices.Clone(s.profiles)
 	s.packets, s.dataStart = make([]uint64, int(count)), 0
-	if err := checkJXRStreamOutput(&s, maxPixels); err != nil {
+	if err := checkJXRStreamOutput(&s); err != nil {
 		return jxrStream{}, err
 	}
 	if err := ctx.Err(); err != nil {
@@ -1111,9 +1021,9 @@ func newJXRInputHeaderWithTiles(ctx context.Context, info Info, layout jxrStream
 	return s, nil
 }
 
-// makeJXREncodingPlan 校验公开选项，在扣除原图后的剩余预算内生成内部编码参数，不修改调用方配置
+// makeJXREncodingPlan 校验公开选项并生成内部编码参数，不修改调用方配置
 // 入参: ctx Context, raster 原生图像, opts 编码选项
-// 返回: jxrStream 编码头部, jxrNativeOutput 输出参数, error 选项、资源或取消错误
+// 返回: jxrStream 编码头部, jxrNativeOutput 输出参数, error 选项或取消错误
 func makeJXREncodingPlan(ctx context.Context, raster *Raster, opts *EncodeOptions) (jxrStream, jxrNativeOutput, error) {
 	var o EncodeOptions
 	if opts != nil {
@@ -1122,28 +1032,26 @@ func makeJXREncodingPlan(ctx context.Context, raster *Raster, opts *EncodeOption
 	if err := checkJXREncodeOptions(o); err != nil {
 		return jxrStream{}, jxrNativeOutput{}, err
 	}
-	retained, err := jxrRasterWork(raster, o.Limits.normalized().MaxMemoryBytes)
-	if err != nil {
-		return jxrStream{}, jxrNativeOutput{}, err
+	if raster == nil || raster.Bounds().Empty() || len(raster.info.Components) == 0 || raster.native == nil && len(raster.planes) == 0 || raster.native != nil && len(raster.planes) != 0 {
+		return jxrStream{}, jxrNativeOutput{}, fmt.Errorf("%w: JPEG XR input raster storage", ErrInvalid)
 	}
-	return makeJXREncodingPlanRetained(ctx, raster, &o, retained)
+	return makeJXREncodingPlanChecked(ctx, raster, &o)
 }
 
-// makeJXREncodingPlanRetained 共用完整原图和有界分块源的布局规划，选项及常驻源容量由对应入口先行校验
-// 入参: ctx 已规范化Context, raster 原图或仅含完整元数据的内部视图, opts 已校验编码选项, retained 常驻源和元数据容量
-// 返回: jxrStream 编码头部, jxrNativeOutput 输出参数, error 选项、资源或取消错误
-func makeJXREncodingPlanRetained(ctx context.Context, raster *Raster, opts *EncodeOptions, retained uint64) (jxrStream, jxrNativeOutput, error) {
+// makeJXREncodingPlanChecked 共用完整原图和有界分块源的布局规划，选项由对应入口先行校验
+// 入参: ctx 已规范化Context, raster 原图或仅含完整元数据的内部视图, opts 已校验编码选项
+// 返回: jxrStream 编码头部, jxrNativeOutput 输出参数, error 选项或取消错误
+func makeJXREncodingPlanChecked(ctx context.Context, raster *Raster, opts *EncodeOptions) (jxrStream, jxrNativeOutput, error) {
 	var o EncodeOptions
 	alphaExplicitLossless := false
 	if opts != nil {
 		alphaExplicitLossless = opts.Alpha != nil && opts.Alpha.Quality == 100
 		o = jxrResolveEncodeOptions(*opts)
 	}
-	limits := o.Limits.normalized()
 	if o.Format == FormatUnknown {
 		o.Format = FormatJXR
 	}
-	output := jxrNativeOutput{format: o.Format, stream: jxrStreamOutput{exact: !o.Lossy, workers: normalizeJXRWorkers(o.Workers), maxPixels: limits.MaxPixels, maxBytes: o.MaxOutputBytes, maxMemory: limits.MaxMemoryBytes}}
+	output := jxrNativeOutput{format: o.Format, stream: jxrStreamOutput{exact: !o.Lossy, workers: normalizeJXRWorkers(o.Workers)}}
 	if o.Format == FormatJXR {
 		merged := jxrWithContainerMetadata(raster.info, &o)
 		if o.Resolution != nil {
@@ -1156,19 +1064,6 @@ func makeJXREncodingPlanRetained(ctx context.Context, raster *Raster, opts *Enco
 			output.colorHint = &hint
 		}
 		output.exif, output.gps, output.xmp, output.iptc, output.description = merged.EXIF, merged.GPS, merged.XMP, merged.IPTC, merged.Description
-		nextRetained, _, ok := jxrContainerMetadataRetained(retained, limits.MaxMemoryBytes, raster.info, &o)
-		if !ok {
-			return jxrStream{}, output, errJXREncodingPlanMemory
-		}
-		retained = nextRetained
-	}
-	output.stream.maxBytes = resolveJXRMaxOutputBytes(output.stream.maxBytes, limits)
-	if retained > limits.MaxMemoryBytes {
-		return jxrStream{}, output, errJXREncodingPlanMemory
-	}
-	available := limits.MaxMemoryBytes - retained
-	if available < jxrInputHeaderReserve {
-		return jxrStream{}, output, errJXREncodingPlanMemory
 	}
 	layout := jxrStream{header: jxrHeader{frequency: o.Layout == LayoutFrequency, overlap: uint8(o.Overlap), transform: uint8(o.Orientation), hardTiles: o.HardTiles, trim: o.Trim != 0}}
 	if o.Window != nil {
@@ -1231,11 +1126,11 @@ func makeJXREncodingPlanRetained(ctx context.Context, raster *Raster, opts *Enco
 		alpha.legacyHighpassPrediction = o.LegacyHighpassPrediction
 		layout.alpha = &alpha
 	}
-	s, err := newJXRInputHeaderWithTiles(ctx, raster.info, layout, o.TileSize, limits.MaxPixels, available)
+	s, err := newJXRInputHeaderWithTiles(ctx, raster.info, layout, o.TileSize)
 	if err != nil {
 		return layout, output, err
 	}
-	output.stream.tiles, output.stream.quantWork, err = planJXRQuantization(ctx, &s, o, available)
+	output.stream.tiles, err = planJXRQuantization(ctx, &s, o)
 	if err != nil {
 		return layout, output, err
 	}
@@ -1293,9 +1188,6 @@ func checkJXREncodeOptions(o EncodeOptions) error {
 		return fmt.Errorf("%w: encode chroma centering Y", ErrInvalid)
 	}
 	if len(o.Profiles) != 0 {
-		if len(o.Profiles) > 4096 {
-			return &LimitError{Resource: "encode profile declaration count", Limit: 4096, Required: uint64(len(o.Profiles))}
-		}
 		profiles := make([]jxrProfileLevel, len(o.Profiles))
 		for index, item := range o.Profiles {
 			profiles[index] = jxrProfileLevel{profile: item.Profile, level: item.Level}
@@ -1317,15 +1209,12 @@ func checkJXREncodeOptions(o EncodeOptions) error {
 }
 
 // jxrTileColumnBoundaries 构建分块列或行宏块边界，并在子采样二级重叠硬分块下同步调整尾列宽度
-// 入参: extent 轴向总宏块数, size 单块宏块尺寸, adjustChromaTail 是否执行子采样尾列调整, available 可用内存预算
-// 返回: []uint32 单调递增分块边界, error 分块数量或内存预算错误
-func jxrTileColumnBoundaries(extent, size uint32, adjustChromaTail bool, available uint64) ([]uint32, error) {
+// 入参: extent 轴向总宏块数, size 单块宏块尺寸, adjustChromaTail 是否执行子采样尾列调整
+// 返回: []uint32 单调递增分块边界, error 分块数量超过12位字段上限错误
+func jxrTileColumnBoundaries(extent, size uint32, adjustChromaTail bool) ([]uint32, error) {
 	count := (uint64(extent) + uint64(size) - 1) / uint64(size)
 	if count == 0 || count > 4096 {
-		return nil, &LimitError{Resource: "encode tile partition count", Limit: 4096, Required: count}
-	}
-	if count*4 > available {
-		return nil, &LimitError{Resource: "encode tile partition memory", Limit: available, Required: count * 4}
+		return nil, fmt.Errorf("%w: encode tile partition count", ErrInvalid)
 	}
 	boundary := make([]uint32, int(count)+1)
 	for n := uint64(1); n <= count; n++ {
@@ -1509,7 +1398,7 @@ func makeJXREncodePlane(ctx context.Context, raster *Raster, o PlaneOptions, alp
 	if alpha {
 		count, base = 1, raster.info.Channels
 	}
-	if count < 1 || count > rasterMaxComponents {
+	if count < 1 || count > jxrStreamMaxChannels {
 		return p, fmt.Errorf("%w: encode component count", ErrInvalid)
 	}
 	first := raster.info.Components[base]
@@ -1668,104 +1557,15 @@ func makeJXREncodePlane(ctx context.Context, raster *Raster, o PlaneOptions, alp
 	return p, nil
 }
 
-// jxrQuantizationWork 计算公开量化配置持有的数组容量，不把裁短切片视为释放底层数据
-// 入参: ctx Context, q 可选量化配置, maximum 活动容量上限
-// 返回: uint64 配置存储容量, error 资源或取消错误
-func jxrQuantizationWork(ctx context.Context, q *Quantization, maximum uint64) (uint64, error) {
-	if err := ctx.Err(); err != nil {
-		return 0, err
-	}
-	if q == nil {
-		return 0, nil
-	}
-	if uint64(cap(q.Tiles)) > maximum/128 {
-		return 0, fmt.Errorf("%w: quantization tile metadata", ErrLimit)
-	}
-	work, ok := jxrWorkTotal(maximum, 96, uint64(cap(q.DC)), uint64(cap(q.Lowpass)), uint64(cap(q.Highpass)), uint64(cap(q.Tiles))*128)
-	if !ok {
-		return 0, fmt.Errorf("%w: retained quantization parameters", ErrLimit)
-	}
-	for _, tile := range q.Tiles[:cap(q.Tiles)] {
-		if err := ctx.Err(); err != nil {
-			return 0, err
-		}
-		work, ok = jxrWorkTotal(maximum, work, uint64(cap(tile.DC)), uint64(cap(tile.LowpassIndex)), uint64(cap(tile.HighpassIndex)))
-		if !ok {
-			return 0, fmt.Errorf("%w: retained quantization indices", ErrLimit)
-		}
-		for _, groups := range [][][]uint8{tile.Lowpass, tile.Highpass} {
-			if uint64(cap(groups)) > (maximum-work)/24 {
-				return 0, fmt.Errorf("%w: quantization collection metadata", ErrLimit)
-			}
-			work += uint64(cap(groups)) * 24
-			for _, values := range groups[:cap(groups)] {
-				if uint64(cap(values)) > maximum-work {
-					return 0, fmt.Errorf("%w: retained quantization collection", ErrLimit)
-				}
-				work += uint64(cap(values))
-			}
-		}
-	}
-	return work, nil
-}
-
 // snapshotJXRQuantization 按实际长度复制公开配置，可为继承透明度只保留每组首分量
-// 入参: ctx Context, q 原始配置, maximum 副本额度, first 是否提取首分量
-// 返回: *Quantization 独占配置, uint64 副本存储容量, error 资源或取消错误
-func snapshotJXRQuantization(ctx context.Context, q *Quantization, maximum uint64, first bool) (*Quantization, uint64, error) {
+// 入参: ctx Context, q 原始配置, first 是否提取首分量
+// 返回: *Quantization 独占配置, error 取消或溢出错误
+func snapshotJXRQuantization(ctx context.Context, q *Quantization, first bool) (*Quantization, error) {
 	if err := ctx.Err(); err != nil {
-		return nil, 0, err
+		return nil, err
 	}
 	if q == nil {
-		return nil, 0, ctx.Err()
-	}
-	work := uint64(96)
-	if uint64(len(q.Tiles)) > maximum/128 || uint64(len(q.Tiles)) > uint64(^uint(0)>>1)/128 {
-		return nil, 0, fmt.Errorf("%w: quantization snapshot tile count", ErrLimit)
-	}
-	work += uint64(len(q.Tiles)) * 128
-	for _, values := range [][]uint8{q.DC, q.Lowpass, q.Highpass} {
-		count := len(values)
-		if first {
-			count = min(count, 1)
-		}
-		if work > maximum || uint64(count) > maximum-work {
-			return nil, 0, fmt.Errorf("%w: quantization snapshot vectors", ErrLimit)
-		}
-		work += uint64(count)
-	}
-	for _, tile := range q.Tiles {
-		if err := ctx.Err(); err != nil {
-			return nil, 0, err
-		}
-		count := len(tile.DC)
-		if first {
-			count = min(count, 1)
-		}
-		var ok bool
-		work, ok = jxrWorkTotal(maximum, work, uint64(count), uint64(len(tile.LowpassIndex)), uint64(len(tile.HighpassIndex)))
-		if !ok {
-			return nil, 0, fmt.Errorf("%w: quantization snapshot indices", ErrLimit)
-		}
-		for _, groups := range [][][]uint8{tile.Lowpass, tile.Highpass} {
-			if uint64(len(groups)) > (maximum-work)/24 || uint64(len(groups)) > uint64(^uint(0)>>1)/24 {
-				return nil, 0, fmt.Errorf("%w: quantization snapshot collections", ErrLimit)
-			}
-			work += uint64(len(groups)) * 24
-			for _, values := range groups {
-				count := len(values)
-				if first {
-					count = min(count, 1)
-				}
-				if uint64(count) > maximum-work {
-					return nil, 0, fmt.Errorf("%w: quantization snapshot values", ErrLimit)
-				}
-				work += uint64(count)
-			}
-		}
-	}
-	if err := ctx.Err(); err != nil {
-		return nil, 0, err
+		return nil, ctx.Err()
 	}
 	result := &Quantization{}
 	if q.Tiles != nil {
@@ -1787,7 +1587,7 @@ func snapshotJXRQuantization(ctx context.Context, q *Quantization, maximum uint6
 	}
 	for index, tile := range q.Tiles {
 		if err := ctx.Err(); err != nil {
-			return nil, 0, err
+			return nil, err
 		}
 		target := &result.Tiles[index]
 		*target = tile
@@ -1799,11 +1599,11 @@ func snapshotJXRQuantization(ctx context.Context, q *Quantization, maximum uint6
 		var err error
 		target.LowpassIndex, err = copyJXRQuantIndex(ctx, tile.LowpassIndex)
 		if err != nil {
-			return nil, 0, err
+			return nil, err
 		}
 		target.HighpassIndex, err = copyJXRQuantIndex(ctx, tile.HighpassIndex)
 		if err != nil {
-			return nil, 0, err
+			return nil, err
 		}
 		for band, groups := range [][][]uint8{tile.Lowpass, tile.Highpass} {
 			var copy [][]uint8
@@ -1823,13 +1623,13 @@ func snapshotJXRQuantization(ctx context.Context, q *Quantization, maximum uint6
 			}
 		}
 	}
-	return result, work, ctx.Err()
+	return result, ctx.Err()
 }
 
 // planJXRQuantization 按最终分块网格统一预检并复制双平面量化，默认透明度继承主平面首分量
-// 入参: ctx Context, source 已校验最终网格, options 公开选项, maximum 包含布局和设置的额度
-// 返回: []jxrTileSetting 独占设置, uint64 仍活动的公开配置容量, error 参数、资源或取消错误
-func planJXRQuantization(ctx context.Context, source *jxrStream, options EncodeOptions, maximum uint64) ([]jxrTileSetting, uint64, error) {
+// 入参: ctx Context, source 已校验最终网格, options 公开选项
+// 返回: []jxrTileSetting 独占设置, error 参数或取消错误
+func planJXRQuantization(ctx context.Context, source *jxrStream, options EncodeOptions) ([]jxrTileSetting, error) {
 	configuration := [2]*Quantization{options.Quantization, nil}
 	if source.alpha != nil {
 		configuration[1] = options.Quantization
@@ -1846,29 +1646,16 @@ func planJXRQuantization(ctx context.Context, source *jxrStream, options EncodeO
 		if source.alpha != nil {
 			quant[1] = newJXRTileQuant(source.alpha)
 		}
-		return []jxrTileSetting{{quant: quant, trim: options.Trim}}, 0, nil
+		return []jxrTileSetting{{quant: quant, trim: options.Trim}}, nil
 	}
 	count := (len(source.header.columns) - 1) * (len(source.header.rows) - 1)
-	if uint64(count) > uint64(^uint(0)>>1)/jxrTileSettingBytes || uint64(count) > maximum/jxrTileSettingBytes {
-		return nil, 0, fmt.Errorf("%w: adaptive quantization tile storage", ErrLimit)
-	}
-	retained := uint64(0)
 	for index, q := range configuration {
 		if q == nil || len(q.Tiles) == 0 || index == 1 && q == configuration[0] {
 			continue
 		}
 		if len(q.Tiles) != count {
-			return nil, 0, fmt.Errorf("%w: adaptive quantization tile count", ErrInvalid)
+			return nil, fmt.Errorf("%w: adaptive quantization tile count", ErrInvalid)
 		}
-		amount, err := jxrQuantizationWork(ctx, q, maximum-retained)
-		if err != nil {
-			return nil, 0, err
-		}
-		retained += amount
-	}
-	memory, ok := jxrWorkTotal(maximum, retained, source.headerWork(), jxrInputHeaderReserve, uint64(count)*jxrTileSettingBytes)
-	if !ok {
-		return nil, 0, fmt.Errorf("%w: adaptive quantization planning memory", ErrLimit)
 	}
 	var flags [2]uint8
 	columns := len(source.header.columns) - 1
@@ -1887,14 +1674,10 @@ func planJXRQuantization(ctx context.Context, source *jxrStream, options EncodeO
 			if index == 1 && options.Alpha == nil {
 				channels = source.primary.channels
 			}
-			work, fields, err := checkJXRQuantTile(ctx, values, plane, channels, macros)
+			fields, err := checkJXRQuantTile(ctx, values, plane, channels, macros)
 			if err != nil {
-				return nil, 0, err
+				return nil, err
 			}
-			if work > maximum-memory {
-				return nil, 0, fmt.Errorf("%w: adaptive quantization collections", ErrLimit)
-			}
-			memory += work
 			flags[index] |= fields
 		}
 	}
@@ -1919,37 +1702,37 @@ func planJXRQuantization(ctx context.Context, source *jxrStream, options EncodeO
 			}
 			value, err := copyJXRQuantTile(ctx, values, plane, q != nil && len(q.Tiles) != 0)
 			if err != nil {
-				return nil, 0, err
+				return nil, err
 			}
 			if err := checkJXRTileQuant(plane, &value); err != nil {
-				return nil, 0, err
+				return nil, err
 			}
 			result[tile].quant[index] = value
 		}
 	}
-	return result, retained, ctx.Err()
+	return result, ctx.Err()
 }
 
-// checkJXRQuantTile 校验单块集合、复用及核心索引，并计算精确容量的私有参数存储
+// checkJXRQuantTile 校验单块集合、复用及核心索引并返回改写的频带标志
 // 入参: ctx Context, values 公开分块参数, plane 目标平面, channels 来源向量允许的分量数, macros 核心宏块数
-// 返回: uint64 私有参数容量, uint8 改写的频带标志, error 参数或取消错误
-func checkJXRQuantTile(ctx context.Context, values TileQuantization, plane *jxrPlane, channels int, macros uint64) (uint64, uint8, error) {
+// 返回: uint8 改写的频带标志, error 参数或取消错误
+func checkJXRQuantTile(ctx context.Context, values TileQuantization, plane *jxrPlane, channels int, macros uint64) (uint8, error) {
 	if err := ctx.Err(); err != nil {
-		return 0, 0, err
+		return 0, err
 	}
 	if len(values.Lowpass) > 16 || len(values.Highpass) > 16 || values.UseDC && len(values.Lowpass) != 0 || values.UseLowpass && (len(values.Highpass) != 0 || len(values.HighpassIndex) != 0) {
-		return 0, 0, fmt.Errorf("%w: adaptive quantization collection or reuse", ErrInvalid)
+		return 0, fmt.Errorf("%w: adaptive quantization collection or reuse", ErrInvalid)
 	}
 	if plane.bands == 3 && (len(values.Lowpass) != 0 || len(values.LowpassIndex) != 0 || values.UseDC) || plane.bands >= 2 && (len(values.Highpass) != 0 || len(values.HighpassIndex) != 0 || values.UseLowpass) {
-		return 0, 0, fmt.Errorf("%w: adaptive quantization omitted band", ErrInvalid)
+		return 0, fmt.Errorf("%w: adaptive quantization omitted band", ErrInvalid)
 	}
 	if n := len(values.DC); n != 0 && n != 1 && n != channels {
-		return 0, 0, fmt.Errorf("%w: adaptive DC component count", ErrInvalid)
+		return 0, fmt.Errorf("%w: adaptive DC component count", ErrInvalid)
 	}
 	for _, groups := range [][][]uint8{values.Lowpass, values.Highpass} {
 		for _, vector := range groups {
 			if len(vector) != 0 && len(vector) != 1 && len(vector) != channels {
-				return 0, 0, fmt.Errorf("%w: adaptive collection component count", ErrInvalid)
+				return 0, fmt.Errorf("%w: adaptive collection component count", ErrInvalid)
 			}
 		}
 	}
@@ -1959,7 +1742,7 @@ func checkJXRQuantTile(ctx context.Context, values TileQuantization, plane *jxrP
 	}
 	for band, indices := range [][]uint8{values.LowpassIndex, values.HighpassIndex} {
 		if len(indices) != 0 && uint64(len(indices)) != macros {
-			return 0, 0, fmt.Errorf("%w: adaptive macroblock index count", ErrInvalid)
+			return 0, fmt.Errorf("%w: adaptive macroblock index count", ErrInvalid)
 		}
 		count := lp
 		if band == 1 {
@@ -1968,11 +1751,11 @@ func checkJXRQuantTile(ctx context.Context, values TileQuantization, plane *jxrP
 		for index, value := range indices {
 			if index&1023 == 0 {
 				if err := ctx.Err(); err != nil {
-					return 0, 0, err
+					return 0, err
 				}
 			}
 			if int(value) >= count {
-				return 0, 0, fmt.Errorf("%w: adaptive macroblock index", ErrInvalid)
+				return 0, fmt.Errorf("%w: adaptive macroblock index", ErrInvalid)
 			}
 		}
 	}
@@ -1986,8 +1769,7 @@ func checkJXRQuantTile(ctx context.Context, values TileQuantization, plane *jxrP
 	if len(values.Highpass) != 0 || len(values.HighpassIndex) != 0 || values.UseLowpass {
 		flags |= 4
 	}
-	work := uint64(plane.channels) + uint64(lp+hp)*uint64(24+plane.channels) + uint64(len(values.LowpassIndex)) + uint64(len(values.HighpassIndex))
-	return work, flags, nil
+	return flags, nil
 }
 
 // copyJXRQuantTile 在已完成容量预检后复制单块参数，宏块索引只属于核心而不包含软重叠邻域
@@ -2054,7 +1836,7 @@ func expandJXRQuantVector(values, fallback []uint8, channels int) []uint8 {
 	return result
 }
 
-// copyJXRQuantIndex 分段复制已预留额度的宏块索引，避免大表复制长时间忽略取消
+// copyJXRQuantIndex 分段复制宏块量化索引，避免大表复制长时间忽略取消
 // 入参: ctx Context, source 来源索引
 // 返回: []uint8 精确容量副本, error 取消错误
 func copyJXRQuantIndex(ctx context.Context, source []uint8) ([]uint8, error) {
@@ -2129,16 +1911,16 @@ func checkJXRQuantizationGeometry(ctx context.Context, info Info, options Encode
 		return fmt.Errorf("%w: adaptive tile macroblock geometry", ErrInvalid)
 	}
 	if width > math.MaxUint32 || height > math.MaxUint32 || sx > math.MaxUint32 || sy > math.MaxUint32 {
-		return fmt.Errorf("%w: adaptive tile partition geometry", ErrLimit)
+		return fmt.Errorf("%w: adaptive tile partition geometry", ErrInvalid)
 	}
 	adjustCols := options.HardTiles && options.Overlap == OverlapTwo && (internalColor == 1 || internalColor == 2)
-	colEdges, err := jxrTileColumnBoundaries(uint32(width), uint32(sx), adjustCols, ^uint64(0))
+	colEdges, err := jxrTileColumnBoundaries(uint32(width), uint32(sx), adjustCols)
 	if err != nil {
-		return fmt.Errorf("%w: adaptive tile partition geometry", ErrLimit)
+		return fmt.Errorf("%w: adaptive tile partition geometry", ErrInvalid)
 	}
-	rowEdges, err := jxrTileColumnBoundaries(uint32(height), uint32(sy), false, ^uint64(0))
+	rowEdges, err := jxrTileColumnBoundaries(uint32(height), uint32(sy), false)
 	if err != nil {
-		return fmt.Errorf("%w: adaptive tile partition geometry", ErrLimit)
+		return fmt.Errorf("%w: adaptive tile partition geometry", ErrInvalid)
 	}
 	columns, rows := uint64(len(colEdges)-1), uint64(len(rowEdges)-1)
 	for _, q := range configuration {
@@ -2161,7 +1943,7 @@ func checkJXRQuantizationGeometry(ctx context.Context, info Info, options Encode
 					channels = 1
 				}
 			}
-			if _, _, err := checkJXRQuantTile(ctx, q.Tiles[tile], &plane, channels, w*h); err != nil {
+			if _, err := checkJXRQuantTile(ctx, q.Tiles[tile], &plane, channels, w*h); err != nil {
 				return err
 			}
 		}
@@ -2170,108 +1952,72 @@ func checkJXRQuantizationGeometry(ctx context.Context, info Info, options Encode
 }
 
 // encodeJXRNative 完成原生图像的头部、变换、分块编码及文件封装并返回独占字节切片，单次精确拼接消除多余整包拷贝
-// 入参: ctx 已规范化Context, raster 原生图像, layout 编码布局, options 输出参数，内存上限包含原图存储
-// 返回: []byte 完整文件或独立码流, error 格式、精度、资源或取消错误
+// 入参: ctx 已规范化Context, raster 原生图像, layout 编码布局, options 输出参数
+// 返回: []byte 完整文件或独立码流, error 格式、精度或取消错误
 func encodeJXRNative(ctx context.Context, raster *Raster, layout jxrStream, options jxrNativeOutput) ([]byte, error) {
 	return encodeJXRNativeCore(ctx, nil, raster, layout, options)
 }
 
 // encodeJXRNativeTo 流式拼装并写出原生单图容器或独立码流，全过程零整包拷贝并在全部编码与元数据校验通过后才写入输出流
-// 入参: ctx 已规范化Context, w 目标输出流, raster 原生图像, layout 编码布局, options 输出参数，内存上限包含原图存储
-// 返回: error 格式、精度、资源、取消或写入错误
+// 入参: ctx 已规范化Context, w 目标输出流, raster 原生图像, layout 编码布局, options 输出参数
+// 返回: error 格式、精度、取消或写入错误
 func encodeJXRNativeTo(ctx context.Context, w io.Writer, raster *Raster, layout jxrStream, options jxrNativeOutput) error {
 	_, err := encodeJXRNativeCore(ctx, w, raster, layout, options)
 	return err
 }
 
-// encodeJXRNativePackets 校验原生编码预算并产出未合并的频带包集合与码流头，供流式容器拼装与独立透明度共用
-// 入参: ctx 已规范化Context, raster 原生图像, layout 编码布局, options 输出参数，内存上限包含原图存储
-// 返回: *jxrEncodedStream 未合并频带包集合, []byte 码流头字节, [16]byte 像素格式GUID, jxrPixelFormat 像素格式, uint64 剩余预算, error 格式、精度、资源或取消错误
-func encodeJXRNativePackets(ctx context.Context, raster *Raster, layout jxrStream, options jxrNativeOutput) (*jxrEncodedStream, []byte, [16]byte, jxrPixelFormat, uint64, error) {
+// encodeJXRNativePackets 产出未合并的频带包集合与码流头，供流式容器拼装与独立透明度共用
+// 入参: ctx 已规范化Context, raster 原生图像, layout 编码布局, options 输出参数
+// 返回: *jxrEncodedStream 未合并频带包集合, []byte 码流头字节, [16]byte 像素格式GUID, jxrPixelFormat 像素格式, error 格式、精度或取消错误
+func encodeJXRNativePackets(ctx context.Context, raster *Raster, layout jxrStream, options jxrNativeOutput) (*jxrEncodedStream, []byte, [16]byte, jxrPixelFormat, error) {
 	if err := ctx.Err(); err != nil {
-		return nil, nil, [16]byte{}, jxrPixelFormat{}, 0, err
+		return nil, nil, [16]byte{}, jxrPixelFormat{}, err
 	}
-	if options.format != FormatJXR && options.format != FormatCodestream || options.stream.budget != nil {
-		return nil, nil, [16]byte{}, jxrPixelFormat{}, 0, fmt.Errorf("%w: JPEG XR native output format or budget", ErrInvalid)
+	if options.format != FormatJXR && options.format != FormatCodestream {
+		return nil, nil, [16]byte{}, jxrPixelFormat{}, fmt.Errorf("%w: JPEG XR native output format", ErrInvalid)
 	}
-	rasterWork, err := jxrRasterWork(raster, options.stream.maxMemory)
-	if err != nil {
-		return nil, nil, [16]byte{}, jxrPixelFormat{}, 0, err
-	}
-	if options.stream.maxBytes == 0 {
-		return nil, nil, [16]byte{}, jxrPixelFormat{}, 0, &LimitError{Resource: "JPEG XR native output bytes", Limit: 0, Required: 1}
-	}
-	if rasterWork >= options.stream.maxMemory {
-		return nil, nil, [16]byte{}, jxrPixelFormat{}, 0, &LimitError{Resource: "JPEG XR native output memory", Limit: options.stream.maxMemory, Required: jxrSaturatedAdd(rasterWork, 1)}
+	if raster == nil || raster.Bounds().Empty() || len(raster.info.Components) == 0 || raster.native == nil && len(raster.planes) == 0 || raster.native != nil && len(raster.planes) != 0 {
+		return nil, nil, [16]byte{}, jxrPixelFormat{}, fmt.Errorf("%w: JPEG XR input raster storage", ErrInvalid)
 	}
 	var identifier [16]byte
 	var pixelFormat jxrPixelFormat
+	var err error
 	if options.format == FormatJXR {
 		identifier, pixelFormat, err = jxrRasterIdentifier(raster.info, options.pixelFormat)
 		if err != nil {
-			return nil, nil, [16]byte{}, jxrPixelFormat{}, 0, err
+			return nil, nil, [16]byte{}, jxrPixelFormat{}, err
 		}
 	} else if options.pixelFormat != ([16]byte{}) {
-		return nil, nil, [16]byte{}, jxrPixelFormat{}, 0, fmt.Errorf("%w: JPEG XR identifier in bare codestream", ErrInvalid)
+		return nil, nil, [16]byte{}, jxrPixelFormat{}, fmt.Errorf("%w: JPEG XR identifier in bare codestream", ErrInvalid)
 	}
-	available := options.stream.maxMemory - rasterWork
-	s, err := newJXRInputStream(ctx, raster, layout, options.stream.maxPixels, available)
+	s, err := newJXRInputStream(ctx, raster, layout)
 	if err != nil {
-		return nil, nil, [16]byte{}, jxrPixelFormat{}, 0, jxrPlanLimitError(err, options.stream.maxMemory, rasterWork)
+		return nil, nil, [16]byte{}, jxrPixelFormat{}, err
 	}
-	if options.format == FormatJXR {
-		validation := uint64(32768) + uint64(len(s.packets))*8 + uint64(len(s.header.columns)+len(s.header.rows)+len(s.profiles))*4
-		if validation >= available {
-			return nil, nil, [16]byte{}, jxrPixelFormat{}, 0, &LimitError{Resource: "JPEG XR file validation memory", Limit: available, Required: jxrSaturatedAdd(validation, 1)}
-		}
-		available -= validation
-	}
-	coeff, err := forwardJXRNative(ctx, raster, &s, &options.stream, available)
+	coeff, err := forwardJXRNative(ctx, raster, &s, &options.stream)
 	if err != nil {
-		return nil, nil, [16]byte{}, jxrPixelFormat{}, 0, err
+		return nil, nil, [16]byte{}, jxrPixelFormat{}, err
 	}
-	settingsWork, err := options.stream.tileWork(ctx, available)
-	if err != nil {
-		coeff.release()
-		return nil, nil, [16]byte{}, jxrPixelFormat{}, 0, err
-	}
-	work, ok := jxrWorkTotal(available, coeff.outputWork(&s), uint64(len(s.packets))*8, settingsWork)
-	if !ok || work >= available {
-		required := jxrSaturatedAdd(coeff.outputWork(&s), jxrSaturatedAdd(uint64(len(s.packets))*8, jxrSaturatedAdd(settingsWork, 1)))
-		coeff.release()
-		return nil, nil, [16]byte{}, jxrPixelFormat{}, 0, &LimitError{Resource: "JPEG XR native stream working memory", Limit: available, Required: required}
-	}
-	budget := jxrWriteBudget{limit: available - work}
-	options.stream.maxMemory, options.stream.budget = available, &budget
+	options.stream.mutableCoeff = true
 	encoded, err := coeff.encodeStreamPackets(ctx, &s, options.stream)
 	coeff.release()
 	if err != nil {
-		return nil, nil, [16]byte{}, jxrPixelFormat{}, 0, err
+		return nil, nil, [16]byte{}, jxrPixelFormat{}, err
 	}
-	hdr := newJXRBitWriter(ctx, options.stream.maxBytes, budget.limit)
-	hdr.budget = &budget
+	hdr := newJXRBitWriter(ctx)
 	writeJXRStreamHeaderChecked(&hdr, &encoded.stream, false)
 	if hdr.err != nil {
 		encoded.close()
-		return nil, nil, [16]byte{}, jxrPixelFormat{}, 0, hdr.err
+		return nil, nil, [16]byte{}, jxrPixelFormat{}, hdr.err
 	}
-	streamLen := uint64(len(hdr.data))
-	if encoded.payloadBytes > options.stream.maxBytes || streamLen > options.stream.maxBytes-encoded.payloadBytes {
-		encoded.close()
-		return nil, nil, [16]byte{}, jxrPixelFormat{}, 0, &LimitError{Resource: "max output bytes", Limit: options.stream.maxBytes, Required: jxrSaturatedAdd(streamLen, encoded.payloadBytes), Detail: "JPEG XR complete stream byte budget"}
-	}
-	remBudget := uint64(0)
-	if budget.limit > budget.used {
-		remBudget = budget.limit - budget.used
-	}
-	return encoded, hdr.data, identifier, pixelFormat, remBudget, nil
+	return encoded, hdr.data, identifier, pixelFormat, nil
 }
 
 // encodeJXRNativeCore 共用单图流式写出与单次精确切片返回，消除码流与容器封装间的多次整包拷贝
 // 入参: ctx 已规范化Context, w 非空时流式直写否则返回切片, raster 原生图像, layout 编码布局, options 输出参数
-// 返回: []byte w为空时的独占结果切片, error 格式、精度、资源、取消或写入错误
+// 返回: []byte w为空时的独占结果切片, error 格式、精度、取消或写入错误
 func encodeJXRNativeCore(ctx context.Context, w io.Writer, raster *Raster, layout jxrStream, options jxrNativeOutput) ([]byte, error) {
-	encoded, streamHdr, identifier, pixelFormat, remBudget, err := encodeJXRNativePackets(ctx, raster, layout, options)
+	encoded, streamHdr, identifier, pixelFormat, err := encodeJXRNativePackets(ctx, raster, layout, options)
 	if err != nil {
 		return nil, err
 	}
@@ -2287,8 +2033,8 @@ func encodeJXRNativeCore(ctx context.Context, w io.Writer, raster *Raster, layou
 			}
 			return nil, encoded.writePayloadTo(ctx, w)
 		}
-		if imageSize > remBudget || imageSize > uint64(^uint(0)>>1) {
-			return nil, &LimitError{Resource: "max memory bytes", Limit: remBudget, Required: imageSize, Detail: "JPEG XR codestream output slice"}
+		if imageSize > uint64(^uint(0)>>1) {
+			return nil, fmt.Errorf("%w: JPEG XR codestream output slice", ErrInvalid)
 		}
 		out := make([]byte, 0, int(imageSize))
 		out = append(out, streamHdr...)
@@ -2314,21 +2060,11 @@ func encodeJXRNativeCore(ctx context.Context, w io.Writer, raster *Raster, layou
 	meta.EXIF, meta.GPS, meta.XMP, meta.IPTC, meta.Description = options.exif, options.gps, options.xmp, options.iptc, options.description
 	c := jxrContainer{width: encoded.stream.header.width, height: encoded.stream.header.height, transform: uint32(encoded.stream.header.transform), format: pixelFormat, pixelFormat: identifier, imageBands: uint32(encoded.stream.primary.bands), profiles: encoded.stream.profiles}
 	c.setInfoMetadata(meta)
-	exifNode, gpsNode, err := checkJXRContainerMetadataLayout(ctx, &c, options.stream.maxPixels, remBudget, false)
+	exifNode, gpsNode, err := checkJXRContainerMetadataLayout(ctx, &c, false)
 	if err != nil {
 		return nil, err
 	}
-	channels := pixelFormat.channels
-	if pixelFormat.alpha {
-		channels++
-	}
-	if err := encoded.stream.checkProfileList(encoded.stream.profiles, pixelFormat.alpha, channels); err != nil {
-		return nil, err
-	}
-	pw := newJXRBitWriter(ctx, options.stream.maxBytes, remBudget)
-	if pw.err != nil {
-		return nil, pw.err
-	}
+	pw := newJXRBitWriter(ctx)
 	var offsets jxrContainerOffsets
 	writeJXRContainerBytes(&pw, &c, true, false, &offsets, exifNode, gpsNode)
 	if pw.err != nil {
@@ -2336,12 +2072,9 @@ func encodeJXRNativeCore(ctx context.Context, w io.Writer, raster *Raster, layou
 	}
 	prefix := pw.data
 	if imageSize > math.MaxUint32 || uint64(len(prefix)) > uint64(math.MaxUint32)-imageSize {
-		return nil, &LimitError{Resource: "max output bytes", Limit: math.MaxUint32, Required: jxrSaturatedAdd(uint64(len(prefix)), imageSize), Detail: "JPEG XR container byte extent"}
+		return nil, fmt.Errorf("%w: JPEG XR container byte extent", ErrInvalid)
 	}
 	totalBytes := uint64(len(prefix)) + imageSize
-	if totalBytes > options.stream.maxBytes {
-		return nil, &LimitError{Resource: "max output bytes", Limit: options.stream.maxBytes, Required: totalBytes, Detail: "JPEG XR output file size"}
-	}
 	binary.LittleEndian.PutUint32(prefix[offsets.imageSize:], uint32(imageSize))
 	if err := ctx.Err(); err != nil {
 		return nil, err
@@ -2355,8 +2088,8 @@ func encodeJXRNativeCore(ctx context.Context, w io.Writer, raster *Raster, layou
 		}
 		return nil, encoded.writePayloadTo(ctx, w)
 	}
-	if totalBytes > remBudget || totalBytes > uint64(^uint(0)>>1) {
-		return nil, &LimitError{Resource: "max memory bytes", Limit: remBudget, Required: totalBytes, Detail: "JPEG XR output file memory"}
+	if totalBytes > uint64(^uint(0)>>1) {
+		return nil, fmt.Errorf("%w: JPEG XR output file memory", ErrInvalid)
 	}
 	out := make([]byte, 0, int(totalBytes))
 	out = append(out, prefix...)
@@ -2369,17 +2102,17 @@ func encodeJXRNativeCore(ctx context.Context, w io.Writer, raster *Raster, layou
 }
 
 // forwardJXRNative 共用原生编码的量化预检、样本装载及正变换，不生成完整压缩输出
-// 入参: ctx 已规范化Context, raster 原生图像, s 已校验头部, options 精度及分块参数, available 除原图外可用容量
-// 返回: jxrCoefficientImage 完整系数图像, error 格式、精度、资源或取消错误
-func forwardJXRNative(ctx context.Context, raster *Raster, s *jxrStream, options *jxrStreamOutput, available uint64) (jxrCoefficientImage, error) {
+// 入参: ctx 已规范化Context, raster 原生图像, s 已校验头部, options 精度及分块参数
+// 返回: jxrCoefficientImage 完整系数图像, error 格式、精度或取消错误
+func forwardJXRNative(ctx context.Context, raster *Raster, s *jxrStream, options *jxrStreamOutput) (jxrCoefficientImage, error) {
 	var planes [2]*jxrCoefficients
-	return forwardJXRNativeWindowStorage(ctx, raster, s, options, available, &planes, nil)
+	return forwardJXRNativeWindowStorage(ctx, raster, s, options, &planes, nil)
 }
 
-// forwardJXRNativeWindowStorage 共用样本容量及参数预检，支持显式样本窗装载并按窗口核心执行完整变换或局部软重叠变换
-// 入参: ctx Context, raster 原生输入, s 已校验布局, options 编码精度, available 活跃容量, planes 独占缓冲, window 非nil时启用window.sample显式样本窗，为nil或window.core.Empty()时执行完整变换
-// 返回: jxrCoefficientImage 当前系数视图, error 参数、容量、数值或取消错误
-func forwardJXRNativeWindowStorage(ctx context.Context, raster *Raster, s *jxrStream, options *jxrStreamOutput, available uint64, planes *[2]*jxrCoefficients, window *jxrForwardWindow) (jxrCoefficientImage, error) {
+// forwardJXRNativeWindowStorage 共用样本装载并按窗口核心执行完整变换或局部软重叠变换
+// 入参: ctx Context, raster 原生输入, s 已校验布局, options 编码精度, planes 独占缓冲, window 非nil时启用window.sample显式样本窗，为nil或window.core.Empty()时执行完整变换
+// 返回: jxrCoefficientImage 当前系数视图, error 参数、数值或取消错误
+func forwardJXRNativeWindowStorage(ctx context.Context, raster *Raster, s *jxrStream, options *jxrStreamOutput, planes *[2]*jxrCoefficients, window *jxrForwardWindow) (jxrCoefficientImage, error) {
 	if s == nil || options == nil || planes == nil || s.alpha == nil && planes[1] != nil {
 		return jxrCoefficientImage{}, fmt.Errorf("%w: JPEG XR forward storage layout", ErrInvalid)
 	}
@@ -2394,14 +2127,6 @@ func forwardJXRNativeWindowStorage(ctx context.Context, raster *Raster, s *jxrSt
 	tiles := (len(s.header.columns) - 1) * (len(s.header.rows) - 1)
 	if len(options.tiles) != 1 && len(options.tiles) != tiles {
 		return jxrCoefficientImage{}, fmt.Errorf("%w: JPEG XR native tile settings", ErrInvalid)
-	}
-	settingsWork, err := options.tileWork(ctx, available)
-	if err != nil {
-		return jxrCoefficientImage{}, err
-	}
-	working, limit := s.coefficientWork(), available-settingsWork
-	if working >= limit {
-		return jxrCoefficientImage{}, &LimitError{Resource: "JPEG XR native coefficient memory", Limit: limit, Required: jxrSaturatedAdd(working, 1)}
 	}
 	if !options.validated {
 		for _, setting := range options.tiles {
@@ -2428,17 +2153,10 @@ func forwardJXRNativeWindowStorage(ctx context.Context, raster *Raster, s *jxrSt
 		}
 		needLow := count * uint64(plane.channels) * 16
 		needHigh := count * uint64(plane.channels) * 256
-		capLow, capHigh, capInfo := uint64(cap(storage.low)), uint64(cap(storage.high)), uint64(cap(storage.info))
-		if capLow < needLow || capHigh < needHigh || capInfo < count {
-			return jxrCoefficientImage{}, &LimitError{Resource: "reused JPEG XR transform capacity", Limit: capHigh, Required: needHigh}
+		if uint64(cap(storage.low)) < needLow || uint64(cap(storage.high)) < needHigh || uint64(cap(storage.info)) < count {
+			return jxrCoefficientImage{}, fmt.Errorf("%w: reused JPEG XR transform capacity", ErrInvalid)
 		}
-		extra := (capLow-needLow)*4 + (capHigh-needHigh)*4 + (capInfo-count)*6
-		if extra >= limit-working {
-			return jxrCoefficientImage{}, &LimitError{Resource: "retained JPEG XR transform capacity", Limit: limit, Required: jxrSaturatedAdd(working, extra)}
-		}
-		working += extra
 	}
-	allocated := uint64(0)
 	var owned [2]bool
 	releaseOwned := func() {
 		for index := range owned {
@@ -2455,7 +2173,7 @@ func forwardJXRNativeWindowStorage(ctx context.Context, raster *Raster, s *jxrSt
 		c := planes[n]
 		if c == nil {
 			var err error
-			c, err = newJXRTransformPlane(ctx, &s.header, p, available-allocated)
+			c, err = newJXRTransformPlane(ctx, &s.header, p)
 			if err != nil {
 				releaseOwned()
 				return jxrCoefficientImage{}, err
@@ -2476,12 +2194,6 @@ func forwardJXRNativeWindowStorage(ctx context.Context, raster *Raster, s *jxrSt
 		}
 		planes[n] = c
 		c.workers = options.workers
-		amount := uint64(cap(c.low)+cap(c.high))*4 + uint64(cap(c.info))*6
-		if amount > available-allocated {
-			releaseOwned()
-			return jxrCoefficientImage{}, &LimitError{Resource: "retained JPEG XR transform capacity", Limit: available, Required: jxrSaturatedAdd(allocated, amount)}
-		}
-		allocated += amount
 		var sample jxrSampleWindow
 		if window != nil {
 			sample = window.sample
@@ -2502,41 +2214,6 @@ func forwardJXRNativeWindowStorage(ctx context.Context, raster *Raster, s *jxrSt
 		}
 	}
 	return jxrCoefficientImage{header: s.header, primary: *planes[0], alpha: planes[1]}, nil
-}
-
-// jxrRasterWork 计算原生图像已持有的样本、平面及元数据容量，不仅计算可见样本长度
-// 入参: raster 有效原生图像, maximum 总工作容量上限
-// 返回: uint64 原图存储预算, error 图像状态或资源错误
-func jxrRasterWork(raster *Raster, maximum uint64) (uint64, error) {
-	if raster == nil || raster.Bounds().Empty() || len(raster.info.Components) == 0 || raster.native == nil && len(raster.planes) == 0 || raster.native != nil && len(raster.planes) != 0 {
-		return 0, fmt.Errorf("%w: JPEG XR input raster storage", ErrInvalid)
-	}
-	work := uint64(512)
-	if raster.info.ColorEncoding != nil {
-		work += 4
-	}
-	for _, size := range []uint64{uint64(cap(raster.info.Components)) * 128, uint64(cap(raster.planes)) * 128, uint64(cap(raster.info.ICCProfile)), uint64(cap(raster.info.EXIF)), uint64(cap(raster.info.GPS)), uint64(cap(raster.info.XMP)), uint64(cap(raster.info.IPTC)), jxrDescriptionWork(raster.info.Description)} {
-		if work > maximum || size > maximum-work {
-			return 0, &LimitError{Resource: "JPEG XR retained raster metadata", Limit: maximum, Required: jxrSaturatedAdd(work, size)}
-		}
-		work += size
-	}
-	for n := -1; n < len(raster.planes); n++ {
-		plane := raster.native
-		if n >= 0 {
-			plane = &raster.planes[n]
-		}
-		if plane == nil {
-			continue
-		}
-		for _, size := range []uint64{uint64(cap(plane.values)) * 2, uint64(cap(plane.words)) * 4} {
-			if work > maximum || size > maximum-work {
-				return 0, &LimitError{Resource: "JPEG XR retained raster samples", Limit: maximum, Required: jxrSaturatedAdd(work, size)}
-			}
-			work += size
-		}
-	}
-	return work, nil
 }
 
 // jxrRasterIdentifier 选择与原生描述一致的标准GUID，优先保留已指定名称并采用非填充RGB格式
@@ -2583,20 +2260,10 @@ func jxrRasterIdentifier(info Info, specified [16]byte) ([16]byte, jxrPixelForma
 	return fallback, selected, nil
 }
 
-// jxrPlanLimitError 将零分配规划预检哨兵转换为包含真实额度的资源上限错误
-// 入参: err 规划阶段返回的错误, limit 当前总内存上限, retained 已占用常驻容量
-// 返回: error 原错误或带真实额度的资源错误
-func jxrPlanLimitError(err error, limit, retained uint64) error {
-	if err == errJXREncodingPlanMemory || err == errJXRInputHeaderMemory {
-		return &LimitError{Resource: "encoding plan memory", Limit: limit, Required: jxrSaturatedAdd(retained, jxrInputHeaderReserve)}
-	}
-	return err
-}
-
 // EncodeRaster 编码原生分量，不进行ICC转换、解除预乘或隐式重采样
 // 编码失败不写入输出流，底层写入失败可能已输出部分字节；不关闭调用方输出流
 // 入参: ctx Context，nil采用Background, w 输出流, raster 原生图像, opts 编码选项，nil采用无损JXR
-// 返回: error 格式、精度、资源、取消或写入错误
+// 返回: error 格式、精度、取消或写入错误
 func EncodeRaster(ctx context.Context, w io.Writer, raster *Raster, opts *EncodeOptions) error {
 	if ctx == nil {
 		ctx = context.Background()
@@ -2606,7 +2273,7 @@ func EncodeRaster(ctx context.Context, w io.Writer, raster *Raster, opts *Encode
 
 // encodeRasterCore 执行原生图像编码与流式写入核心逻辑，消除单图容器拼装的多余整包拷贝
 // 入参: ctx 已规范化Context, w 输出流, raster 原生图像, opts 编码选项
-// 返回: error 格式、精度、资源、取消或写入错误
+// 返回: error 格式、精度、取消或写入错误
 func encodeRasterCore(ctx context.Context, w io.Writer, raster *Raster, opts *EncodeOptions) error {
 	if err := ctx.Err(); err != nil {
 		return err
@@ -2625,10 +2292,6 @@ func encodeRasterCore(ctx context.Context, w io.Writer, raster *Raster, opts *En
 	}
 	layout, output, err := makeJXREncodingPlan(ctx, raster, opts)
 	if err != nil {
-		if err == errJXREncodingPlanMemory || err == errJXRInputHeaderMemory {
-			retained, _ := jxrRasterWork(raster, output.stream.maxMemory)
-			return jxrPlanLimitError(err, output.stream.maxMemory, retained)
-		}
 		return err
 	}
 	return encodeJXRNativeTo(ctx, w, raster, layout, output)
@@ -2670,68 +2333,9 @@ func sameInterfaceTarget(a, b any) (same bool) {
 	return a == b
 }
 
-// jxrSequentialStageBudget 评估顺序分块编码能否在剩余内存内以有界单遍暂存完成，消除双遍重编码与额外摘要
-// 入参: ctx Context, info 原生图像描述, source 编码布局, maxBytes 输出上限, available 可用剩余内存, separate 是否独立透明度
-// 返回: uint64 有界内存暂存上限, bool 是否采用分块有界单遍路径
-func jxrSequentialStageBudget(ctx context.Context, info Info, source *jxrStream, maxBytes, available uint64, separate bool) (uint64, bool) {
-	if available <= jxrHardTileReserve+65536 || maxBytes == 0 {
-		return 0, false
-	}
-	streamPlan, err := planJXRHardTileStream(ctx, info, source, available)
-	if err != nil {
-		return 0, false
-	}
-	tileNeed := streamPlan.retained + streamPlan.tileMax
-	if separate {
-		tileNeed = jxrSaturatedAdd(tileNeed, streamPlan.tileMax)
-	}
-	if tileNeed >= available || available-tileNeed <= 65536 {
-		return 0, false
-	}
-	stageAvail := available - tileNeed
-	rawBytes := uint64(0)
-	baseW, baseH := uint64(max(0, info.Bounds.Dx())), uint64(max(0, info.Bounds.Dy()))
-	for _, comp := range info.Components {
-		w := uint64(2)
-		if comp.Precision == 32 {
-			w = 4
-		} else if comp.Precision <= 8 {
-			w = 1
-		}
-		cw, ch := uint64(max(0, comp.Bounds.Dx())), uint64(max(0, comp.Bounds.Dy()))
-		if cw == 0 || ch == 0 {
-			sx, sy := uint64(max(1, int(comp.XStep))), uint64(max(1, int(comp.YStep)))
-			cw, ch = (baseW+sx-1)/sx, (baseH+sy-1)/sy
-		}
-		cnt := jxrSaturatedMul(cw, ch)
-		rawBytes = jxrSaturatedAdd(rawBytes, jxrSaturatedMul(cnt, w))
-	}
-	metaBytes := uint64(len(info.ICCProfile)+len(info.EXIF)+len(info.GPS)+len(info.XMP)+len(info.IPTC)) + jxrDescriptionWork(info.Description) + 8192
-	est := jxrSaturatedAdd(jxrSaturatedAdd(rawBytes, rawBytes), jxrSaturatedAdd(metaBytes, 65536))
-	need := min(maxBytes, est)
-	if stageAvail < need {
-		return 0, false
-	}
-	return min(stageAvail, maxBytes), true
-}
-
-// jxrIsStageMemoryLimit 判断错误是否为有界单遍内存暂存预算不足所致，供顺序流无损回退两遍编码
-// 入参: ctx Context, err 待判断错误
-// 返回: bool 属于可回退的内存预算不足时为真
-func jxrIsStageMemoryLimit(ctx context.Context, err error) bool {
-	if err == nil || ctx.Err() != nil || !errors.Is(err, ErrLimit) {
-		return false
-	}
-	var le *LimitError
-	if errors.As(err, &le) && le.Resource == "max output bytes" {
-		return false
-	}
-	return true
-}
-
-// encodeJXRCodestreamTilesSequential 从逐块提供器顺序编码独立码流到普通Writer，优先借用外部Scratch、无索引直写或有界单遍编码消除双遍与额外摘要，预算受限时自动回退双遍流式
+// encodeJXRCodestreamTilesSequential 从逐块提供器顺序编码独立码流到普通Writer，优先借用外部Scratch、无索引直写或内存暂存单遍写出
 // 入参: ctx 已规范化Context, w 顺序输出, info 原生描述, read 逐块提供器, opts 明确分块参数
-// 返回: error 参数、能力、精度、资源、源、取消或写入错误
+// 返回: error 参数、能力、精度、源、取消或写入错误
 func encodeJXRCodestreamTilesSequential(ctx context.Context, w io.Writer, info Info, read RasterTileReader, opts *EncodeOptions) error {
 	var settings EncodeOptions
 	if opts != nil {
@@ -2745,20 +2349,14 @@ func encodeJXRCodestreamTilesSequential(ctx context.Context, w io.Writer, info I
 	}
 	settings.Format = FormatCodestream
 	if settings.Scratch != nil {
-		limits := settings.Limits.normalized()
 		if sameInterfaceTarget(w, settings.Scratch) {
 			return fmt.Errorf("%w: sequential tile scratch aliases output", ErrInvalid)
-		}
-		if limits.MaxMemoryBytes <= jxrRowStageCopyBytes {
-			return &LimitError{Resource: "max memory bytes", Limit: limits.MaxMemoryBytes, Required: jxrRowStageCopyBytes + 1, Detail: "sequential tile copy buffer"}
 		}
 		if err := seekJXRImageOutput(ctx, settings.Scratch, 0); err != nil {
 			return err
 		}
 		stage := settings.Scratch
 		settings.Scratch = nil
-		limits.MaxMemoryBytes -= jxrRowStageCopyBytes
-		settings.Limits = limits
 		if err := encodeJXRCodestreamTileInput(ctx, stage, info, read, &settings, false); err != nil {
 			return err
 		}
@@ -2768,94 +2366,24 @@ func encodeJXRCodestreamTilesSequential(ctx context.Context, w io.Writer, info I
 		}
 		return copyJXRStageToWriter(ctx, w, stage, endPos)
 	}
-	info, retained, err := prepareJXRTileInfo(ctx, info, settings)
+	info, err := prepareJXRTileInfo(ctx, info, settings)
 	if err != nil {
 		return err
 	}
 	metadata := Raster{info: info}
-	source, output, err := makeJXREncodingPlanRetained(ctx, &metadata, &settings, retained)
+	source, output, err := makeJXREncodingPlanChecked(ctx, &metadata, &settings)
 	if err != nil {
-		return jxrPlanLimitError(err, output.stream.maxMemory, retained)
+		return err
 	}
 	if !source.header.index {
-		streamOpts := output.stream
-		streamOpts.maxMemory -= retained
 		forward := jxrForwardWriter{writer: w}
-		return encodeJXRProvidedTilesTo(ctx, &forward, info, &source, streamOpts, read)
+		return encodeJXRProvidedTilesTo(ctx, &forward, info, &source, output.stream, read)
 	}
-	if output.stream.maxMemory > retained {
-		if stageLimit, ok := jxrSequentialStageBudget(ctx, info, &source, output.stream.maxBytes, output.stream.maxMemory-retained, false); ok {
-			streamOpts := output.stream
-			streamOpts.maxMemory -= retained
-			mem := &jxrMemWriteSeeker{ctx: ctx, maxBytes: streamOpts.maxBytes, maxMemory: stageLimit}
-			err := encodeJXRProvidedTilesTo(ctx, mem, info, &source, streamOpts, read)
-			if err == nil {
-				return writeEncoderOutput(ctx, w, mem.data)
-			}
-			if !jxrIsStageMemoryLimit(ctx, err) {
-				return err
-			}
-		}
-	}
-	plan, options, err := newJXRForwardPlan(ctx, &source, output.stream, retained)
-	if err != nil {
+	mem := &jxrMemWriteSeeker{ctx: ctx}
+	if err := encodeJXRProvidedTilesTo(ctx, mem, info, &source, output.stream, read); err != nil {
 		return err
 	}
-	options.maxMemory -= retained
-	return encodeJXRForwardPasses(ctx, w, plan, func(destination io.WriteSeeker) error {
-		return encodeJXRProvidedTilesTo(ctx, destination, info, &source, options, read)
-	})
-}
-
-// newJXRForwardPlan 共用整图及提供器输入的有界包目录规划，并预留仍活动的源描述和原编码参数
-// 入参: ctx Context, source 完整编码几何, options 当前输出参数, retained 源图或描述容量
-// 返回: *jxrForwardPlan 两遍共享目录, jxrStreamOutput 扣除规划后的参数, error 几何或容量错误
-func newJXRForwardPlan(ctx context.Context, source *jxrStream, options jxrStreamOutput, retained uint64) (*jxrForwardPlan, jxrStreamOutput, error) {
-	if source == nil || len(source.header.columns) < 2 || len(source.header.rows) < 2 || len(source.header.columns) > 4097 || len(source.header.rows) > 4097 || source.primary.bands > 3 {
-		return nil, options, fmt.Errorf("%w: sequential planning geometry", ErrInvalid)
-	}
-	count := uint64(len(source.header.columns)-1) * uint64(len(source.header.rows)-1)
-	if source.header.frequency {
-		count *= uint64(4 - source.primary.bands)
-	}
-	if count == 0 || count > uint64(^uint(0)>>1)/48 {
-		return nil, options, &LimitError{Resource: "sequential packet directory", Limit: uint64(^uint(0)>>1) / 48, Required: count}
-	}
-	settingsWork, err := options.tileWork(ctx, options.maxMemory)
-	if err != nil {
-		return nil, options, err
-	}
-	reserved := uint64(512) + count*48
-	for _, amount := range []uint64{source.headerWork(), settingsWork, retained} {
-		if reserved > options.maxMemory || amount > options.maxMemory-reserved {
-			return nil, options, &LimitError{Resource: "sequential retained planning memory", Limit: options.maxMemory, Required: jxrSaturatedAdd(reserved, amount)}
-		}
-		reserved += amount
-	}
-	reserved -= retained
-	plan := &jxrForwardPlan{packets: make([]jxrForwardPacket, int(count))}
-	options.maxMemory -= reserved
-	options.forward = plan
-	return plan, options, nil
-}
-
-// encodeJXRForwardPasses 先测量并校验完整包目录，再以只前进的Writer提交相同内容，不重用上一遍的系数或包缓存
-// 入参: ctx Context, w 顺序输出, plan 共享目录, encode 每遍重新创建独占状态的编码器
-// 返回: error 任一遍资源、数据、源、取消或输出错误
-func encodeJXRForwardPasses(ctx context.Context, w io.Writer, plan *jxrForwardPlan, encode func(io.WriteSeeker) error) error {
-	counting := jxrCountingSeeker{}
-	if err := encode(&counting); err != nil {
-		return err
-	}
-	if plan.total > math.MaxInt64 || counting.position != int64(plan.total) || counting.length != int64(plan.total) {
-		return fmt.Errorf("%w: sequential encoded extent", ErrInvalid)
-	}
-	plan.ready = true
-	forward := jxrForwardWriter{writer: w}
-	if err := ctx.Err(); err != nil {
-		return err
-	}
-	return encode(&forward)
+	return writeEncoderOutput(ctx, w, mem.data)
 }
 
 // jxrSyncRasterChroma 当原生子采样图像显式指定色度相位时构造浅拷贝视图以匹配编码平面声明，不修改调用方元数据
@@ -2884,25 +2412,18 @@ func jxrSyncRasterChroma(raster *Raster, s *jxrStream) *Raster {
 
 // encodeUncompressedJXRTo 按HD Photo / JPEG XR无压缩容器扩展标签0xBC03=1流式拼装写出无压缩JXR容器，消除整图载荷拷贝
 // 入参: ctx 已规范化Context, w 目标输出流, raster 原生图像, options 已请求无压缩模式的编码选项
-// 返回: error 选项、格式、样本、资源、取消或写入错误
+// 返回: error 选项、格式、样本、取消或写入错误
 func encodeUncompressedJXRTo(ctx context.Context, w io.Writer, raster *Raster, options EncodeOptions) error {
 	if err := checkJXREncodeOptions(options); err != nil {
 		return err
 	}
-	limits := options.Limits.normalized()
-	maxBytes := resolveJXRMaxOutputBytes(options.MaxOutputBytes, limits)
-	rasterWork, err := jxrRasterWork(raster, limits.MaxMemoryBytes)
-	if err != nil {
-		return err
+	if raster == nil || raster.Bounds().Empty() || len(raster.info.Components) == 0 || raster.native == nil && len(raster.planes) == 0 || raster.native != nil && len(raster.planes) != 0 {
+		return fmt.Errorf("%w: JPEG XR input raster storage", ErrInvalid)
 	}
 	if options.SeparateAlpha && !raster.info.Alpha {
 		return fmt.Errorf("%w: separate alpha without source alpha", ErrInvalid)
 	}
 	meta := jxrWithContainerMetadata(raster.info, &options)
-	retained, required, ok := jxrContainerMetadataRetained(rasterWork, limits.MaxMemoryBytes, raster.info, &options)
-	if !ok {
-		return &LimitError{Resource: "uncompressed container metadata memory", Limit: limits.MaxMemoryBytes, Required: required}
-	}
 	identifier, format, err := jxrRasterIdentifier(raster.info, [16]byte{})
 	if err != nil {
 		return err
@@ -2915,7 +2436,7 @@ func encodeUncompressedJXRTo(ctx context.Context, w io.Writer, raster *Raster, o
 	if transform&4 != 0 {
 		codedW, codedH = codedH, codedW
 	}
-	if err := checkJXRDimensions(codedW, codedH, limits.MaxPixels); err != nil {
+	if err := checkJXRDimensions(codedW, codedH); err != nil {
 		return err
 	}
 	layout, err := jxrMakeUncompressedLayout(identifier[15], format, codedW, codedH, options.SeparateAlpha)
@@ -2926,11 +2447,8 @@ func encodeUncompressedJXRTo(ctx context.Context, w io.Writer, raster *Raster, o
 		format.depth = 0
 	}
 	rawTotal := layout.mainBytes + layout.alphaBytes
-	if rawTotal > maxBytes {
-		return &LimitError{Resource: "max output bytes", Limit: maxBytes, Required: rawTotal, Detail: "uncompressed image payload"}
-	}
-	if retained > limits.MaxMemoryBytes || rawTotal > limits.MaxMemoryBytes-retained || rawTotal > uint64(^uint(0)>>1) {
-		return &LimitError{Resource: "max memory bytes", Limit: limits.MaxMemoryBytes, Required: jxrSaturatedAdd(retained, rawTotal), Detail: "uncompressed image payload memory"}
+	if rawTotal > uint64(^uint(0)>>1) {
+		return fmt.Errorf("%w: uncompressed image payload memory", ErrInvalid)
 	}
 	imageBytes, alphaBytes, err := jxrPackUncompressedImage(ctx, raster, &layout, transform)
 	if err != nil {
@@ -2938,15 +2456,11 @@ func encodeUncompressedJXRTo(ctx context.Context, w io.Writer, raster *Raster, o
 	}
 	c := jxrContainer{width: codedW, height: codedH, format: format, pixelFormat: identifier, transform: uint32(transform), uncompressed: true}
 	c.setInfoMetadata(meta)
-	prefixMem := limits.MaxMemoryBytes - retained - rawTotal
-	exifNode, gpsNode, err := checkJXRContainerMetadataLayout(ctx, &c, limits.MaxPixels, prefixMem, options.SeparateAlpha)
+	exifNode, gpsNode, err := checkJXRContainerMetadataLayout(ctx, &c, options.SeparateAlpha)
 	if err != nil {
 		return err
 	}
-	pw := newJXRBitWriter(ctx, maxBytes, prefixMem)
-	if pw.err != nil {
-		return pw.err
-	}
+	pw := newJXRBitWriter(ctx)
 	var offsets jxrContainerOffsets
 	writeJXRContainerBytes(&pw, &c, true, options.SeparateAlpha, &offsets, exifNode, gpsNode)
 	if pw.err != nil {
@@ -2954,23 +2468,23 @@ func encodeUncompressedJXRTo(ctx context.Context, w io.Writer, raster *Raster, o
 	}
 	prefix := pw.data
 	mainEnd := uint64(len(prefix)) + layout.mainBytes
-	if layout.mainBytes > math.MaxUint32 || mainEnd > math.MaxUint32 || mainEnd > maxBytes {
-		return &LimitError{Resource: "max output bytes", Limit: min(maxBytes, uint64(math.MaxUint32)), Required: mainEnd, Detail: "uncompressed image file size"}
+	if layout.mainBytes > math.MaxUint32 || mainEnd > math.MaxUint32 {
+		return fmt.Errorf("%w: uncompressed image file size", ErrInvalid)
 	}
 	totalBytes := mainEnd
 	padMain := false
 	alphaStart := uint64(0)
 	if options.SeparateAlpha {
 		if totalBytes&1 != 0 {
-			if totalBytes >= min(maxBytes, uint64(math.MaxUint32)) {
-				return &LimitError{Resource: "max output bytes", Limit: min(maxBytes, uint64(math.MaxUint32)), Required: jxrSaturatedAdd(totalBytes, 1), Detail: "uncompressed alpha alignment"}
+			if totalBytes >= math.MaxUint32 {
+				return fmt.Errorf("%w: uncompressed alpha alignment", ErrInvalid)
 			}
 			totalBytes++
 			padMain = true
 		}
 		alphaStart = totalBytes
-		if layout.alphaBytes > math.MaxUint32 || layout.alphaBytes > min(maxBytes, uint64(math.MaxUint32))-totalBytes {
-			return &LimitError{Resource: "max output bytes", Limit: min(maxBytes, uint64(math.MaxUint32)), Required: jxrSaturatedAdd(totalBytes, layout.alphaBytes), Detail: "uncompressed alpha file size"}
+		if layout.alphaBytes > math.MaxUint32 || layout.alphaBytes > uint64(math.MaxUint32)-totalBytes {
+			return fmt.Errorf("%w: uncompressed alpha file size", ErrInvalid)
 		}
 		totalBytes += layout.alphaBytes
 	}
@@ -3084,39 +2598,6 @@ func jxrPackUncompressedImage(ctx context.Context, raster *Raster, layout *jxrUn
 		}
 	}
 	return mainData, alphaData, ctx.Err()
-}
-
-// Write 累加本次虚拟写入范围，不分配输出缓冲或忽略有符号地址溢出
-// 入参: data 当前头部、包或回填字节
-// 返回: int 计入长度, error 地址错误
-func (w *jxrCountingSeeker) Write(data []byte) (int, error) {
-	if w.position < 0 || int64(len(data)) > math.MaxInt64-w.position {
-		return 0, fmt.Errorf("%w: sequential count address", ErrLimit)
-	}
-	w.position += int64(len(data))
-	w.length = max(w.length, w.position)
-	return len(data), nil
-}
-
-// Seek 模拟已经写入范围内的索引回填，不允许创建空洞或无效位置
-// 入参: offset 位移, whence 定位基准
-// 返回: int64 新位置, error 定位错误
-func (w *jxrCountingSeeker) Seek(offset int64, whence int) (int64, error) {
-	base := int64(0)
-	switch whence {
-	case io.SeekStart:
-	case io.SeekCurrent:
-		base = w.position
-	case io.SeekEnd:
-		base = w.length
-	default:
-		return 0, fmt.Errorf("%w: sequential count seek origin", ErrInvalid)
-	}
-	if offset < -base || offset > w.length-base {
-		return 0, fmt.Errorf("%w: sequential count seek range", ErrInvalid)
-	}
-	w.position = base + offset
-	return w.position, nil
 }
 
 // Write 原样转发顺序写入并仅累计合法的实际写入量，协议错误仍交由共用写入检查传播

@@ -61,10 +61,10 @@ type jxrWindowFilterTask struct {
 	bandEnd   int
 }
 
-// newJXRTransformPlane 校验宏块布局并在预算内分配编码侧低通、高通及状态缓冲
-// 入参: ctx 已规范化Context, h 图像头, p 平面信息, maxWork 新缓冲内存预算
-// 返回: *jxrCoefficients 空变换平面, error 布局、资源或取消错误
-func newJXRTransformPlane(ctx context.Context, h *jxrHeader, p *jxrPlane, maxWork uint64) (*jxrCoefficients, error) {
+// newJXRTransformPlane 校验宏块布局并分配编码侧低通、高通及状态缓冲
+// 入参: ctx 已规范化Context, h 图像头, p 平面信息
+// 返回: *jxrCoefficients 空变换平面, error 布局、溢出或取消错误
+func newJXRTransformPlane(ctx context.Context, h *jxrHeader, p *jxrPlane) (*jxrCoefficients, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
@@ -79,7 +79,7 @@ func newJXRTransformPlane(ctx context.Context, h *jxrHeader, p *jxrPlane, maxWor
 		return nil, fmt.Errorf("%w: JPEG XR transform window alignment", ErrInvalid)
 	}
 	if width > uint64(^uint(0)>>1) || height > uint64(^uint(0)>>1) {
-		return nil, &LimitError{Resource: "JPEG XR transform extent", Limit: uint64(^uint(0) >> 1), Required: max(width, height)}
+		return nil, fmt.Errorf("%w: JPEG XR transform extent overflow", ErrInvalid)
 	}
 	for index, edges := range [][]uint32{h.columns, h.rows} {
 		extent := width / 16
@@ -107,11 +107,13 @@ func newJXRTransformPlane(ctx context.Context, h *jxrHeader, p *jxrPlane, maxWor
 			}
 		}
 	}
-	count := width / 16 * (height / 16)
-	stride := uint64(p.channels)*272*4 + 6
-	metadata := uint64(512) + uint64(p.channels)*512
-	if metadata > maxWork || count > (maxWork-metadata)/stride || count > uint64(^uint(0)>>1)/(uint64(p.channels)*256*4) {
-		return nil, &LimitError{Resource: "JPEG XR transform working storage", Limit: maxWork, Required: jxrSaturatedAdd(metadata, jxrSaturatedMul(count, stride))}
+	mbW, mbH := width/16, height/16
+	if mbW > uint64(^uint(0)>>1)/mbH {
+		return nil, fmt.Errorf("%w: JPEG XR transform macroblock count overflow", ErrInvalid)
+	}
+	count := mbW * mbH
+	if uint64(p.channels) > uint64(^uint(0)>>1)/(256*4) || count > uint64(^uint(0)>>1)/(uint64(p.channels)*256*4) {
+		return nil, fmt.Errorf("%w: JPEG XR transform storage overflow", ErrInvalid)
 	}
 	var plane jxrCoefficients
 	if p.color != 1 && p.color != 2 {
@@ -280,7 +282,7 @@ func jxrForwardColor(h *jxrHeader, p *jxrPlane, values []int64, alpha bool) (int
 	if alpha {
 		color = 0
 	}
-	if !jxrPlaneColorAllowed(color, h.depth, p.color) || p.channels < 1 || p.channels > rasterMaxComponents {
+	if !jxrPlaneColorAllowed(color, h.depth, p.color) || p.channels < 1 || p.channels > jxrStreamMaxChannels {
 		return 0, fmt.Errorf("%w: JPEG XR forward color combination", ErrInvalid)
 	}
 	count := p.channels
@@ -2590,9 +2592,6 @@ func (v *jxrComponentView) chromaWindowCorners(ctx context.Context, needed image
 			low, high := jxrWordBounds(v.wordBits == 32)
 			if value < low || value > high {
 				return fmt.Errorf("%w: JPEG XR %d-bit coefficient range", ErrInvalid, v.wordBits)
-			}
-			if value < -jxrCoefficientLimit || value > jxrCoefficientLimit {
-				return jxrCoefficientRangeError("JPEG XR chroma corner coefficient range", value)
 			}
 			v.set(x, y, value)
 		}

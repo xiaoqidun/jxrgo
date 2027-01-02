@@ -170,14 +170,14 @@ type jxrPacket struct {
 
 // jxrTileOutput 保存包写入器、量化、残差及同形复用的预测行，各分块仍独立重置预测状态
 type jxrTileOutput struct {
-	packet    [4]*jxrBitWriter
-	quant     [2]jxrTileQuant
-	macro     [2]jxrEncodedMacro
-	rows      [2]*jxrTileRow
-	exact     bool
-	validated bool
-	trim      uint8
-	maxMemory uint64
+	packet       [4]*jxrBitWriter
+	quant        [2]jxrTileQuant
+	macro        [2]jxrEncodedMacro
+	rows         [2]*jxrTileRow
+	exact        bool
+	validated    bool
+	mutableCoeff bool
+	trim         uint8
 }
 
 // jxrInt32Bucket 计算目标长度对应的半档分桶下标，超出上下限时返回负一表示不入池
@@ -386,21 +386,21 @@ func newJXRScan(vertical bool) jxrScan {
 	return s
 }
 
-// getJXRDecodedMacro 在预算校验通过后优先从有界池复用宏块工作缓冲，超过容量上限时直接分配
-// 入参: ctx Context, channels 分量数, maximum 本缓冲可用的字节预算
-// 返回: *jxrDecodedMacro 工作缓冲, error 参数、资源或取消错误
-func getJXRDecodedMacro(ctx context.Context, channels int, maximum uint64) (*jxrDecodedMacro, error) {
+// getJXRDecodedMacro 优先从有界池复用宏块工作缓冲，超过池容量时直接分配
+// 入参: ctx Context, channels 分量数
+// 返回: *jxrDecodedMacro 工作缓冲, error 参数、溢出或取消错误
+func getJXRDecodedMacro(ctx context.Context, channels int) (*jxrDecodedMacro, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	if channels < 1 || channels > rasterMaxComponents {
+	if channels < 1 {
 		return nil, fmt.Errorf("%w: JPEG XR decoded macro components", ErrInvalid)
 	}
-	if uint64(channels)*137+128 > min(maximum, uint64(^uint(0)>>1)) {
-		return nil, fmt.Errorf("%w: JPEG XR decoded macro budget", ErrLimit)
+	if uint64(channels) > (uint64(^uint(0)>>1)-128)/137 {
+		return nil, fmt.Errorf("%w: JPEG XR decoded macro overflow", ErrInvalid)
 	}
 	if channels > jxrPoolMaxMacroChannels {
-		return newJXRDecodedMacro(ctx, channels, maximum)
+		return newJXRDecodedMacro(ctx, channels)
 	}
 	var scratch *jxrDecodedMacro
 	if cached := jxrDecodedMacroPool.Get(); cached != nil {
@@ -446,18 +446,18 @@ func putJXRDecodedMacro(m *jxrDecodedMacro) {
 	}
 }
 
-// newJXRDecodedMacro 在预算内分配实际分量工作缓冲，三类存储仅在分块开始时创建
-// 入参: ctx Context, channels 分量数, maximum 本缓冲可用的字节预算
-// 返回: *jxrDecodedMacro 工作缓冲, error 参数、资源或取消错误
-func newJXRDecodedMacro(ctx context.Context, channels int, maximum uint64) (*jxrDecodedMacro, error) {
+// newJXRDecodedMacro 分配实际分量工作缓冲，三类存储仅在分块开始时创建
+// 入参: ctx Context, channels 分量数
+// 返回: *jxrDecodedMacro 工作缓冲, error 参数、溢出或取消错误
+func newJXRDecodedMacro(ctx context.Context, channels int) (*jxrDecodedMacro, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	if channels < 1 || channels > rasterMaxComponents {
+	if channels < 1 {
 		return nil, fmt.Errorf("%w: JPEG XR decoded macro components", ErrInvalid)
 	}
-	if uint64(channels)*137+128 > min(maximum, uint64(^uint(0)>>1)) {
-		return nil, fmt.Errorf("%w: JPEG XR decoded macro budget", ErrLimit)
+	if uint64(channels) > (uint64(^uint(0)>>1)-128)/137 {
+		return nil, fmt.Errorf("%w: JPEG XR decoded macro overflow", ErrInvalid)
 	}
 	scratch := &jxrDecodedMacro{dc: make([]int64, channels), low: make([][16]int64, channels), flags: make([]bool, channels)}
 	if err := ctx.Err(); err != nil {
@@ -583,7 +583,7 @@ func jxrDisplayTileIndex(h *jxrHeader, ordinal int) int {
 	return y*columns + x
 }
 
-// predictionRowsWork 计算指定宏块宽度下同时持有的预测行总预算，频率模式按并发频带数计入
+// predictionRowsWork 计算指定宏块宽度下同时持有的预测行总字节数，频率模式按并发频带数计入
 // 入参: width 宏块宽度
 // 返回: uint64 预测行总字节数，无效频带或溢出返回最大值
 func (s *jxrStream) predictionRowsWork(width uint64) uint64 {
@@ -648,56 +648,18 @@ func (s *jxrStream) coefficientWork() uint64 {
 	return work
 }
 
-// tileScratchWork 计算单个额外并发分块所需的预测行、宏块缓冲及熵模型状态字节数
-// 返回: uint64 单分块临时工作预算，无效布局或溢出返回最大值
-func (s *jxrStream) tileScratchWork() uint64 {
-	if len(s.header.columns) < 2 || len(s.header.rows) < 2 {
-		return ^uint64(0)
-	}
-	maxWidth := uint64(0)
-	for i := 0; i+1 < len(s.header.columns); i++ {
-		w := uint64(s.header.columns[i+1] - s.header.columns[i])
-		if w > maxWidth {
-			maxWidth = w
-		}
-	}
-	channels, planes := s.primary.channels, uint64(1)
-	if s.alpha != nil {
-		channels += s.alpha.channels
-		planes++
-	}
-	quant := s.primary.quantWork() + uint64(channels)*(33+137) + planes*128
-	if s.alpha != nil {
-		quant += s.alpha.quantWork()
-	}
-	row := s.predictionRowsWork(maxWidth)
-	if row == ^uint64(0) {
-		return ^uint64(0)
-	}
-	work := row
-	for _, amount := range []uint64{quant, 32768} {
-		if amount > ^uint64(0)-work {
-			return ^uint64(0)
-		}
-		work += amount
-	}
-	return work
-}
-
-// coefficientsContext 从已校验头部解码系数，分配前检查预算，按宏块响应取消
-// 入参: ctx Context, data 当前独立码流, maxWork 系数及临时状态的字节容量
-// 返回: *jxrCoefficientImage 双平面系数, error 数据、能力、资源或取消错误
-func (s *jxrStream) coefficientsContext(ctx context.Context, data []byte, maxWork uint64) (*jxrCoefficientImage, error) {
+// coefficientsContext 从已校验头部解码系数，防溢出分配并按宏块响应取消
+// 入参: ctx Context, data 当前独立码流
+// 返回: *jxrCoefficientImage 双平面系数, error 数据、能力、溢出或取消错误
+func (s *jxrStream) coefficientsContext(ctx context.Context, data []byte) (*jxrCoefficientImage, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
 	if s.decodeBand > BandDC {
 		return nil, fmt.Errorf("%w: JPEG XR decode band", ErrInvalid)
 	}
-	limit := min(maxWork, uint64(^uint(0)>>1))
-	baseWork := s.coefficientWork()
-	if baseWork > limit {
-		return nil, &LimitError{Resource: "JPEG XR coefficient working budget", Limit: limit, Required: baseWork}
+	if s.coefficientWork() > uint64(^uint(0)>>1) {
+		return nil, fmt.Errorf("%w: JPEG XR coefficient storage overflow", ErrInvalid)
 	}
 	count := uint64(s.header.columns[len(s.header.columns)-1]) * uint64(s.header.rows[len(s.header.rows)-1])
 	img := &jxrCoefficientImage{header: s.header, primary: newPooledJXRCoefficients(&s.primary, int(count), s.header.longWord)}
@@ -712,18 +674,7 @@ func (s *jxrStream) coefficientsContext(ctx context.Context, data []byte, maxWor
 	tiles := (len(s.header.columns) - 1) * (len(s.header.rows) - 1)
 	workers := 1
 	if tiles > 1 && s.workers > 1 && s.header.index {
-		perWorker := s.tileScratchWork()
-		if perWorker != ^uint64(0) && s.input != nil {
-			if jxrReaderAtWork > ^uint64(0)-perWorker {
-				perWorker = ^uint64(0)
-			} else {
-				perWorker += jxrReaderAtWork
-			}
-		}
-		if perWorker != ^uint64(0) {
-			workers = resolveJXRWorkers(s.workers, tiles)
-			workers = budgetJXRWorkers(workers, jxrSaturatedAdd(limit-baseWork, perWorker), perWorker)
-		}
+		workers = resolveJXRWorkers(s.workers, tiles)
 	}
 	var slotStreams []jxrStream
 	if workers > 1 && s.input != nil {
@@ -940,7 +891,7 @@ func (c *jxrCoefficients) finishHighComponents(at int, q *jxrTileQuant, low [][1
 // 入参: ctx Context, data 独立码流, s 码流头, tile 分块编号
 // 返回: error 数据、量化、计算容量或取消错误
 func (img *jxrCoefficientImage) readSpatial(ctx context.Context, data []byte, s *jxrStream, tile int) error {
-	r, err := newJXRSpatialRows(ctx, data, s, tile, s.coefficientWork())
+	r, err := newJXRSpatialRows(ctx, data, s, tile)
 	if err != nil {
 		return err
 	}
@@ -1221,21 +1172,6 @@ func (img *jxrCoefficientImage) readFrequency(ctx context.Context, data []byte, 
 		}
 		packets[band] = packet
 	}
-	tileWork := s.tileScratchWork()
-	if tileWork == ^uint64(0) {
-		return fmt.Errorf("%w: JPEG XR frequency tile scratch budget", ErrLimit)
-	}
-	channels := s.primary.channels
-	fixed := s.primary.quantWork()
-	if s.alpha != nil {
-		channels += s.alpha.channels
-		fixed += s.alpha.quantWork()
-	}
-	fixed += uint64(channels)*33 + 32768
-	if fixed > tileWork {
-		return fmt.Errorf("%w: JPEG XR frequency tile scratch budget", ErrLimit)
-	}
-	remaining := tileWork - fixed
 	var rows [3][2]*jxrTileRow
 	var scratch [2]*jxrDecodedMacro
 	defer func() {
@@ -1251,19 +1187,16 @@ func (img *jxrCoefficientImage) readFrequency(ctx context.Context, data []byte, 
 	for i, p := range planes {
 		if p != nil {
 			var err error
-			rowWork := jxrPredictionRowWork(uint64(width), p.plane.channels)
 			for band := range min(3, min(count, 4-int(p.plane.bands))) {
-				rows[band][i], err = getJXRTileRow(ctx, width, p.plane.channels, remaining)
+				rows[band][i], err = getJXRTileRow(ctx, width, p.plane.channels)
 				if err != nil {
 					return err
 				}
-				remaining -= rowWork
 			}
-			scratch[i], err = getJXRDecodedMacro(ctx, p.plane.channels, remaining)
+			scratch[i], err = getJXRDecodedMacro(ctx, p.plane.channels)
 			if err != nil {
 				return err
 			}
-			remaining -= uint64(p.plane.channels)*137 + 128
 		}
 	}
 	dc := [2]jxrDC{newJXRDC(), newJXRDC()}
@@ -1504,29 +1437,6 @@ func (q *jxrTileQuant) initWithStorage(p *jxrPlane, buf []uint8, list [][]uint8)
 	copy(q.hp[0], p.hpQuant)
 }
 
-// quantWork 计算分块量化集合及宏块索引的保守存储容量，共用数组按各引用分别计入
-// 返回: uint64 量化存储预算
-func (q *jxrTileQuant) quantWork() uint64 {
-	work, ok := jxrWorkTotal(^uint64(0), uint64(cap(q.dc)), uint64(cap(q.lpIndex)), uint64(cap(q.hpIndex)))
-	if !ok {
-		return ^uint64(0)
-	}
-	for _, groups := range [][][]uint8{q.lp, q.hp} {
-		if uint64(cap(groups)) > (^uint64(0)-work)/24 {
-			return ^uint64(0)
-		}
-		work += uint64(cap(groups)) * 24
-		for _, values := range groups[:cap(groups)] {
-			amount := uint64(cap(values))
-			if amount > ^uint64(0)-work {
-				return ^uint64(0)
-			}
-			work += amount
-		}
-	}
-	return work
-}
-
 // writeTile 按分块及宏块顺序写入系数，频率模式将各频带写入独立包缓冲
 // 入参: ctx Context, s 所属码流头, tile 分块编号, output 包写入器及独立工作缓冲
 // 返回: [4]uint64 各频带包在对应缓冲中的字节起点, error 数据、资源、精度或取消错误
@@ -1561,7 +1471,7 @@ func (img *jxrCoefficientImage) writeTile(ctx context.Context, s *jxrStream, til
 		if p == nil {
 			continue
 		}
-		if len(output.macro[n].high) < p.plane.channels*256 {
+		if (!output.mutableCoeff || p.plane.bands >= 2) && len(output.macro[n].high) < p.plane.channels*256 {
 			return offsets, fmt.Errorf("%w: JPEG XR output residual capacity", ErrInvalid)
 		}
 		if !output.validated {
@@ -1593,22 +1503,6 @@ func (img *jxrCoefficientImage) writeTile(ctx context.Context, s *jxrStream, til
 			output.rows[n] = nil
 		}
 	}
-	work := img.outputWork(s)
-	for n, p := range planes {
-		if p != nil {
-			var minimum jxrEncodedMacro
-			extra := output.macro[n].payloadWork(p.plane.channels) - minimum.payloadWork(p.plane.channels)
-			if extra > ^uint64(0)-work {
-				return offsets, &LimitError{Resource: "JPEG XR output scratch capacity", Limit: output.maxMemory, Required: ^uint64(0)}
-			}
-			work += extra
-		}
-	}
-	if work == ^uint64(0) || work > output.maxMemory {
-		return offsets, &LimitError{Resource: "JPEG XR tile output working budget", Limit: output.maxMemory, Required: work}
-	}
-	remaining := output.maxMemory - work
-	var budget *jxrWriteBudget
 	for band := range bands {
 		writer := output.packet[band]
 		if writer == nil || writer.bit%8 != 0 {
@@ -1621,26 +1515,6 @@ func (img *jxrCoefficientImage) writeTile(ctx context.Context, s *jxrStream, til
 			if output.packet[previous] == writer {
 				return offsets, fmt.Errorf("%w: JPEG XR aliased frequency output buffers", ErrInvalid)
 			}
-		}
-		if band == 0 {
-			budget = writer.budget
-		}
-		if writer.budget != budget {
-			return offsets, fmt.Errorf("%w: JPEG XR output packet budget ownership", ErrInvalid)
-		}
-		if budget == nil {
-			if writer.maxMemory > remaining {
-				return offsets, &LimitError{Resource: "JPEG XR tile output packet budget", Limit: remaining, Required: writer.maxMemory}
-			}
-			remaining -= writer.maxMemory
-		} else if band == 0 {
-			if budget.used > budget.limit {
-				return offsets, &LimitError{Resource: "JPEG XR shared packet budget", Limit: budget.limit, Required: budget.used}
-			}
-			if budget.limit > remaining {
-				return offsets, &LimitError{Resource: "JPEG XR shared packet budget", Limit: remaining, Required: budget.limit}
-			}
-			remaining -= budget.limit
 		}
 		offsets[band] = writer.bit / 8
 	}
@@ -1670,7 +1544,7 @@ func (img *jxrCoefficientImage) writeTile(ctx context.Context, s *jxrStream, til
 			}
 			if output.rows[n] == nil {
 				var err error
-				output.rows[n], err = newJXRTileRow(ctx, width, p.plane.channels, output.maxMemory)
+				output.rows[n], err = newJXRTileRow(ctx, width, p.plane.channels)
 				if err != nil {
 					return offsets, err
 				}
@@ -1711,8 +1585,15 @@ func (img *jxrCoefficientImage) writeTile(ctx context.Context, s *jxrStream, til
 					}
 				}
 				scratch.cache = row.current.low
-				if err := p.prepareMacroChecked(ctx, q, lpIndex, hpIndex, m, output.exact, scratch); err != nil {
-					return offsets, err
+				if output.mutableCoeff {
+					if err := p.prepareMacroMutableChecked(ctx, q, lpIndex, hpIndex, m, output.exact, scratch); err != nil {
+						return offsets, err
+					}
+				} else {
+					scratch.hasMaxAbs = false
+					if err := p.prepareMacroChecked(ctx, q, lpIndex, hpIndex, m, output.exact, scratch); err != nil {
+						return offsets, err
+					}
 				}
 				if p.plane.bands != 3 {
 					if !q.useDC && q.lpCount > 1 {
@@ -1741,7 +1622,11 @@ func (img *jxrCoefficientImage) writeTile(ctx context.Context, s *jxrStream, til
 				}
 				if p.plane.bands < 2 {
 					pattern := current.pattern
-					if err := makeJXRHighPatternChecked(&p.plane, scratch.high, hp[n].model.bits, pattern); err != nil {
+					if scratch.hasMaxAbs {
+						if err := makeJXRHighPatternFromMaxAbs(&p.plane, scratch.maxAbs, hp[n].model.bits, pattern); err != nil {
+							return offsets, err
+						}
+					} else if err := makeJXRHighPatternChecked(&p.plane, scratch.high, hp[n].model.bits, pattern); err != nil {
 						return offsets, err
 					}
 					residual := row.residual

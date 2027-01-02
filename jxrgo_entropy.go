@@ -962,7 +962,7 @@ func jxrMakeAbsWriteTable() [2][18]jxrAbsWriteCode {
 	return table
 }
 
-// beginJXRFastBits 在剩余已分配容量及字节预算满足最坏需求时启动六十四位局部寄存器写位缓冲
+// beginJXRFastBits 在剩余已分配容量满足最坏需求时启动六十四位局部寄存器写位缓冲
 // 入参: b 位写入器, maxBytes 本次批量写入的最坏字节上限
 // 返回: jxrFastBits 局部写位寄存器, bool 是否满足快路径条件
 func beginJXRFastBits(b *jxrBitWriter, maxBytes uint64) (jxrFastBits, bool) {
@@ -974,7 +974,7 @@ func beginJXRFastBits(b *jxrBitWriter, maxBytes uint64) (jxrFastBits, bool) {
 		return jxrFastBits{}, false
 	}
 	bytePos := pos >> 3
-	if bytePos+maxBytes+4 > uint64(cap(b.data)) || bytePos+maxBytes > b.maxBytes {
+	if bytePos+maxBytes+4 > uint64(cap(b.data)) {
 		return jxrFastBits{}, false
 	}
 	if !b.noCancel {
@@ -1391,6 +1391,55 @@ func makeJXRHighPatternChecked(p *jxrPlane, values []int32, widths [2]uint8, pat
 				if value >= threshold || value <= -threshold {
 					pat |= 1 << block
 					break
+				}
+			}
+		}
+		pattern[n] = pat
+	}
+	return nil
+}
+
+// makeJXRHighPatternFromMaxAbs 基于已预计算的逐块最大绝对值在常数时间内生成非零块标志，保留逃逸上限检查
+// 入参: p 已校验平面格式, maxAbs 逐分量各物理块最大绝对值数组, widths 亮度及其他分量细化位数, pattern 调用方提供的逐分量标志缓冲
+// 返回: error 逃逸范围错误
+func makeJXRHighPatternFromMaxAbs(p *jxrPlane, maxAbs [][16]int32, widths [2]uint8, pattern []uint16) error {
+	for n := range p.channels {
+		group, blocks := 0, 16
+		if n != 0 {
+			group = 1
+			if p.color == 1 {
+				blocks = 4
+			} else if p.color == 2 {
+				blocks = 8
+			}
+		}
+		width := widths[group]
+		chMax := &maxAbs[n]
+		var pat uint16
+		if width == 0 {
+			for block := range blocks {
+				mapped := block
+				if blocks == 16 {
+					mapped = int(jxrHPBlockOrder[block])
+				}
+				mx := chMax[mapped]
+				if mx == 0 {
+					continue
+				}
+				if int64(mx) > 1<<30+1 {
+					return fmt.Errorf("%w: JPEG XR highpass absolute level escape range", ErrUnsupported)
+				}
+				pat |= 1 << block
+			}
+		} else {
+			threshold := int32(1) << width
+			for block := range blocks {
+				mapped := block
+				if blocks == 16 {
+					mapped = int(jxrHPBlockOrder[block])
+				}
+				if chMax[mapped] >= threshold {
+					pat |= 1 << block
 				}
 			}
 		}

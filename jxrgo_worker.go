@@ -107,23 +107,6 @@ func resolveJXRWorkers(requested, tasks int) int {
 	return min(tasks, normalizeJXRWorkers(requested))
 }
 
-// budgetJXRWorkers 根据可用内存预算与单个工作区开销收缩并发度，最小保底为一
-// 入参: workers 目标并发数, available 可用字节预算, perWorker 单个并发工作区字节开销
-// 返回: int 预算安全范围内的并发数
-func budgetJXRWorkers(workers int, available, perWorker uint64) int {
-	if workers <= 1 || perWorker == 0 {
-		return workers
-	}
-	allowed := available / perWorker
-	if allowed <= 1 {
-		return 1
-	}
-	if allowed < uint64(workers) {
-		return int(allowed)
-	}
-	return workers
-}
-
 // jxrMacroChunkPlan 计算宏块数组并行的有效并发数、每片宏块数与分片总数
 // 入参: total 宏块总数, minChunk 每片最小宏块数, requested 请求并发上限
 // 返回: int 并发数, int 每片大小, int 分片数

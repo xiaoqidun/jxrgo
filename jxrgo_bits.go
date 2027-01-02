@@ -19,7 +19,6 @@ import (
 	"encoding/binary"
 	"fmt"
 	"math"
-	"sync/atomic"
 )
 
 // jxrSafeShortLimit与jxrSafeLongLimit限制十六位和三十二位零溢出快路径的安全输入上界
@@ -86,32 +85,14 @@ type jxrBits struct {
 	refillCount uint32
 }
 
-// jxrSharedWriteBudget 在并发分块编码期间以原子操作共享并约束全部输出缓冲的瞬时总容量
-type jxrSharedWriteBudget struct {
-	limit    uint64
-	used     atomic.Uint64
-	exceeded atomic.Bool
-}
-
-// jxrWriteBudget 记录同次编码各输出缓冲共享的容量上限及已占容量
-type jxrWriteBudget struct {
-	limit  uint64
-	used   uint64
-	shared *jxrSharedWriteBudget
-}
-
-// jxrBitWriter 保存高位优先的编码缓冲、位数、容量限制及首次错误
+// jxrBitWriter 保存高位优先的编码缓冲、位数及首次错误
 type jxrBitWriter struct {
-	ctx              context.Context
-	data             []byte
-	bit              uint64
-	maxBytes         uint64
-	maxMemory        uint64
-	budget           *jxrWriteBudget
-	err              error
-	checks           uint32
-	noCancel         bool
-	maxBytesExceeded bool
+	ctx      context.Context
+	data     []byte
+	bit      uint64
+	err      error
+	checks   uint32
+	noCancel bool
 }
 
 // jxrCode 保存前缀查找表中的符号及实际编码位数
@@ -139,23 +120,16 @@ type jxrArithmetic struct {
 	longWord         bool
 }
 
-// newJXRBitWriter 创建有界位写入器，缓冲增长同时计入旧、新容量
-// 入参: ctx 已规范化Context, maxBytes 输出字节上限, maxMemory 缓冲内存上限
+// newJXRBitWriter 创建高位优先位写入器
+// 入参: ctx 已规范化Context
 // 返回: jxrBitWriter 空写入器，错误保存在err字段中
-func newJXRBitWriter(ctx context.Context, maxBytes, maxMemory uint64) jxrBitWriter {
+func newJXRBitWriter(ctx context.Context) jxrBitWriter {
 	noCancel := ctx == context.Background() || ctx == context.TODO()
-	b := jxrBitWriter{ctx: ctx, maxBytes: min(maxBytes, uint64(^uint(0)>>1), ^uint64(0)/8), maxMemory: maxMemory, noCancel: noCancel}
+	b := jxrBitWriter{ctx: ctx, noCancel: noCancel}
 	if !noCancel {
 		if err := ctx.Err(); err != nil {
 			b.err = err
-			return b
 		}
-	}
-	if maxBytes == 0 {
-		b.maxBytesExceeded = true
-		b.err = &LimitError{Resource: "max output bytes", Limit: 0, Required: 1, Detail: "JPEG XR output buffer budget"}
-	} else if maxMemory == 0 {
-		b.err = &LimitError{Resource: "max memory bytes", Limit: 0, Required: 1, Detail: "JPEG XR output buffer budget"}
 	}
 	return b
 }
@@ -727,65 +701,19 @@ func (b *jxrBits) variableWord() (uint64, uint8) {
 	}
 }
 
-// tryAcquire 在共享上限内原子申请扩容所需瞬时容量，优先满足desired，不足时退化至required
-// 入参: required 最低所需字节数, desired 期望扩容字节数
-// 返回: uint64 实际申请到的容量, bool 是否申请成功
-func (s *jxrSharedWriteBudget) tryAcquire(required, desired uint64) (uint64, bool) {
-	for {
-		cur := s.used.Load()
-		if cur >= s.limit {
-			s.exceeded.Store(true)
-			return 0, false
-		}
-		avail := s.limit - cur
-		grant := desired
-		if grant > avail {
-			grant = required
-		}
-		if grant > avail {
-			s.exceeded.Store(true)
-			return 0, false
-		}
-		if s.used.CompareAndSwap(cur, cur+grant) {
-			return grant, true
-		}
-	}
-}
-
-// release 归还旧缓冲释放出的共享容量
-// 入参: amount 归还字节数
-func (s *jxrSharedWriteBudget) release(amount uint64) {
-	if amount != 0 {
-		s.used.Add(^amount + 1)
-	}
-}
-
-// reset 归还当前缓冲在共享预算中的已占容量并重置写入器状态以便安全回退
+// reset 重置写入器缓冲与位置状态
 func (b *jxrBitWriter) reset() {
-	if b.budget != nil {
-		if old := uint64(cap(b.data)); old != 0 {
-			if b.budget.shared != nil {
-				b.budget.shared.release(old)
-			}
-			if b.budget.used >= old {
-				b.budget.used -= old
-			} else {
-				b.budget.used = 0
-			}
-		}
-	}
 	b.data = nil
 	b.bit = 0
 	b.err = nil
 	b.checks = 0
-	b.maxBytesExceeded = false
 }
 
-// withinFastBudget 检查所需长度是否不超过当前已分配容量与输出字节上限
+// withinFastBudget 检查所需长度是否不超过当前已分配容量
 // 入参: needed 目标长度字节数
 // 返回: bool 是否可直接走无扩容快路径
 func (b *jxrBitWriter) withinFastBudget(needed uint64) bool {
-	return needed <= uint64(cap(b.data)) && needed <= b.maxBytes
+	return needed <= uint64(cap(b.data))
 }
 
 // write 写入不超过三十二位的无符号值，不静默截断超出字段宽度的有效位
@@ -838,8 +766,7 @@ func (b *jxrBitWriter) writeSlow(value uint32, count uint) {
 	}
 	pos := b.bit
 	if pos > ^uint64(0)-uint64(count)-7 {
-		b.maxBytesExceeded = true
-		b.err = &LimitError{Resource: "max output bytes", Limit: b.maxBytes, Required: ^uint64(0), Detail: "JPEG XR output bit count"}
+		b.err = fmt.Errorf("%w: JPEG XR output bit count overflow", ErrInvalid)
 		return
 	}
 	if !b.reserve((pos + uint64(count) + 7) >> 3) {
@@ -898,8 +825,7 @@ func (b *jxrBitWriter) align() {
 	count := uint((8 - b.bit&7) & 7)
 	pos := b.bit
 	if pos > ^uint64(0)-uint64(count)-7 {
-		b.maxBytesExceeded = true
-		b.err = &LimitError{Resource: "max output bytes", Limit: b.maxBytes, Required: ^uint64(0), Detail: "JPEG XR output bit count"}
+		b.err = fmt.Errorf("%w: JPEG XR output bit count overflow", ErrInvalid)
 		return
 	}
 	needed := (pos + uint64(count) + 7) >> 3
@@ -926,76 +852,31 @@ func (b *jxrBitWriter) variableWord(value uint64) {
 	}
 }
 
-// reserve 在分配前检查输出及增长期间的缓冲容量，不改变已有编码数据
+// reserve 在分配前防止整型溢出并按倍增策略扩容输出缓冲，不改变已有编码数据
 // 入参: required 所需字节数
 // 返回: bool 是否可继续写入，失败原因保存在err字段中
 func (b *jxrBitWriter) reserve(required uint64) bool {
-	if required > b.maxBytes {
-		b.maxBytesExceeded = true
-		b.err = &LimitError{Resource: "max output bytes", Limit: b.maxBytes, Required: required, Detail: "JPEG XR encoded output budget"}
-		return false
-	}
-	if required > b.maxMemory || uint64(cap(b.data)) > b.maxMemory {
-		if b.budget != nil && b.budget.shared != nil {
-			b.budget.shared.exceeded.Store(true)
-		}
-		b.err = &LimitError{Resource: "max memory bytes", Limit: b.maxMemory, Required: max(required, uint64(cap(b.data))), Detail: "JPEG XR encoded output budget"}
-		return false
-	}
-	if b.budget != nil && (b.budget.used > b.budget.limit || uint64(cap(b.data)) > b.budget.used) {
-		if b.budget.shared != nil {
-			b.budget.shared.exceeded.Store(true)
-		}
-		b.err = &LimitError{Resource: "max memory bytes", Limit: b.budget.limit, Required: max(b.budget.used, uint64(cap(b.data))), Detail: "JPEG XR shared output budget"}
+	maxAddressable := min(uint64(^uint(0)>>1), ^uint64(0)/8)
+	if required > maxAddressable {
+		b.err = fmt.Errorf("%w: JPEG XR output address overflow", ErrInvalid)
 		return false
 	}
 	if required > uint64(cap(b.data)) {
 		old := uint64(cap(b.data))
-		capacity := max(required, min(b.maxBytes, max(uint64(512), old*2)))
-		available := b.maxMemory - old
-		if b.budget != nil && b.budget.shared != nil {
-			if capacity > available {
-				capacity = required
+		capacity := uint64(512)
+		if old > capacity/2 {
+			if old > maxAddressable/2 {
+				capacity = maxAddressable
+			} else {
+				capacity = old * 2
 			}
-			if capacity > available {
-				b.budget.shared.exceeded.Store(true)
-				b.err = &LimitError{Resource: "max memory bytes", Limit: b.maxMemory, Required: jxrSaturatedAdd(old, required), Detail: "JPEG XR output growth memory"}
-				return false
-			}
-			granted, ok := b.budget.shared.tryAcquire(required, capacity)
-			if !ok {
-				b.err = &LimitError{Resource: "max memory bytes", Limit: b.budget.shared.limit, Required: jxrSaturatedAdd(b.budget.shared.used.Load(), required), Detail: "JPEG XR output growth memory"}
-				return false
-			}
-			next := make([]byte, int(required), int(granted))
-			copy(next, b.data)
-			b.data = next
-			b.budget.shared.release(old)
-			b.budget.used += granted - old
-			return true
 		}
-		if b.budget != nil {
-			available = min(available, b.budget.limit-b.budget.used)
-		}
-		if capacity > available {
+		if capacity < required {
 			capacity = required
-		}
-		if capacity > available {
-			limit := b.maxMemory
-			used := old
-			if b.budget != nil && b.budget.limit-b.budget.used < b.maxMemory-old {
-				limit = b.budget.limit
-				used = b.budget.used
-			}
-			b.err = &LimitError{Resource: "max memory bytes", Limit: limit, Required: jxrSaturatedAdd(used, required), Detail: "JPEG XR output growth memory"}
-			return false
 		}
 		next := make([]byte, int(required), int(capacity))
 		copy(next, b.data)
 		b.data = next
-		if b.budget != nil {
-			b.budget.used += capacity - old
-		}
 	} else {
 		b.data = b.data[:int(required)]
 	}
@@ -1019,9 +900,9 @@ func (b *jxrBitWriter) appendBytes(data []byte) {
 		}
 	}
 	start := b.bit >> 3
-	if uint64(len(data)) > b.maxBytes || start > b.maxBytes-uint64(len(data)) {
-		b.maxBytesExceeded = true
-		b.err = &LimitError{Resource: "max output bytes", Limit: b.maxBytes, Required: jxrSaturatedAdd(start, uint64(len(data))), Detail: "JPEG XR output byte count"}
+	maxAddressable := min(uint64(^uint(0)>>1), ^uint64(0)/8)
+	if uint64(len(data)) > maxAddressable || start > maxAddressable-uint64(len(data)) {
+		b.err = fmt.Errorf("%w: JPEG XR output byte count overflow", ErrInvalid)
 		return
 	}
 	if !b.reserve(start + uint64(len(data))) {

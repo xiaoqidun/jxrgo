@@ -32,7 +32,6 @@ type Decoder struct {
 	data                     []byte
 	borrowed                 bool
 	source                   jxrRasterSource
-	limits                   Limits
 	info                     Info
 	closed                   bool
 	singleImage              bool
@@ -43,7 +42,6 @@ type Decoder struct {
 	decodeBand               Band
 	workers                  int
 	fileInput                *jxrReaderAt
-	inputExtra               uint64
 	dirOffsets               []uint64
 	dirScanned               bool
 }
@@ -68,10 +66,9 @@ func init() {
 	image.RegisterFormat("jxr", "WMPHOTO\x00", Decode, DecodeConfig)
 }
 
-// NewDecoder 读取有界输入并检查容器文件或独立码流的头部，不重建像素
-// 返回前预留常驻输入、索引和一份Info副本的总容量，不计调用方继续持有的既往返回值
-// 入参: ctx Context，nil采用Background, r 输入流, opts 解码选项，nil采用默认上限
-// 返回: *Decoder 解码器, error 输入、结构、能力、资源或取消错误
+// NewDecoder 读取输入并检查容器文件或独立码流的头部，不重建像素
+// 入参: ctx Context，nil采用Background, r 输入流, opts 解码选项，nil采用默认配置
+// 返回: *Decoder 解码器, error 输入、结构、能力或取消错误
 func NewDecoder(ctx context.Context, r io.Reader, opts *DecodeOptions) (*Decoder, error) {
 	if ctx == nil {
 		ctx = context.Background()
@@ -102,14 +99,14 @@ func newDecoder(ctx context.Context, r io.Reader, opts *DecodeOptions) (*Decoder
 
 // newDecoderStreamResolved 从流式输入独立复制数据并构建解码器，对已知长度字节读取器执行单次精确分配以避免扩容拷贝
 // 入参: ctx 已规范化Context, r 输入流, resolved 已规范化解码选项, warning 并发安全警告回调
-// 返回: *Decoder 解码器, error 输入、结构、能力、资源或取消错误
+// 返回: *Decoder 解码器, error 输入、结构、能力或取消错误
 func newDecoderStreamResolved(ctx context.Context, r io.Reader, resolved DecodeOptions, warning func(Diagnostic)) (*Decoder, error) {
 	var data []byte
 	var err error
 	if src, ok := jxrInspectSliceReader(r); ok {
-		data, err = copyDecoderSlice(ctx, src, resolved.Limits)
+		data, err = copyDecoderSlice(ctx, src)
 	} else {
-		data, err = readDecoderInput(&decoderInput{ctx: ctx, source: r}, resolved.Limits)
+		data, err = readDecoderInput(&decoderInput{ctx: ctx, source: r})
 	}
 	if err != nil {
 		return nil, err
@@ -117,11 +114,8 @@ func newDecoderStreamResolved(ctx context.Context, r io.Reader, resolved DecodeO
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	if uint64(cap(data)) > resolved.Limits.MaxMemoryBytes {
-		return nil, &LimitError{Resource: "max memory bytes", Limit: resolved.Limits.MaxMemoryBytes, Required: uint64(cap(data)), Detail: "decoder retained input memory"}
-	}
-	parser := jxrParser{ctx: ctx, limit: resolved.Limits.MaxMemoryBytes - uint64(cap(data)), legacyHighpassPrediction: resolved.LegacyHighpassPrediction, warning: warning}
-	source, err := parser.rasterSource(data, resolved.Limits.MaxPixels)
+	parser := jxrParser{ctx: ctx, legacyHighpassPrediction: resolved.LegacyHighpassPrediction, warning: warning}
+	source, err := parser.rasterSource(data)
 	if err != nil {
 		return nil, err
 	}
@@ -135,13 +129,9 @@ func newDecoderStreamResolved(ctx context.Context, r io.Reader, resolved DecodeO
 	if err != nil {
 		return nil, err
 	}
-	extra := uint64(cap(source.container.exif)) + uint64(cap(source.container.gps))
-	decoder := &Decoder{data: data, source: source, limits: resolved.Limits, info: info, inputExtra: extra, legacyHighpassPrediction: resolved.LegacyHighpassPrediction, keepOrientation: resolved.KeepOrientation, warning: warning, diagnostics: parser.diagnostics}
+	decoder := &Decoder{data: data, source: source, info: info, legacyHighpassPrediction: resolved.LegacyHighpassPrediction, keepOrientation: resolved.KeepOrientation, warning: warning, diagnostics: parser.diagnostics}
 	decoder.setWorkers(resolved.Workers)
 	decoder.setDecodeBand(resolved.Band)
-	if err := decoder.checkInfoCopy(); err != nil {
-		return nil, err
-	}
 	parser.emitWarnings()
 	return decoder, nil
 }
@@ -190,20 +180,16 @@ func jxrInspectRandomReader(r io.Reader) (io.ReaderAt, uint64, int64, bool) {
 	return ra, uint64(cur), end - cur, true
 }
 
-// copyDecoderSlice 在输入及内存预算内一次性精确复制只读切片，消除流式读取的多次扩容拷贝
-// 入参: ctx 已规范化Context, src 原始未读字节切片, limits 输入与内存上限
-// 返回: []byte 独立字节副本, error 超限或取消错误
-func copyDecoderSlice(ctx context.Context, src []byte, limits Limits) ([]byte, error) {
+// copyDecoderSlice 一次性精确复制只读切片，消除流式读取的多次扩容拷贝
+// 入参: ctx 已规范化Context, src 原始未读字节切片
+// 返回: []byte 独立字节副本, error 地址溢出或取消错误
+func copyDecoderSlice(ctx context.Context, src []byte) ([]byte, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
 	n := uint64(len(src))
-	limit := min(limits.MaxInputBytes, uint64(^uint(0)>>1)-1)
-	if n > limit {
-		return nil, &LimitError{Resource: "max input bytes", Limit: limit, Required: n, Detail: "input byte budget"}
-	}
-	if n > limits.MaxMemoryBytes {
-		return nil, &LimitError{Resource: "max memory bytes", Limit: limits.MaxMemoryBytes, Required: n, Detail: "input copy memory"}
+	if n > uint64(^uint(0)>>1)-1 {
+		return nil, fmt.Errorf("%w: input byte capacity", ErrInvalid)
 	}
 	if n == 0 {
 		return nil, nil
@@ -213,12 +199,12 @@ func copyDecoderSlice(ctx context.Context, src []byte, limits Limits) ([]byte, e
 	return dst, nil
 }
 
-// parseJXRDecodeOptions 校验并规范化公开解码选项，未提供时填充默认上限与全频带配置
+// parseJXRDecodeOptions 校验并规范化公开解码选项，未提供时填充默认全频带配置
 // 入参: opts 调用方可选解码选项
 // 返回: DecodeOptions 已规范化选项副本, func(Diagnostic) 并发安全警告回调, error 参数错误
 func parseJXRDecodeOptions(opts *DecodeOptions) (DecodeOptions, func(Diagnostic), error) {
 	if opts == nil {
-		return DecodeOptions{Limits: DefaultLimits(), Band: BandAll}, nil, nil
+		return DecodeOptions{Band: BandAll}, nil, nil
 	}
 	if opts.Workers < 0 {
 		return DecodeOptions{}, nil, fmt.Errorf("%w: negative decode workers", ErrInvalid)
@@ -226,9 +212,7 @@ func parseJXRDecodeOptions(opts *DecodeOptions) (DecodeOptions, func(Diagnostic)
 	if opts.Band > BandDC {
 		return DecodeOptions{}, nil, fmt.Errorf("%w: decode band", ErrInvalid)
 	}
-	resolved := *opts
-	resolved.Limits = opts.Limits.normalized()
-	return resolved, syncJXRWarning(opts.Warning), nil
+	return *opts, syncJXRWarning(opts.Warning), nil
 }
 
 // syncJXRWarning 包装可恢复诊断回调以支持多子解码器并发上报
@@ -246,16 +230,12 @@ func syncJXRWarning(warning func(Diagnostic)) func(Diagnostic) {
 	}
 }
 
-// readDecoderInput 在增长缓冲区前检查新旧容量及读取缓冲的总内存，不无限等待无进展输入
-// 入参: source 输入流, limits 输入及内存上限
-// 返回: []byte 独立输入数据, error 读取、资源或无进展错误
-func readDecoderInput(source io.Reader, limits Limits) ([]byte, error) {
-	limit := min(limits.MaxInputBytes, uint64(^uint(0)>>1)-1)
-	bufferSize := min(uint64(32<<10), limit+1, limits.MaxMemoryBytes/2)
-	if bufferSize == 0 {
-		return nil, &LimitError{Resource: "max memory bytes", Limit: limits.MaxMemoryBytes, Required: 2, Detail: "input buffer memory"}
-	}
-	buffer, bufPool := getJXRByteBuf(int(bufferSize))
+// readDecoderInput 读取完整输入流并防地址空间溢出，不无限等待无进展输入
+// 入参: source 输入流
+// 返回: []byte 独立输入数据, error 读取、溢出或无进展错误
+func readDecoderInput(source io.Reader) ([]byte, error) {
+	limit := uint64(^uint(0)>>1) - 1
+	buffer, bufPool := getJXRByteBuf(32 << 10)
 	defer putJXRByteBuf(bufPool)
 	var data []byte
 	idle := 0
@@ -270,20 +250,13 @@ func readDecoderInput(source io.Reader, limits Limits) ([]byte, error) {
 			return nil, err
 		}
 		if uint64(n) > remaining {
-			return nil, &LimitError{Resource: "max input bytes", Limit: limit, Required: uint64(len(data)) + uint64(n), Detail: "input byte budget"}
+			return nil, fmt.Errorf("%w: input byte capacity", ErrInvalid)
 		}
 		if n != 0 {
 			idle = 0
 			required := uint64(len(data) + n)
 			if required > uint64(cap(data)) {
 				capacity := max(required, min(limit, max(uint64(512), uint64(cap(data))*2)))
-				available := limits.MaxMemoryBytes - bufferSize - uint64(cap(data))
-				if capacity > available {
-					capacity = required
-				}
-				if capacity > available {
-					return nil, &LimitError{Resource: "max memory bytes", Limit: limits.MaxMemoryBytes, Required: jxrSaturatedAdd(jxrSaturatedAdd(bufferSize, uint64(cap(data))), required), Detail: "input growth memory"}
-				}
 				next := make([]byte, len(data), int(capacity))
 				copy(next, data)
 				data = next
@@ -485,18 +458,15 @@ func decodeConfigContext(ctx context.Context, r io.Reader, opts *DecodeOptions) 
 	if ra, base, size, ok := jxrInspectRandomReader(r); ok {
 		return decodeConfigAtResolved(ctx, ra, base, size, resolved, warning)
 	}
-	data, err := readDecoderInput(&decoderInput{ctx: ctx, source: r}, resolved.Limits)
+	data, err := readDecoderInput(&decoderInput{ctx: ctx, source: r})
 	if err != nil {
 		return image.Config{}, err
 	}
 	if err := ctx.Err(); err != nil {
 		return image.Config{}, err
 	}
-	if uint64(cap(data)) > resolved.Limits.MaxMemoryBytes {
-		return image.Config{}, &LimitError{Resource: "max memory bytes", Limit: resolved.Limits.MaxMemoryBytes, Required: uint64(cap(data)), Detail: "decoder retained input memory"}
-	}
-	parser := jxrParser{ctx: ctx, limit: resolved.Limits.MaxMemoryBytes - uint64(cap(data)), legacyHighpassPrediction: resolved.LegacyHighpassPrediction, configOnly: true, warning: warning}
-	source, err := parser.rasterSource(data, resolved.Limits.MaxPixels)
+	parser := jxrParser{ctx: ctx, legacyHighpassPrediction: resolved.LegacyHighpassPrediction, configOnly: true, warning: warning}
+	source, err := parser.rasterSource(data)
 	if err != nil {
 		return image.Config{}, err
 	}
@@ -556,7 +526,6 @@ func (d *Decoder) setDecodeBand(band Band) {
 }
 
 // Info 返回方向变换后的图像信息副本，关闭后或接收者为nil时返回零值
-// 构造时已检查常驻存储与单份副本的预算，调用方持有的既往副本不计入后续操作预算
 // 返回: Info 图像信息
 func (d *Decoder) Info() Info {
 	if d == nil {
@@ -567,24 +536,10 @@ func (d *Decoder) Info() Info {
 	return cloneInfo(d.info)
 }
 
-// checkInfoCopy 检查常驻输入、头部及单份公开元数据副本的总活动容量，不分配副本
-// 返回: error 容量不足时返回资源错误
-func (d *Decoder) checkInfoCopy() error {
-	retained := d.inputWork() + d.retainedHeaderWork()
-	work := uint64(len(d.info.Components))*128 + uint64(len(d.info.ICCProfile)) + uint64(len(d.info.EXIF)) + uint64(len(d.info.GPS)) + uint64(len(d.info.XMP)) + uint64(len(d.info.IPTC)) + jxrDescriptionWork(d.info.Description)
-	if d.info.ColorEncoding != nil {
-		work += 4
-	}
-	if retained > d.limits.MaxMemoryBytes || work > d.limits.MaxMemoryBytes-retained {
-		return &LimitError{Resource: "max memory bytes", Limit: d.limits.MaxMemoryBytes, Required: jxrSaturatedAdd(retained, work), Detail: "JPEG XR metadata copy memory"}
-	}
-	return nil
-}
-
-// Decode 在工作预算内重建原生分量，不进行ICC转换、解除预乘或显示范围裁剪
-// 各解码阶段响应取消且取消后可重新解码，按工作内存预算自动选择整帧或行流重建
+// Decode 重建原生分量，不进行ICC转换、解除预乘或显示范围裁剪
+// 各解码阶段响应取消且取消后可重新解码，自动选择整帧或行流重建
 // 入参: ctx Context，nil采用Background
-// 返回: *Raster 原生分量图像, error 数据、能力、资源、关闭或取消错误
+// 返回: *Raster 原生分量图像, error 数据、能力、关闭或取消错误
 func (d *Decoder) Decode(ctx context.Context) (*Raster, error) {
 	if d == nil {
 		return nil, ErrClosed
@@ -594,26 +549,17 @@ func (d *Decoder) Decode(ctx context.Context) (*Raster, error) {
 	}
 	d.mu.Lock()
 	defer d.mu.Unlock()
-	raster, err := d.decodeLocked(ctx, 0)
+	raster, err := d.decodeLocked(ctx)
 	if err != nil {
 		return nil, wrapJXRError("Decoder.Decode", err)
 	}
 	return raster, nil
 }
 
-// decodeReserved 在工作预算内预留额外输出容量后重建首图，不修改解码器自身上限
-// 入参: ctx 已规范化Context, extra 额外预留字节数
-// 返回: *Raster 原生分量图像, error 数据、能力、资源、关闭或取消错误
-func (d *Decoder) decodeReserved(ctx context.Context, extra uint64) (*Raster, error) {
-	d.mu.Lock()
-	defer d.mu.Unlock()
-	return d.decodeLocked(ctx, extra)
-}
-
-// decodeLocked 在调用方持有解码器锁时重建首图，供显式图像选择与显示路径共用相同资源规则
-// 入参: ctx 已规范化Context, extra 额外预留字节数
-// 返回: *Raster 原生图像, error 结构、资源、取消或关闭错误
-func (d *Decoder) decodeLocked(ctx context.Context, extra uint64) (*Raster, error) {
+// decodeLocked 在调用方持有解码器锁时重建首图，供显式图像选择与显示路径共用
+// 入参: ctx 已规范化Context
+// 返回: *Raster 原生图像, error 结构、取消或关闭错误
+func (d *Decoder) decodeLocked(ctx context.Context) (*Raster, error) {
 	if d.closed {
 		return nil, ErrClosed
 	}
@@ -626,41 +572,16 @@ func (d *Decoder) decodeLocked(ctx context.Context, extra uint64) (*Raster, erro
 		return nil, fmt.Errorf("%w: uninitialized decoder", ErrInvalid)
 	}
 	if d.source.container.uncompressed {
-		return d.decodeUncompressedLocked(ctx, d.info.Bounds, extra)
+		return d.decodeUncompressedLocked(ctx, d.info.Bounds)
 	}
-	if extra >= d.limits.MaxMemoryBytes {
-		return nil, &LimitError{Resource: "max memory bytes", Limit: d.limits.MaxMemoryBytes, Required: jxrSaturatedAdd(extra, 1), Detail: "decoding memory budget"}
-	}
-	memoryLimit := d.limits.MaxMemoryBytes - extra
-	stride := d.info.Channels
-	if d.info.Alpha {
-		stride++
-	}
-	width := d.source.sampleBytes()
-	pixels := uint64(d.info.Bounds.Dx()) * uint64(d.info.Bounds.Dy())
-	retained := d.inputWork() + uint64(len(d.info.ICCProfile)) + uint64(len(d.info.EXIF)) + uint64(len(d.info.GPS)) + uint64(len(d.info.XMP)) + uint64(len(d.info.IPTC)) + jxrDescriptionWork(d.source.container.description) + jxrDescriptionWork(d.info.Description)*2 + uint64(cap(d.source.container.profiles))*4
-	if d.info.ColorEncoding != nil {
-		retained += 4
-	}
-	full, ok := jxrWorkTotal(^uint64(0), retained, d.source.decodeWork())
-	if !ok {
-		full = ^uint64(0)
-	}
-	plan, output, err := d.planDecodeRows(ctx, full, extra)
+	plan, useRows, err := d.planDecodeRows(ctx)
 	if err != nil {
 		return nil, err
 	}
-	if output != 0 {
-		return d.decodeRows(ctx, plan, output)
+	if useRows {
+		return d.decodeRows(ctx, plan)
 	}
-	if retained > memoryLimit || d.source.decodeWork() > memoryLimit-retained {
-		return nil, &LimitError{Resource: "max memory bytes", Limit: d.limits.MaxMemoryBytes, Required: jxrSaturatedAdd(extra, jxrSaturatedAdd(retained, d.source.decodeWork())), Detail: "decoding memory budget"}
-	}
-	units := (uint64(stride)*width + 7) / 8
-	if pixels > ^uint64(0)/units {
-		return nil, &LimitError{Resource: "max pixels", Limit: ^uint64(0) / units, Required: pixels, Detail: "output capacity"}
-	}
-	raster, err := d.source.decodeContext(ctx, pixels*units, memoryLimit-retained)
+	raster, err := d.source.decodeContext(ctx)
 	if err != nil {
 		return nil, err
 	}
@@ -680,7 +601,7 @@ func (d *Decoder) Close() error {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	d.data, d.borrowed, d.source, d.info, d.closed = nil, false, jxrRasterSource{}, Info{}, true
-	d.fileInput, d.inputExtra, d.diagnostics = nil, 0, nil
+	d.fileInput, d.diagnostics = nil, nil
 	d.dirOffsets, d.dirScanned = nil, false
 	return nil
 }
@@ -710,38 +631,38 @@ func (source *jxrRasterSource) setWorkers(workers int) {
 	}
 }
 
-// rasterSource 在共享预算内检查容器尺寸、像素格式、频带及透明度布局
-// 入参: data 完整JPEG XR文件, maxPixels 输出像素预算
-// 返回: jxrRasterSource 已绑定图像源, error 数据、能力或资源错误
-func (parser *jxrParser) rasterSource(data []byte, maxPixels uint64) (jxrRasterSource, error) {
+// rasterSource 检查容器尺寸、像素格式、频带及透明度布局
+// 入参: data 完整JPEG XR文件
+// 返回: jxrRasterSource 已绑定图像源, error 数据或能力错误
+func (parser *jxrParser) rasterSource(data []byte) (jxrRasterSource, error) {
 	var source jxrRasterSource
 	var err error
 	if len(data) >= 8 && string(data[:8]) == "WMPHOTO\x00" {
-		return parser.codedSource(data, maxPixels)
+		return parser.codedSource(data)
 	}
 	source.format = FormatJXR
-	source.container, err = parser.container(data, maxPixels)
+	source.container, err = parser.container(data)
 	if err != nil {
 		return source, err
 	}
-	return parser.containerSource(&source.container, maxPixels)
+	return parser.containerSource(&source.container)
 }
 
-// containerSource 校验容器及独立码流绑定，共用主流和独立透明度的解析预算
-// 入参: container 图像容器, maxPixels 输出像素预算
-// 返回: jxrRasterSource 已绑定图像源, error 数据、能力或资源错误
-func (parser *jxrParser) containerSource(container *jxrContainer, maxPixels uint64) (jxrRasterSource, error) {
+// containerSource 校验容器及独立码流绑定
+// 入参: container 图像容器
+// 返回: jxrRasterSource 已绑定图像源, error 数据或能力错误
+func (parser *jxrParser) containerSource(container *jxrContainer) (jxrRasterSource, error) {
 	source := jxrRasterSource{container: *container, format: FormatJXR}
 	var err error
 	c := &source.container
 	if c.uncompressed {
 		return parser.bindUncompressedSource(source)
 	}
-	source.primary, err = parser.streamView(c.image, c.imageInput, parser.imageOffset, maxPixels)
+	source.primary, err = parser.streamView(c.image, c.imageInput, parser.imageOffset)
 	if err != nil {
 		return source, err
 	}
-	return parser.bindContainerSource(source, maxPixels)
+	return parser.bindContainerSource(source)
 }
 
 // bindUncompressedSource 校验无压缩容器的像素格式、尺寸对齐、主区与独立透明度字节长度
@@ -778,9 +699,9 @@ func (parser *jxrParser) bindUncompressedSource(source jxrRasterSource) (jxrRast
 }
 
 // bindContainerSource 校验已经定位的主码流与容器的对应关系，独立透明度仍按原语法读取
-// 入参: source 含已解析主码流的容器, maxPixels 输出像素预算
-// 返回: jxrRasterSource 已绑定图像源, error 数据、能力或资源错误
-func (parser *jxrParser) bindContainerSource(source jxrRasterSource, maxPixels uint64) (jxrRasterSource, error) {
+// 入参: source 含已解析主码流的容器
+// 返回: jxrRasterSource 已绑定图像源, error 数据或能力错误
+func (parser *jxrParser) bindContainerSource(source jxrRasterSource) (jxrRasterSource, error) {
 	c := &source.container
 	s := &source.primary
 	h := &s.header
@@ -811,7 +732,7 @@ func (parser *jxrParser) bindContainerSource(source jxrRasterSource, maxPixels u
 		if h.alpha || !c.format.alpha {
 			return source, fmt.Errorf("%w: JPEG XR separate primary alpha layout", ErrInvalid)
 		}
-		alpha, err := parser.streamView(c.alpha, c.alphaInput, parser.alphaOffset, maxPixels)
+		alpha, err := parser.streamView(c.alpha, c.alphaInput, parser.alphaOffset)
 		if err != nil {
 			return source, err
 		}
@@ -827,15 +748,6 @@ func (parser *jxrParser) bindContainerSource(source jxrRasterSource, maxPixels u
 	}
 	if c.format.channels > 8 {
 		return source, fmt.Errorf("%w: JPEG XR raster color format", ErrUnsupported)
-	}
-	if len(c.profiles) != 0 {
-		profileChannels := c.format.channels
-		if c.format.alpha {
-			profileChannels++
-		}
-		if err := s.checkProfileList(c.profiles, c.format.alpha, profileChannels); err != nil {
-			return source, err
-		}
 	}
 	return source, nil
 }
@@ -890,7 +802,7 @@ func (source *jxrRasterSource) decodeWork() uint64 {
 		return ^uint64(0)
 	}
 	channels := max(3, source.primary.primary.channels, source.container.format.channels)
-	if channels > rasterMaxComponents || channels < 1 {
+	if channels < 1 {
 		return ^uint64(0)
 	}
 	auxiliary := uint64(channels)*12 + 256
@@ -914,9 +826,9 @@ func (source *jxrRasterSource) decodeWork() uint64 {
 }
 
 // decodeContext 从已校验索引重建像素，复用头部及分块索引并响应取消
-// 入参: ctx Context, maxPixels 剩余RGBA64等价输出容量, maxWork 重建及原生输出的工作字节上限
-// 返回: *Raster 原生分量图像, error 重建、数据、资源或取消错误
-func (source *jxrRasterSource) decodeContext(ctx context.Context, maxPixels, maxWork uint64) (*Raster, error) {
+// 入参: ctx Context
+// 返回: *Raster 原生分量图像, error 重建、数据或取消错误
+func (source *jxrRasterSource) decodeContext(ctx context.Context) (*Raster, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
@@ -927,20 +839,10 @@ func (source *jxrRasterSource) decodeContext(ctx context.Context, maxPixels, max
 	}
 	count := uint64(c.width) * uint64(c.height)
 	bytesPerSample := source.sampleBytes()
-	units := (uint64(stride)*bytesPerSample + 7) / 8
-	if count > maxPixels/units {
-		return nil, &LimitError{Resource: "max pixels", Limit: maxPixels / units, Required: count, Detail: "JPEG XR output storage"}
-	}
 	if count > uint64(^uint(0)>>1)/(bytesPerSample*uint64(stride)) {
-		return nil, &LimitError{Resource: "max memory bytes", Limit: uint64(^uint(0) >> 1), Required: jxrSaturatedMul(count, bytesPerSample*uint64(stride)), Detail: "JPEG XR output storage"}
+		return nil, fmt.Errorf("%w: JPEG XR output storage", ErrInvalid)
 	}
-	budgetLimit := min(maxWork, uint64(^uint(0)>>1))
-	decodeWork := source.decodeWork()
-	if decodeWork > budgetLimit {
-		return nil, &LimitError{Resource: "max memory bytes", Limit: budgetLimit, Required: decodeWork, Detail: "JPEG XR combined decoding storage"}
-	}
-	slack := budgetLimit - decodeWork
-	state, err := source.primary.coefficientsContext(ctx, c.image, jxrSaturatedAdd(slack, source.primary.coefficientWork()))
+	state, err := source.primary.coefficientsContext(ctx, c.image)
 	if err != nil {
 		return nil, err
 	}
@@ -951,7 +853,7 @@ func (source *jxrRasterSource) decodeContext(ctx context.Context, maxPixels, max
 	}
 	alphaHeader, alphaPlane := &state.header, state.alpha
 	if source.alpha != nil {
-		alphaState, err := source.alpha.coefficientsContext(ctx, c.alpha, jxrSaturatedAdd(slack, source.alpha.coefficientWork()))
+		alphaState, err := source.alpha.coefficientsContext(ctx, c.alpha)
 		if err != nil {
 			return nil, err
 		}
@@ -968,14 +870,14 @@ func (source *jxrRasterSource) decodeContext(ctx context.Context, maxPixels, max
 		}
 	}
 	if c.format.color == 1 || c.format.color == 2 {
-		return source.decodeSubsampled(ctx, state, views, alphaView, alphaHeader, alphaPlane, maxPixels)
+		return source.decodeSubsampled(ctx, state, views, alphaView, alphaHeader, alphaPlane)
 	}
 	width, height := int(c.width), int(c.height)
 	if c.transform&4 != 0 {
 		width, height = height, width
 	}
 	bounds := image.Rect(0, 0, width, height)
-	pixels, err := newImageComponents(bounds, c.format.channels, c.format.alpha, bytesPerSample, maxPixels)
+	pixels, err := newImageComponents(bounds, c.format.channels, c.format.alpha, bytesPerSample)
 	if err != nil {
 		return nil, err
 	}
@@ -2339,10 +2241,10 @@ func (d *Decoder) Config() image.Config {
 	}
 }
 
-// DecodeDisplay 在当前解码器资源上限内直接解码为标准sRGB显示图像
+// DecodeDisplay 直接解码为标准sRGB显示图像
 // 八位无符号灰度、RGB与非预乘RGBA直出*image.Gray、*image.RGBA或*image.NRGBA；其余按十六位*image.NRGBA64输出
 // 入参: ctx Context，nil采用Background
-// 返回: image.Image 标准显示图像, error 解码、颜色、资源或取消错误
+// 返回: image.Image 标准显示图像, error 解码、颜色或取消错误
 func (d *Decoder) DecodeDisplay(ctx context.Context) (image.Image, error) {
 	if ctx == nil {
 		ctx = context.Background()
@@ -2356,7 +2258,7 @@ func (d *Decoder) DecodeDisplay(ctx context.Context) (image.Image, error) {
 
 // decodeDisplayImage 在已打开解码器上执行标准sRGB图像解码及显示映射
 // 入参: ctx 已规范化Context
-// 返回: image.Image 标准显示图像, error 解码、颜色、资源或取消错误
+// 返回: image.Image 标准显示图像, error 解码、颜色或取消错误
 func (d *Decoder) decodeDisplayImage(ctx context.Context) (image.Image, error) {
 	info := d.info
 	bounds := info.Bounds
@@ -2364,22 +2266,20 @@ func (d *Decoder) decodeDisplayImage(ctx context.Context) (image.Image, error) {
 	maxInt := uint64(^uint(0) >> 1)
 	target, bpp := jxrConfigDisplayTarget(info)
 	if count > maxInt/bpp {
-		return nil, &LimitError{Resource: "max memory bytes", Limit: maxInt, Required: jxrSaturatedMul(count, bpp), Detail: "display image memory"}
+		return nil, fmt.Errorf("%w: display image memory", ErrInvalid)
 	}
-	outBytes := count * bpp
-	if outBytes >= d.limits.MaxMemoryBytes {
-		return nil, &LimitError{Resource: "max memory bytes", Limit: d.limits.MaxMemoryBytes, Required: jxrSaturatedAdd(outBytes, 1), Detail: "display image memory"}
-	}
-	mapping, err := jxrManagedRasterDisplay(ctx, info, d.limits.MaxMemoryBytes-outBytes, 0, IntentRelative)
+	mapping, err := jxrManagedRasterDisplay(ctx, info, 0, IntentRelative)
 	if err != nil {
 		return nil, err
 	}
-	if img, done, err := d.decodeDisplayDirect(ctx, mapping, target, outBytes); err != nil {
+	if img, done, err := d.decodeDisplayDirect(ctx, mapping, target); err != nil {
 		return nil, err
 	} else if done {
 		return img, nil
 	}
-	raster, err := d.decodeReserved(ctx, outBytes)
+	d.mu.Lock()
+	raster, err := d.decodeLocked(ctx)
+	d.mu.Unlock()
 	if err != nil {
 		return nil, err
 	}
@@ -2389,14 +2289,11 @@ func (d *Decoder) decodeDisplayImage(ctx context.Context) (image.Image, error) {
 	return renderJXRDisplay(ctx, raster, info, mapping, ResampleNearest, nil)
 }
 
-// decodeUncompressedLocked 在持有锁时按指定显示区域解码无压缩容器图像，并严格计入常驻、输出及行缓冲预算
-// 入参: ctx 已规范化Context, region 显示方向的目标区域, extra 调用方额外预留字节数
-// 返回: *Raster 原生区域或整图, error 几何、数据、读取、资源或取消错误
-func (d *Decoder) decodeUncompressedLocked(ctx context.Context, region image.Rectangle, extra uint64) (*Raster, error) {
-	if extra >= d.limits.MaxMemoryBytes {
-		return nil, &LimitError{Resource: "max memory bytes", Limit: d.limits.MaxMemoryBytes, Required: jxrSaturatedAdd(extra, 1), Detail: "uncompressed decoding memory budget"}
-	}
-	info, outputWork, err := jxrRegionInfo(d.info, region)
+// decodeUncompressedLocked 在持有锁时按指定显示区域解码无压缩容器图像
+// 入参: ctx 已规范化Context, region 显示方向的目标区域
+// 返回: *Raster 原生区域或整图, error 几何、数据、读取或取消错误
+func (d *Decoder) decodeUncompressedLocked(ctx context.Context, region image.Rectangle) (*Raster, error) {
+	info, err := jxrRegionInfo(d.info, region)
 	if err != nil {
 		return nil, err
 	}
@@ -2405,15 +2302,10 @@ func (d *Decoder) decodeUncompressedLocked(ctx context.Context, region image.Rec
 	if err != nil {
 		return nil, err
 	}
-	rowWork := layout.rowBufferWork()
-	retained := d.inputWork() + d.retainedHeaderWork()
-	if _, ok := jxrWorkTotal(d.limits.MaxMemoryBytes, extra, retained, outputWork, rowWork); !ok {
-		return nil, &LimitError{Resource: "max memory bytes", Limit: d.limits.MaxMemoryBytes, Required: jxrSaturatedAdd(jxrSaturatedAdd(extra, retained), jxrSaturatedAdd(outputWork, rowWork)), Detail: "uncompressed decoding memory budget"}
+	if layout.rowBufferWork() > uint64(^uint(0)>>1) {
+		return nil, fmt.Errorf("%w: uncompressed row buffer capacity", ErrInvalid)
 	}
-	if rowWork > uint64(^uint(0)>>1) {
-		return nil, &LimitError{Resource: "max memory bytes", Limit: uint64(^uint(0) >> 1), Required: rowWork, Detail: "uncompressed row buffer capacity"}
-	}
-	target, err := newRasterContext(ctx, info, Limits{MaxPixels: d.limits.MaxPixels, MaxMemoryBytes: outputWork})
+	target, err := newRasterContext(ctx, info)
 	if err != nil {
 		return nil, err
 	}

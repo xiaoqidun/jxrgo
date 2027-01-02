@@ -16,7 +16,10 @@
 
 package jxrgo
 
-import "encoding/binary"
+import (
+	"encoding/binary"
+	"math/bits"
+)
 
 // init 在arm64平台启用ARMv8基础必选的NEON向量化加速路径
 func init() {
@@ -418,6 +421,38 @@ func jxrLoadCMYKPlanar8NEON(p *jxrLoadUnsignedParams) bool
 //
 //go:noescape
 func jxrLoadCMYKInterleaved8NEON(p *jxrLoadUnsignedParams) bool
+
+// jxrPackUint16ToByteRowNEON 使用ARM64 NEON指令每次十六元素将十六位低字节收缩写入八位字节切片
+// 入参: src 源十六位首元素指针, dst 目标字节首元素指针, n 元素个数
+//
+//go:noescape
+func jxrPackUint16ToByteRowNEON(src *uint16, dst *byte, n int)
+
+// jxrPackPlanar8ToRGBA8RowNEON 使用ARM64 NEON指令每次八像素将三或四平面十六位低字节交织写入八位RGBA切片
+// 入参: r0, g0, b0 颜色平面首元素指针, a0 可选透明度平面首元素指针, dst 目标字节首元素指针, n 像素个数
+//
+//go:noescape
+func jxrPackPlanar8ToRGBA8RowNEON(r0, g0, b0, a0 *uint16, dst *byte, n int)
+
+// jxrScaleChroma2xBlocksInt32NEON 使用ARM64 NEON指令按位图对最多八个十六元素色度块原地乘二
+// 入参: chunk 块首元素指针, mask 低八位中置位对应需乘二的块
+//
+//go:noescape
+func jxrScaleChroma2xBlocksInt32NEON(chunk *int32, mask uint32)
+
+// jxrDequantHighChannel32NEON 使用ARM64 NEON指令按脏块位图校验范围并原地反量化单通道高通块
+// 入参: values 通道首元素指针, mask 脏块位图, factor 量化步长, minV, maxV 允许上下界
+// 返回: bool 全部脏块通过校验并完成反量化时为真
+//
+//go:noescape
+func jxrDequantHighChannel32NEON(values *int32, mask uint32, factor, minV, maxV int32) bool
+
+// jxrQuantHighChannel32FastNEON 使用ARM64 NEON指令执行高通块安全校验、无分支精确量化与块最大绝对值计算
+// 入参: p 已校验参数的融合量化配置指针
+// 返回: bool 全部输入处于安全范围并完成写出时为真
+//
+//go:noescape
+func jxrQuantHighChannel32FastNEON(p *jxrQuantHighParams) bool
 
 // jxrInverse4Int32 执行单个四乘四块的纯三十二位逆变换，使用ARM64 NEON路径
 // 入参: v 处于安全范围的十六个三十二位变换系数指针
@@ -1428,4 +1463,120 @@ func jxrLoadCMYKInterleaved8(src []uint16, dst []int32, rows, rowStride int, mas
 	_ = dst[(rows-1)*4+787]
 	p := jxrLoadUnsignedParams{s0: &src[0], dst: &dst[0], rowStrideBytes: int64(rowStride) * 2, rows: int64(rows), stride: 4, mask8: uint32(mask8), scale: uint32(scale), biasScaled: halfBiasScaled}
 	return jxrLoadCMYKInterleaved8NEON(&p)
+}
+
+// jxrPackUint16ToByteRow 将十六位切片低字节连续收缩写入八位字节切片，使用ARM64 NEON路径
+// 入参: src 源十六位切片, dst 目标八位字节切片
+func jxrPackUint16ToByteRow(src []uint16, dst []byte) {
+	n := min(len(src), len(dst))
+	if n <= 0 {
+		return
+	}
+	if n >= 16 {
+		vec := n &^ 15
+		_ = src[vec-1]
+		_ = dst[vec-1]
+		jxrPackUint16ToByteRowNEON(&src[0], &dst[0], vec)
+		if vec < n {
+			jxrPackUint16ToByteRowScalar(src[vec:n], dst[vec:n])
+		}
+		return
+	}
+	jxrPackUint16ToByteRowScalar(src[:n], dst[:n])
+}
+
+// jxrPackPlanar8ToRGBA8Row 将三或四平面十六位低字节交织打包为八位RGBA切片，使用ARM64 NEON路径
+// 入参: r0, g0, b0 三个颜色平面切片, a0 可选透明度平面切片，为nil时填充255, dst 目标八位RGBA字节切片
+func jxrPackPlanar8ToRGBA8Row(r0, g0, b0, a0 []uint16, dst []byte) {
+	n := min(len(r0), len(g0), len(b0), len(dst)/4)
+	if a0 != nil {
+		n = min(n, len(a0))
+	}
+	if n <= 0 {
+		return
+	}
+	if n >= 8 {
+		vec := n &^ 7
+		_ = r0[vec-1]
+		_ = g0[vec-1]
+		_ = b0[vec-1]
+		_ = dst[vec*4-1]
+		var ap *uint16
+		if a0 != nil {
+			_ = a0[vec-1]
+			ap = &a0[0]
+		}
+		jxrPackPlanar8ToRGBA8RowNEON(&r0[0], &g0[0], &b0[0], ap, &dst[0], vec)
+		if vec < n {
+			var at []uint16
+			if a0 != nil {
+				at = a0[vec:n]
+			}
+			jxrPackPlanar8ToRGBA8RowScalar(r0[vec:n], g0[vec:n], b0[vec:n], at, dst[vec*4:n*4])
+		}
+		return
+	}
+	jxrPackPlanar8ToRGBA8RowScalar(r0[:n], g0[:n], b0[:n], a0, dst[:n*4])
+}
+
+// jxrScaleChroma2xBlocksInt32 按块位图对最多八个十六元素色度块原地执行二倍缩放，使用ARM64 NEON路径
+// 入参: chunk 连续十六元素块切片, mask 低八位中置位对应需乘二缩放的块
+func jxrScaleChroma2xBlocksInt32(chunk []int32, mask uint8) {
+	if mask == 0 {
+		return
+	}
+	hi := bits.Len8(mask)
+	_ = chunk[hi*16-1]
+	jxrScaleChroma2xBlocksInt32NEON(&chunk[0], uint32(mask))
+}
+
+// jxrDequantHighChannel32 按物理块脏位图校验并原地反量化单通道三十二位高通块，使用ARM64 NEON路径
+// 入参: values 单通道长度二百五十六的三十二位高通系数切片, mask 非零物理块位图, factor 量化步长, minV, maxV 允许上下界
+// 返回: bool 全部脏块均处于合法范围并完成反量化时为真
+func jxrDequantHighChannel32(values []int32, mask uint16, factor, minV, maxV int32) bool {
+	if mask == 0 {
+		return true
+	}
+	hi := bits.Len16(mask)
+	_ = values[hi*16-1]
+	return jxrDequantHighChannel32NEON(&values[0], uint32(mask), factor, minV, maxV)
+}
+
+// jxrQuantHighChannel32Fast 执行高通块安全检查、原地量化并同步计算各物理块最大绝对值，使用ARM64 NEON路径
+// 入参: values 单通道高通系数切片, blocks 有效块数, factor 量化步长, minQ, maxQ 量化上下界, longWord 是否使用三十二位范围, maxAbs 可选输出逐块最大绝对值
+// 返回: bool 全部输入处于安全范围并完成量化时为真
+func jxrQuantHighChannel32Fast(values []int32, blocks int, factor, minQ, maxQ int32, longWord bool, maxAbs *[16]int32) bool {
+	if blocks <= 0 {
+		return true
+	}
+	_ = values[blocks*16-1]
+	limit := uint32(32768)
+	if longWord {
+		limit = 1 << 30
+	}
+	var mp *int32
+	if maxAbs != nil {
+		mp = &maxAbs[0]
+	}
+	p := jxrQuantHighParams{
+		values: &values[0],
+		maxAbs: mp,
+		blocks: int64(blocks),
+		factor: factor,
+		half:   factor >> 1,
+		minQ:   minQ,
+		maxQ:   maxQ,
+		limit:  limit,
+	}
+	if factor&(factor-1) == 0 {
+		p.isPow2 = 1
+		p.shift = uint32(bits.TrailingZeros32(uint32(factor)))
+		p.evenMask = (factor >> 1) - 1
+	} else {
+		sh := uint32(bits.Len32(uint32(factor)) - 1)
+		p.inv32 = uint32(((uint64(1) << (32 + sh)) + uint64(factor) - 1) / uint64(factor))
+		p.shift = 32 + sh
+		p.evenMask = int32(1 - factor&1)
+	}
+	return jxrQuantHighChannel32FastNEON(&p)
 }

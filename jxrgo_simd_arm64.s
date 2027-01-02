@@ -27,6 +27,9 @@
 #define XTN4H(VD, VN)         WORD $(0x0E612800 | ((VN) << 5) | (VD))
 #define XTN8B(VD, VN)         WORD $(0x0E212800 | ((VN) << 5) | (VD))
 #define SHL4S(VD, VN, SHIFT)  WORD $(0x4F205400 | ((SHIFT) << 16) | ((VN) << 5) | (VD))
+#define USHL2D(VD, VN, VM)    WORD $(0x6EE04400 | ((VM) << 16) | ((VN) << 5) | (VD))
+#define UMULL2D(VD, VN, VM)   WORD $(0x2EA0C000 | ((VM) << 16) | ((VN) << 5) | (VD))
+#define UMULL2_2D(VD, VN, VM) WORD $(0x6EA0C000 | ((VM) << 16) | ((VN) << 5) | (VD))
 
 #define TRANSPOSE4X4(A, B, C, D, O0, O1, O2, O3) \
 	VTRN1 B.S4, A.S4, V24.S4; \
@@ -4942,5 +4945,299 @@ load_cmykin_loop:
 	MOVB R7, ret+8(FP)
 	RET
 load_cmykin_fail:
+	MOVB ZR, ret+8(FP)
+	RET
+
+TEXT ·jxrPackUint16ToByteRowNEON(SB), NOSPLIT, $0-24
+	MOVD src+0(FP), R1
+	MOVD dst+8(FP), R2
+	MOVD n+16(FP), R3
+	LSR  $4, R3, R3
+	CBZ  R3, pack_u16_bn_done
+pack_u16_bn_loop:
+	VLD1.P 32(R1), [V0.H8, V1.H8]
+	VUZP1 V1.B16, V0.B16, V2.B16
+	VST1.P [V2.B16], 16(R2)
+	SUBS $1, R3, R3
+	BGT  pack_u16_bn_loop
+pack_u16_bn_done:
+	RET
+
+TEXT ·jxrPackPlanar8ToRGBA8RowNEON(SB), NOSPLIT, $0-48
+	MOVD r0+0(FP), R1
+	MOVD g0+8(FP), R2
+	MOVD b0+16(FP), R3
+	MOVD a0+24(FP), R4
+	MOVD dst+32(FP), R5
+	MOVD n+40(FP), R6
+	LSR  $3, R6, R6
+	CBZ  R6, pack_p8_rgban_done
+	CBNZ R4, pack_p8_rgban_alpha_loop
+	MOVW $0xff, R7
+	VDUP R7, V3.B16
+pack_p8_rgban_opaque_loop:
+	VLD1.P 16(R1), [V0.H8]
+	VLD1.P 16(R2), [V1.H8]
+	VLD1.P 16(R3), [V2.H8]
+	XTN8B(0, 0)
+	XTN8B(1, 1)
+	XTN8B(2, 2)
+	VZIP1 V1.B16, V0.B16, V4.B16
+	VZIP1 V3.B16, V2.B16, V5.B16
+	VZIP1 V5.H8, V4.H8, V6.H8
+	VZIP2 V5.H8, V4.H8, V7.H8
+	VST1.P [V6.B16, V7.B16], 32(R5)
+	SUBS $1, R6, R6
+	BGT  pack_p8_rgban_opaque_loop
+	RET
+pack_p8_rgban_alpha_loop:
+	VLD1.P 16(R1), [V0.H8]
+	VLD1.P 16(R2), [V1.H8]
+	VLD1.P 16(R3), [V2.H8]
+	VLD1.P 16(R4), [V3.H8]
+	XTN8B(0, 0)
+	XTN8B(1, 1)
+	XTN8B(2, 2)
+	XTN8B(3, 3)
+	VZIP1 V1.B16, V0.B16, V4.B16
+	VZIP1 V3.B16, V2.B16, V5.B16
+	VZIP1 V5.H8, V4.H8, V6.H8
+	VZIP2 V5.H8, V4.H8, V7.H8
+	VST1.P [V6.B16, V7.B16], 32(R5)
+	SUBS $1, R6, R6
+	BGT  pack_p8_rgban_alpha_loop
+pack_p8_rgban_done:
+	RET
+
+TEXT ·jxrScaleChroma2xBlocksInt32NEON(SB), NOSPLIT, $0-12
+	MOVD chunk+0(FP), R1
+	MOVWU mask+8(FP), R2
+	AND  $0xff, R2, R2
+	CBZ  R2, scale2xn_done
+scale2xn_loop:
+	RBITW R2, R3
+	CLZW R3, R3
+	SUB  $1, R2, R4
+	AND  R4, R2, R2
+	ADD  R3<<6, R1, R5
+	VLD1 (R5), [V0.S4, V1.S4, V2.S4, V3.S4]
+	VADD V0.S4, V0.S4, V0.S4
+	VADD V1.S4, V1.S4, V1.S4
+	VADD V2.S4, V2.S4, V2.S4
+	VADD V3.S4, V3.S4, V3.S4
+	VST1 [V0.S4, V1.S4, V2.S4, V3.S4], (R5)
+	CBNZ R2, scale2xn_loop
+scale2xn_done:
+	RET
+
+TEXT ·jxrDequantHighChannel32NEON(SB), NOSPLIT, $0-25
+	MOVD values+0(FP), R1
+	MOVWU mask+8(FP), R2
+	AND  $0xffff, R2, R2
+	CBZ  R2, deqn_ok
+	MOVW factor+12(FP), R3
+	MOVW minV+16(FP), R4
+	MOVW maxV+20(FP), R5
+	VDUP R4, V12.S4
+	VDUP R5, V13.S4
+	VDUP R3, V14.S4
+	CMPW $1, R3
+	BEQ  deqn_check_loop
+deqn_mul_loop:
+	RBITW R2, R6
+	CLZW R6, R6
+	SUB  $1, R2, R7
+	AND  R7, R2, R2
+	ADD  R6<<6, R1, R8
+	MOVW (R8), R9
+	VLD1 (R8), [V0.S4, V1.S4, V2.S4, V3.S4]
+	VMOV ZR, V0.S[0]
+	SMAX4S(4, 0, 12); SMIN4S(4, 4, 13); VEOR V0.B16, V4.B16, V4.B16
+	SMAX4S(5, 1, 12); SMIN4S(5, 5, 13); VEOR V1.B16, V5.B16, V5.B16; VORR V5.B16, V4.B16, V4.B16
+	SMAX4S(6, 2, 12); SMIN4S(6, 6, 13); VEOR V2.B16, V6.B16, V6.B16; VORR V6.B16, V4.B16, V4.B16
+	SMAX4S(7, 3, 12); SMIN4S(7, 7, 13); VEOR V3.B16, V7.B16, V7.B16; VORR V7.B16, V4.B16, V4.B16
+	VMOV V4.D[0], R10
+	VMOV V4.D[1], R11
+	ORR  R11, R10, R10
+	CBNZ R10, deqn_fail
+	MUL4S(0, 0, 14)
+	MUL4S(1, 1, 14)
+	MUL4S(2, 2, 14)
+	MUL4S(3, 3, 14)
+	VST1 [V0.S4, V1.S4, V2.S4, V3.S4], (R8)
+	MOVW R9, (R8)
+	CBNZ R2, deqn_mul_loop
+deqn_ok:
+	MOVD $1, R10
+	MOVB R10, ret+24(FP)
+	RET
+deqn_check_loop:
+	RBITW R2, R6
+	CLZW R6, R6
+	SUB  $1, R2, R7
+	AND  R7, R2, R2
+	ADD  R6<<6, R1, R8
+	VLD1 (R8), [V0.S4, V1.S4, V2.S4, V3.S4]
+	VMOV ZR, V0.S[0]
+	SMAX4S(4, 0, 12); SMIN4S(4, 4, 13); VEOR V0.B16, V4.B16, V4.B16
+	SMAX4S(5, 1, 12); SMIN4S(5, 5, 13); VEOR V1.B16, V5.B16, V5.B16; VORR V5.B16, V4.B16, V4.B16
+	SMAX4S(6, 2, 12); SMIN4S(6, 6, 13); VEOR V2.B16, V6.B16, V6.B16; VORR V6.B16, V4.B16, V4.B16
+	SMAX4S(7, 3, 12); SMIN4S(7, 7, 13); VEOR V3.B16, V7.B16, V7.B16; VORR V7.B16, V4.B16, V4.B16
+	VMOV V4.D[0], R10
+	VMOV V4.D[1], R11
+	ORR  R11, R10, R10
+	CBNZ R10, deqn_fail
+	CBNZ R2, deqn_check_loop
+	MOVD $1, R10
+	MOVB R10, ret+24(FP)
+	RET
+deqn_fail:
+	MOVB ZR, ret+24(FP)
+	RET
+
+#define QUANT_POW2_4_NEON(R) \
+	SSHR4S(4, R, 31); \
+	ABS4S(5, R); \
+	USHL4S(6, 5, 25); \
+	VAND V23.B16, V6.B16, V6.B16; \
+	VADD V21.S4, V5.S4, V7.S4; \
+	VADD V6.S4, V7.S4, V7.S4; \
+	USHL4S(7, 7, 25); \
+	VEOR V4.B16, V7.B16, V7.B16; \
+	VSUB V4.S4, V7.S4, V7.S4; \
+	SMAX4S(7, 7, 26); \
+	SMIN4S(R, 7, 27)
+
+#define QUANT_DIV_4_NEON(R) \
+	SSHR4S(4, R, 31); \
+	ABS4S(5, R); \
+	UMULL2D(6, 5, 19); \
+	UMULL2_2D(7, 5, 19); \
+	USHL2D(6, 6, 25); \
+	USHL2D(7, 7, 25); \
+	VUZP1 V7.S4, V6.S4, V6.S4; \
+	MUL4S(7, 6, 18); \
+	VSUB V7.S4, V5.S4, V7.S4; \
+	VAND V21.B16, V6.B16, V8.B16; \
+	VSUB V8.S4, V20.S4, V8.S4; \
+	CMGT4S(9, 7, 8); \
+	VSUB V9.S4, V6.S4, V6.S4; \
+	VEOR V4.B16, V6.B16, V6.B16; \
+	VSUB V4.S4, V6.S4, V6.S4; \
+	SMAX4S(6, 6, 26); \
+	SMIN4S(R, 6, 27)
+
+#define QUANT_MAXABS_NEON(DST) \
+	ABS4S(4, 0); \
+	ABS4S(5, 1); \
+	ABS4S(6, 2); \
+	ABS4S(7, 3); \
+	SMAX4S(4, 4, 5); \
+	SMAX4S(6, 6, 7); \
+	SMAX4S(4, 4, 6); \
+	EXT16B(5, 4, 4, 8); \
+	SMAX4S(4, 4, 5); \
+	EXT16B(5, 4, 4, 4); \
+	SMAX4S(4, 4, 5); \
+	VMOV V4.S[0], R10; \
+	MOVW.P R10, 4(DST)
+
+TEXT ·jxrQuantHighChannel32FastNEON(SB), NOSPLIT, $0-9
+	MOVD p+0(FP), R0
+	MOVD 0(R0), R1
+	MOVD 8(R0), R2
+	MOVD 16(R0), R3
+	CMP  $0, R3
+	BLE  qfastn_ok
+	MOVWU 52(R0), R4
+	VDUP R4, V15.S4
+	VEOR V14.B16, V14.B16, V14.B16
+	MOVD R1, R5
+	MOVD R3, R6
+qfastn_check_loop:
+	VLD1.P 64(R5), [V0.S4, V1.S4, V2.S4, V3.S4]
+	VADD V15.S4, V0.S4, V0.S4
+	VADD V15.S4, V1.S4, V1.S4
+	VADD V15.S4, V2.S4, V2.S4
+	VADD V15.S4, V3.S4, V3.S4
+	VORR V1.B16, V0.B16, V0.B16
+	VORR V3.B16, V2.B16, V2.B16
+	VORR V2.B16, V0.B16, V0.B16
+	VORR V0.B16, V14.B16, V14.B16
+	SUBS $1, R6, R6
+	BGT  qfastn_check_loop
+	VMOV V14.D[0], R7
+	VMOV V14.D[1], R8
+	ORR  R8, R7, R7
+	ORR  R7>>32, R7, R7
+	MOVWU R7, R7
+	LSL  $1, R4, R8
+	CMP  R8, R7
+	BHS  qfastn_fail
+	MOVW 44(R0), R7
+	VDUP R7, V26.S4
+	MOVW 48(R0), R7
+	VDUP R7, V27.S4
+	MOVWU 56(R0), R7
+	CBZ  R7, qfastn_div_setup
+	MOVW $1, R7
+	VDUP R7, V23.S4
+	MOVW 40(R0), R7
+	VDUP R7, V21.S4
+	MOVWU 32(R0), R7
+	NEGW R7, R7
+	VDUP R7, V25.S4
+qfastn_pow2_loop:
+	MOVW (R1), R9
+	VLD1 (R1), [V0.S4, V1.S4, V2.S4, V3.S4]
+	VMOV ZR, V0.S[0]
+	QUANT_POW2_4_NEON(0)
+	QUANT_POW2_4_NEON(1)
+	QUANT_POW2_4_NEON(2)
+	QUANT_POW2_4_NEON(3)
+	VST1 [V0.S4, V1.S4, V2.S4, V3.S4], (R1)
+	MOVW R9, (R1)
+	CBZ  R2, qfastn_pow2_next
+	QUANT_MAXABS_NEON(R2)
+qfastn_pow2_next:
+	ADD  $64, R1, R1
+	SUBS $1, R3, R3
+	BGT  qfastn_pow2_loop
+qfastn_ok:
+	MOVD $1, R7
+	MOVB R7, ret+8(FP)
+	RET
+qfastn_div_setup:
+	MOVW 24(R0), R7
+	VDUP R7, V18.S4
+	MOVWU 28(R0), R7
+	VDUP R7, V19.S4
+	MOVW 36(R0), R7
+	VDUP R7, V20.S4
+	MOVW 40(R0), R7
+	VDUP R7, V21.S4
+	MOVWU 32(R0), R7
+	NEG  R7, R7
+	VDUP R7, V25.D2
+qfastn_div_loop:
+	MOVW (R1), R9
+	VLD1 (R1), [V0.S4, V1.S4, V2.S4, V3.S4]
+	VMOV ZR, V0.S[0]
+	QUANT_DIV_4_NEON(0)
+	QUANT_DIV_4_NEON(1)
+	QUANT_DIV_4_NEON(2)
+	QUANT_DIV_4_NEON(3)
+	VST1 [V0.S4, V1.S4, V2.S4, V3.S4], (R1)
+	MOVW R9, (R1)
+	CBZ  R2, qfastn_div_next
+	QUANT_MAXABS_NEON(R2)
+qfastn_div_next:
+	ADD  $64, R1, R1
+	SUBS $1, R3, R3
+	BGT  qfastn_div_loop
+	MOVD $1, R7
+	MOVB R7, ret+8(FP)
+	RET
+qfastn_fail:
 	MOVB ZR, ret+8(FP)
 	RET

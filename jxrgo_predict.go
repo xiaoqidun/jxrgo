@@ -54,17 +54,19 @@ type jxrTileRow struct {
 	pooled   bool
 }
 
-// jxrEncodedMacro 保存供熵编码使用的宏块残差、相邻预测缓存及高通扫描方向
+// jxrEncodedMacro 保存供熵编码使用的宏块残差、相邻预测缓存、逐块最大绝对值及高通扫描方向
 type jxrEncodedMacro struct {
-	dc       []int64
-	lp       [][16]int64
-	workLow  []int64
-	decoded  [][16]int64
-	high     []int32
-	flags    []bool
-	cache    jxrPrediction
-	dcMode   uint8
-	scanMode uint8
+	dc        []int64
+	lp        [][16]int64
+	workLow   []int64
+	decoded   [][16]int64
+	high      []int32
+	maxAbs    [][16]int32
+	flags     []bool
+	cache     jxrPrediction
+	dcMode    uint8
+	scanMode  uint8
+	hasMaxAbs bool
 }
 
 // applyJXRDCChecked 在平面、缓冲与相邻缓存静态布局已校验前提下执行规范性DC预测，完整保留标准32位算术字长溢出检查
@@ -270,20 +272,18 @@ func dequantJXRHigh32Dirty(p *jxrPlane, values []int32, q *jxrTileQuant, index i
 			if longWord {
 				continue
 			}
-			for m := mask; m != 0; m &= m - 1 {
-				block := bits.TrailingZeros16(m)
-				s := values[base+block*16 : base+block*16+16]
-				var ov uint32
-				for j := 1; j < 16; j++ {
-					ov |= uint32(s[j]) + 32768
-				}
-				if ov>>16 != 0 {
-					return fmt.Errorf("%w: JPEG XR dequantized coefficient range", ErrInvalid)
-				}
+			if !jxrDequantHighChannel32(values[base:base+256], mask, 1, -32768, 32767) {
+				return fmt.Errorf("%w: JPEG XR dequantized coefficient range", ErrInvalid)
 			}
 			continue
 		}
 		minV, maxV := low/factor, high/factor
+		if factor <= 1<<30 {
+			if !jxrDequantHighChannel32(values[base:base+256], mask, int32(factor), int32(minV), int32(maxV)) {
+				return fmt.Errorf("%w: JPEG XR dequantized coefficient range", ErrInvalid)
+			}
+			continue
+		}
 		for m := mask; m != 0; m &= m - 1 {
 			block := bits.TrailingZeros16(m)
 			s := values[base+block*16 : base+block*16+16]
@@ -400,18 +400,21 @@ func applyJXRHighPredictionChecked(p *jxrPlane, values []int32, mode uint8, resi
 	return nil
 }
 
-// jxrPredictionRowWork 计算预测行及三个工作缓存的全平台存储上限，溢出返回最大值
+// jxrPredictionRowWork 计算预测行及三个工作缓存的全平台存储字节数，溢出返回最大值
 // 入参: width 分块宽度，单位为宏块, channels 分量数
-// 返回: uint64 预测行存储预算
+// 返回: uint64 预测行存储字节数
 func jxrPredictionRowWork(width uint64, channels int) uint64 {
-	if channels < 1 || channels > rasterMaxComponents || width > (^uint64(0)-256)/64 || width > ^uint64(0)-4 {
+	if channels < 1 || width > (^uint64(0)-256)/64 || width > ^uint64(0)-4 {
 		return ^uint64(0)
 	}
 	work := uint64(256) + width*64
-	if uint64(channels)*2 > ^uint64(0)-work {
+	if uint64(channels) > (^uint64(0)-work)/2 {
 		return ^uint64(0)
 	}
 	work += uint64(channels) * 2
+	if uint64(channels) > ^uint64(0)/30 {
+		return ^uint64(0)
+	}
 	size := uint64(channels) * 30
 	if width+3 > (^uint64(0)-work)/size {
 		return ^uint64(0)
@@ -419,19 +422,19 @@ func jxrPredictionRowWork(width uint64, channels int) uint64 {
 	return work + (width+3)*size
 }
 
-// getJXRTileRow 在预算校验通过后优先从有界分桶池复用清零预测行，超出容量上限时直接分配
-// 入参: ctx Context, width 宏块宽度, channels 分量数, maximum 新行存储上限
-// 返回: *jxrTileRow 预测行, error 参数、资源或取消错误
-func getJXRTileRow(ctx context.Context, width, channels int, maximum uint64) (*jxrTileRow, error) {
+// getJXRTileRow 优先从有界分桶池复用清零预测行，超出池容量时直接分配
+// 入参: ctx Context, width 宏块宽度, channels 分量数
+// 返回: *jxrTileRow 预测行, error 参数、溢出或取消错误
+func getJXRTileRow(ctx context.Context, width, channels int) (*jxrTileRow, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	if width < 1 || channels < 1 || channels > rasterMaxComponents {
+	if width < 1 || channels < 1 {
 		return nil, fmt.Errorf("%w: JPEG XR prediction row dimensions", ErrInvalid)
 	}
 	work := jxrPredictionRowWork(uint64(width), channels)
-	if work > maximum || work > uint64(^uint(0)>>1) {
-		return nil, fmt.Errorf("%w: JPEG XR prediction row memory", ErrLimit)
+	if work > uint64(^uint(0)>>1) {
+		return nil, fmt.Errorf("%w: JPEG XR prediction row overflow", ErrInvalid)
 	}
 	slots := (width + 3) * channels
 	patternSlots := (width + 4) * channels
@@ -440,7 +443,7 @@ func getJXRTileRow(ctx context.Context, width, channels int, maximum uint64) (*j
 		bucket = jxrPow2Bucket(slots, jxrTileRowMinShift, jxrTileRowMaxShift)
 	}
 	if bucket < 0 {
-		return newJXRTileRow(ctx, width, channels, maximum)
+		return newJXRTileRow(ctx, width, channels)
 	}
 	var row *jxrTileRow
 	if cached := jxrTileRowPools[bucket].Get(); cached != nil {
@@ -512,19 +515,19 @@ func putJXRTileRow(r *jxrTileRow) {
 	}
 }
 
-// newJXRTileRow 在预算内一次分配预测行，所有缓存持有互不重叠的分量存储
-// 入参: ctx Context, width 宏块宽度, channels 分量数, maximum 新行存储上限
-// 返回: *jxrTileRow 预测行, error 参数、资源或取消错误
-func newJXRTileRow(ctx context.Context, width, channels int, maximum uint64) (*jxrTileRow, error) {
+// newJXRTileRow 一次分配预测行，所有缓存持有互不重叠的分量存储
+// 入参: ctx Context, width 宏块宽度, channels 分量数
+// 返回: *jxrTileRow 预测行, error 参数、溢出或取消错误
+func newJXRTileRow(ctx context.Context, width, channels int) (*jxrTileRow, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	if width < 1 || channels < 1 || channels > rasterMaxComponents {
+	if width < 1 || channels < 1 {
 		return nil, fmt.Errorf("%w: JPEG XR prediction row dimensions", ErrInvalid)
 	}
 	work := jxrPredictionRowWork(uint64(width), channels)
-	if work > maximum || work > uint64(^uint(0)>>1) {
-		return nil, fmt.Errorf("%w: JPEG XR prediction row memory", ErrLimit)
+	if work > uint64(^uint(0)>>1) {
+		return nil, fmt.Errorf("%w: JPEG XR prediction row overflow", ErrInvalid)
 	}
 	storage := make([][7]int32, (width+3)*channels)
 	patterns := make([]uint16, (width+4)*channels)
@@ -623,6 +626,363 @@ func (r *jxrTileRow) advance(x int, current *jxrTileNeighbor) error {
 	r.left = finished
 	r.corner = oldTop
 	r.current = recycled
+	return nil
+}
+
+// applyJXRHighPredictionEncodeChecked 在编码路径执行三十二位高通残差预测，仅校验被修改位置的反量化范围并精确维护各块最大绝对值
+// 入参: p 已校验平面格式, values 已量化三十二位高通缓冲, mode 预测方向, hp 逐分量高通量化参数, longWord 是否使用三十二位范围, maxAbs 逐分量各物理块最大绝对值切片
+// 返回: error 数值范围错误
+func applyJXRHighPredictionEncodeChecked(p *jxrPlane, values []int32, mode uint8, hp []uint8, longWord bool, maxAbs [][16]int32) error {
+	if mode == 2 {
+		return nil
+	}
+	low, high := jxrWordBounds(longWord)
+	for i := range p.channels {
+		factor := jxrQuantScale(hp[i], p.scaled, 1)
+		checkBound := !(longWord && factor == 1)
+		minQ, maxQ := low/factor, high/factor
+		width, height := 4, 4
+		if i != 0 && (p.color == 1 || p.color == 2) {
+			width = 2
+			if p.color == 1 {
+				height = 2
+			}
+		}
+		chVals := values[i*256 : (i+1)*256]
+		var chMax *[16]int32
+		if maxAbs != nil {
+			chMax = &maxAbs[i]
+		}
+		for order := range width * height {
+			block := width*height - 1 - order
+			neighbor, step := block-1, 4
+			if mode == 0 && block%width == 0 {
+				continue
+			}
+			if mode == 1 {
+				if block < width {
+					continue
+				}
+				neighbor, step = block-width, 1
+			}
+			origMax := int32(0)
+			if chMax != nil {
+				origMax = chMax[block]
+			}
+			needRescan := false
+			blkOff := block * 16
+			nbrOff := neighbor * 16
+			for j := 1; j <= 3; j++ {
+				at, from := blkOff+j*step, nbrOff+j*step
+				old := chVals[at]
+				value := int64(old) - int64(chVals[from])
+				if value < jxrLongWordMin || value > jxrLongWordMax {
+					return fmt.Errorf("%w: JPEG XR 32-bit coefficient range", ErrInvalid)
+				}
+				if checkBound && (value < minQ || value > maxQ) {
+					return fmt.Errorf("%w: JPEG XR dequantized highpass residual range", ErrInvalid)
+				}
+				nv := int32(value)
+				chVals[at] = nv
+				if chMax != nil {
+					oldAbs := old
+					if oldAbs < 0 {
+						oldAbs = -oldAbs
+					}
+					newAbs := nv
+					if newAbs < 0 {
+						newAbs = -newAbs
+					}
+					if newAbs > chMax[block] {
+						chMax[block] = newAbs
+					} else if oldAbs == origMax && newAbs < oldAbs {
+						needRescan = true
+					}
+				}
+			}
+			if chMax != nil && needRescan && chMax[block] == origMax {
+				var mx int32
+				blk := chVals[blkOff : blkOff+16]
+				for k := 1; k < 16; k++ {
+					v := blk[k]
+					if v < 0 {
+						v = -v
+					}
+					if v > mx {
+						mx = v
+					}
+				}
+				chMax[block] = mx
+			}
+		}
+	}
+	return nil
+}
+
+// jxrHighChannelMaxAbsChecked 校验高通块首零位与可选十六位范围并计算各物理块最大绝对值
+// 入参: values 单通道高通系数切片, blocks 有效块数, check16 是否校验十六位有符号范围, maxAbs 目标最大绝对值数组
+// 返回: error 保留位或范围错误
+func jxrHighChannelMaxAbsChecked(values []int32, blocks int, check16 bool, maxAbs *[16]int32) error {
+	for block := range blocks {
+		blk := values[block*16 : block*16+16]
+		if blk[0] != 0 {
+			return fmt.Errorf("%w: JPEG XR highpass output reserved coefficient", ErrInvalid)
+		}
+		var mx int32
+		if check16 {
+			var ov uint32
+			for k := 1; k < 16; k++ {
+				v := blk[k]
+				ov |= uint32(v) + 32768
+				if v < 0 {
+					v = -v
+				}
+				if v > mx {
+					mx = v
+				}
+			}
+			if ov >= 65536 {
+				return fmt.Errorf("%w: JPEG XR 16-bit coefficient range", ErrInvalid)
+			}
+		} else {
+			for k := 1; k < 16; k++ {
+				v := blk[k]
+				if v < 0 {
+					v = -v
+				}
+				if v > mx {
+					mx = v
+				}
+			}
+		}
+		maxAbs[block] = mx
+	}
+	return nil
+}
+
+// prepareMacroIndependent 完成单个宏块全部无跨宏块依赖的前置编码计算（低通量化、原地融合SIMD高通量化、原地预测与块最大绝对值）
+// 入参: ctx Context, q 分块量化集合, lpIndex, hpIndex 量化索引, at 宏块序号, exact 是否要求精确恢复, dcOut 目标量化后DC切片, lpOut 目标量化后LP切片, maxAbsOut 目标逐块最大绝对值切片, workLow 复用低通工作切片, decoded 复用反量化缓冲
+// 返回: uint8 高通扫描方向, error 索引、精度、范围或取消错误
+func (c *jxrCoefficients) prepareMacroIndependent(ctx context.Context, q *jxrTileQuant, lpIndex, hpIndex, at int, exact bool, dcOut []int64, lpOut [][16]int64, maxAbsOut [][16]int32, workLow []int64, decoded [][16]int64) (uint8, error) {
+	p := &c.plane
+	if lpIndex < 0 || lpIndex >= q.lpCount || hpIndex < 0 || hpIndex >= q.hpCount || p.bands < 2 && q.useLP && hpIndex != lpIndex {
+		return 2, fmt.Errorf("%w: JPEG XR encoder quantization index", ErrInvalid)
+	}
+	low, high := c.lowMacro(at), c.highMacro(at)
+	if c.longWord {
+		for i, v := range low {
+			workLow[i] = int64(v)
+		}
+	} else {
+		var lowOv uint32
+		for i, v := range low {
+			lowOv |= uint32(v) + 32768
+			workLow[i] = int64(v)
+		}
+		if lowOv >= 65536 {
+			return 2, fmt.Errorf("%w: JPEG XR 16-bit coefficient range", ErrInvalid)
+		}
+	}
+	if p.bands >= 2 {
+		if !c.longWord {
+			var highOv uint32
+			for _, v := range high {
+				highOv |= uint32(v) + 32768
+			}
+			if highOv >= 65536 {
+				return 2, fmt.Errorf("%w: JPEG XR 16-bit coefficient range", ErrInvalid)
+			}
+		}
+		if exact {
+			for index := range p.channels {
+				blocks := 16
+				if index != 0 && p.color == 1 {
+					blocks = 4
+				} else if index != 0 && p.color == 2 {
+					blocks = 8
+				}
+				for block := range blocks {
+					for k := 1; k < 16; k++ {
+						if high[index*256+block*16+k] != 0 {
+							return 2, fmt.Errorf("%w: JPEG XR omitted highpass precision", ErrUnsupported)
+						}
+					}
+				}
+			}
+		}
+	}
+	if p.bands == 3 {
+		for index := range p.channels {
+			count := 16
+			if index != 0 && p.color == 1 {
+				count = 4
+			} else if index != 0 && p.color == 2 {
+				count = 8
+			}
+			for k := 1; k < count; k++ {
+				if exact && workLow[index*16+k] != 0 {
+					return 2, fmt.Errorf("%w: JPEG XR omitted lowpass precision", ErrUnsupported)
+				}
+				workLow[index*16+k] = 0
+			}
+		}
+	}
+	if err := quantJXRLowChecked(ctx, p, workLow, q.dc[:p.channels], q.lp[lpIndex][:p.channels], c.longWord, exact); err != nil {
+		return 2, err
+	}
+	clear(dcOut[:p.channels])
+	clear(lpOut[:p.channels])
+	for index := range p.channels {
+		dcOut[index] = workLow[index*16]
+		copy(lpOut[index][1:], workLow[index*16+1:(index+1)*16])
+	}
+	if p.bands >= 2 {
+		return 2, nil
+	}
+	mode, err := jxrHighpassModeChecked(p, lpOut[:p.channels])
+	if err != nil {
+		return 2, err
+	}
+	hp := q.hp[hpIndex]
+	lowBound, highBound := jxrWordBounds(c.longWord)
+	if !p.legacyHighpassPrediction {
+		for ch := range p.channels {
+			blocks := 16
+			if ch != 0 && p.color == 1 {
+				blocks = 4
+			} else if ch != 0 && p.color == 2 {
+				blocks = 8
+			}
+			seg := high[ch*256 : (ch+1)*256]
+			factor := jxrQuantScale(hp[ch], p.scaled, 1)
+			if factor == 1 {
+				if err := jxrHighChannelMaxAbsChecked(seg, blocks, !c.longWord, &maxAbsOut[ch]); err != nil {
+					return 2, err
+				}
+				continue
+			}
+			minQ, maxQ := lowBound/factor, highBound/factor
+			if !exact && factor < 1<<20 && jxrQuantHighChannel32Fast(seg, blocks, int32(factor), int32(minQ), int32(maxQ), c.longWord, &maxAbsOut[ch]) {
+				for block := range blocks {
+					if seg[block*16] != 0 {
+						return 2, fmt.Errorf("%w: JPEG XR highpass output reserved coefficient", ErrInvalid)
+					}
+				}
+				continue
+			}
+			if !c.longWord {
+				var highOv uint32
+				for block := range blocks {
+					blk := seg[block*16 : block*16+16]
+					for k := range 16 {
+						highOv |= uint32(blk[k]) + 32768
+					}
+				}
+				if highOv >= 65536 {
+					return 2, fmt.Errorf("%w: JPEG XR 16-bit coefficient range", ErrInvalid)
+				}
+			}
+			if err := quantJXRHighChannel32(seg, blocks, factor, lowBound, highBound, exact); err != nil {
+				return 2, err
+			}
+			if err := jxrHighChannelMaxAbsChecked(seg, blocks, false, &maxAbsOut[ch]); err != nil {
+				return 2, err
+			}
+		}
+		if err := applyJXRHighPredictionEncodeChecked(p, high, mode, hp, c.longWord, maxAbsOut); err != nil {
+			return 2, err
+		}
+		return mode, nil
+	}
+	if !c.longWord {
+		var highOv uint32
+		for _, v := range high {
+			highOv |= uint32(v) + 32768
+		}
+		if highOv >= 65536 {
+			return 2, fmt.Errorf("%w: JPEG XR 16-bit coefficient range", ErrInvalid)
+		}
+	}
+	if err := dequantJXRLowComponentsChecked(p, dcOut, lpOut, q, lpIndex, c.longWord, decoded); err != nil {
+		return 2, err
+	}
+	predMode, err := jxrHighpassModeChecked(p, decoded)
+	if err != nil {
+		return 2, err
+	}
+	if err := applyJXRHighPredictionChecked(p, high, predMode, true); err != nil {
+		return 2, err
+	}
+	if !c.longWord {
+		if err := checkJXRWords32(high[:p.channels*256], false); err != nil {
+			return 2, err
+		}
+	}
+	if err := quantJXRHighChecked(ctx, p, high, hp, c.longWord, exact); err != nil {
+		return 2, err
+	}
+	for ch := range p.channels {
+		blocks := 16
+		if ch != 0 && p.color == 1 {
+			blocks = 4
+		} else if ch != 0 && p.color == 2 {
+			blocks = 8
+		}
+		if err := jxrHighChannelMaxAbsChecked(high[ch*256:(ch+1)*256], blocks, false, &maxAbsOut[ch]); err != nil {
+			return 2, err
+		}
+	}
+	return mode, nil
+}
+
+// prepareMacroMutableChecked 在独占可写系数前提下原地完成宏块量化、高通预测、残差校验与DC/LP预测，消除每块三千字节拷贝
+// 入参: ctx Context, q 已校验分块量化集合, lpIndex, hpIndex 当前宏块量化索引, m 宏块及相邻缓存, exact 是否要求精确恢复, output 已初始化残差缓冲
+// 返回: error 索引、精度、数值或取消错误
+func (c *jxrCoefficients) prepareMacroMutableChecked(ctx context.Context, q *jxrTileQuant, lpIndex, hpIndex int, m jxrMacroContext, exact bool, output *jxrEncodedMacro) error {
+	p := &c.plane
+	mode, err := c.prepareMacroIndependent(ctx, q, lpIndex, hpIndex, m.at, exact, output.dc, output.lp, output.maxAbs, output.workLow, output.decoded)
+	if err != nil {
+		return err
+	}
+	if output.cache.values == nil {
+		output.cache.values = make([][7]int32, p.channels)
+	}
+	storeJXRLowChecked(p, output.dc[:p.channels], output.lp[:p.channels], uint8(lpIndex), &output.cache)
+	output.scanMode = mode
+	if p.bands < 2 {
+		output.high = c.highMacro(m.at)
+		output.hasMaxAbs = true
+	} else {
+		output.hasMaxAbs = false
+	}
+	var left, top, corner *jxrPrediction
+	if m.left != nil {
+		left = &m.left.low
+	}
+	if m.top != nil {
+		top = &m.top.low
+	}
+	if m.corner != nil {
+		corner = &m.corner.low
+	}
+	dcMode, err := applyJXRDCChecked(p, output.dc[:p.channels], left, top, corner, m.firstColumn, m.firstRow, true)
+	if err != nil {
+		return err
+	}
+	output.dcMode = dcMode
+	if p.bands != 3 {
+		if err := applyJXRLPChecked(p, output.lp[:p.channels], dcMode, uint8(lpIndex), left, top, true); err != nil {
+			return err
+		}
+	}
+	if err := checkJXRWords(output.dc[:p.channels], c.longWord); err != nil {
+		return err
+	}
+	for index := range p.channels {
+		if err := checkJXRWords(output.lp[index][1:], c.longWord); err != nil {
+			return err
+		}
+	}
 	return nil
 }
 
@@ -819,7 +1179,7 @@ func (c *jxrCoefficients) checkQuantizedHighResidual(ctx context.Context, values
 // 入参: channels 已校验的分量数
 // 返回: error 已有缓冲布局错误
 func (m *jxrEncodedMacro) prepareLowStorage(channels int) error {
-	if channels < 1 || channels > rasterMaxComponents || (m.dc == nil) != (m.workLow == nil) || (m.lp == nil) != (m.decoded == nil) || m.dc != nil && (len(m.dc) != channels || len(m.workLow) != channels*16) || m.lp != nil && (len(m.lp) != channels || len(m.decoded) != channels) {
+	if channels < 1 || (m.dc == nil) != (m.workLow == nil) || (m.lp == nil) != (m.decoded == nil) || m.dc != nil && (len(m.dc) != channels || len(m.workLow) != channels*16) || m.lp != nil && (len(m.lp) != channels || len(m.decoded) != channels) {
 		return fmt.Errorf("%w: JPEG XR macro residual storage", ErrInvalid)
 	}
 	if m.flags != nil && len(m.flags) != channels {
@@ -836,29 +1196,8 @@ func (m *jxrEncodedMacro) prepareLowStorage(channels int) error {
 	if m.flags == nil {
 		m.flags = make([]bool, channels)
 	}
+	if len(m.maxAbs) != channels {
+		m.maxAbs = make([][16]int32, channels)
+	}
 	return nil
-}
-
-// payloadWork 计算宏块持有或首次使用时需要的系数缓冲，包含切片隐藏容量，溢出返回最大值
-// 入参: channels 分量数
-// 返回: uint64 高通、DC、低通及双工作缓冲的字节容量，不重复计入预测行持有的缓存
-func (m *jxrEncodedMacro) payloadWork(channels int) uint64 {
-	if channels < 1 || channels > rasterMaxComponents {
-		return ^uint64(0)
-	}
-	work := uint64(0)
-	for _, term := range [][2]uint64{
-		{uint64(max(cap(m.high), channels*256)), 4},
-		{uint64(max(cap(m.dc), channels)), 8},
-		{uint64(max(cap(m.workLow), channels*16)), 8},
-		{uint64(max(cap(m.lp), channels)), 128},
-		{uint64(max(cap(m.decoded), channels)), 128},
-		{uint64(max(cap(m.flags), channels)), 1},
-	} {
-		if term[0] > (^uint64(0)-work)/term[1] {
-			return ^uint64(0)
-		}
-		work += term[0] * term[1]
-	}
-	return work
 }

@@ -532,14 +532,13 @@ func (c *jxrCoefficients) inverseFirstRange(ctx context.Context, h *jxrHeader, s
 					dc := [8]int32{chunk[0], chunk[16], chunk[32], chunk[48], chunk[64], chunk[80], chunk[96], chunk[112]}
 					if jxrInverse4Batch8Int32(chunk, chunk, dc[:], longWord) {
 						if scaled && channels > 1 {
+							var mask uint8
 							for k := range 8 {
 								if (b+k)%channels != 0 {
-									blk := chunk[k*16 : k*16+16]
-									for j := range 16 {
-										blk[j] *= 2
-									}
+									mask |= 1 << k
 								}
 							}
+							jxrScaleChroma2xBlocksInt32(chunk, mask)
 						}
 						continue
 					}
@@ -555,14 +554,13 @@ func (c *jxrCoefficients) inverseFirstRange(ctx context.Context, h *jxrHeader, s
 					dc := [4]int32{chunk[0], chunk[16], chunk[32], chunk[48]}
 					if jxrInverse4Batch4Int32(chunk, chunk, dc[:], longWord) {
 						if scaled && channels > 1 {
+							var mask uint8
 							for k := range 4 {
 								if (b+k)%channels != 0 {
-									blk := chunk[k*16 : k*16+16]
-									for j := range 16 {
-										blk[j] *= 2
-									}
+									mask |= 1 << k
 								}
 							}
+							jxrScaleChroma2xBlocksInt32(chunk, mask)
 						}
 						continue
 					}

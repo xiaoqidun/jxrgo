@@ -33,13 +33,6 @@ const (
 	FormatCodestream
 )
 
-// rasterMaxWork、defaultMaxOutputBytes与rasterMaxComponents保存默认最大工作内存、默认最大输出字节及最大颜色分量数
-const (
-	rasterMaxWork         = 1 << 30
-	defaultMaxOutputBytes = rasterMaxWork
-	rasterMaxComponents   = (1 << 12) + 15
-)
-
 const (
 	// ColorUnknown 表示未知颜色空间
 	ColorUnknown ColorSpace = iota
@@ -176,9 +169,6 @@ var ErrInvalid = errors.New("invalid image data")
 // ErrUnsupported 表示当前操作不支持的格式或处理能力
 var ErrUnsupported = errors.New("unsupported image feature")
 
-// ErrLimit 表示输入、输出、像素或工作内存超过资源或表示容量上限
-var ErrLimit = errors.New("image resource limit exceeded")
-
 // ErrClosed 表示解码器或编码器已经关闭
 var ErrClosed = errors.New("codec is closed")
 
@@ -205,14 +195,6 @@ var jxrSRGB8Threshold = func() [256]uint32 {
 	return table
 }()
 
-// Limits 限制输入字节、像素数量及工作内存，零值采用默认上限
-// MaxInputBytes限制压缩输入字节数，MaxPixels限制可见像素总数，MaxMemoryBytes限制受宿主地址容量约束的工作内存字节数
-type Limits struct {
-	MaxInputBytes  uint64
-	MaxPixels      uint64
-	MaxMemoryBytes uint64
-}
-
 // Diagnostic 记录解码非标准JPEG XR封装或码流时触发的恢复警告
 // Offset为触发恢复处在输入流或文件中的字节位置，Message描述具体非标准原因与恢复方式
 type Diagnostic struct {
@@ -220,14 +202,13 @@ type Diagnostic struct {
 	Message string
 }
 
-// DecodeOptions 指定解码并发上限、频带截断、方向策略、资源上限及非标准警告回调
+// DecodeOptions 指定解码并发上限、频带截断、方向策略及非标准警告回调
 // Workers限制并发Goroutine上限，零值按CPU核数和分块规模自动选择；KeepOrientation为真时保留原始编码方向不旋转翻转
 // Band指定全分辨率及降采样解码的频带上限，零值BandAll保留全部频带，其余值跳过或置零更高频带以支持渐进预览
 // 默认按反量化前低通系数确定高通预测方向，LegacyHighpassPrediction启用按反量化后低通系数预测的旧版模式
 // Warning为nil时严格遵循ITU-T T.832标准拒绝非标准封装与码流；非nil时对可确定的非标准容器码流长度越界及频率模式0xFF逃逸后续头执行恢复并回调通知
 type DecodeOptions struct {
 	Workers                  int
-	Limits                   Limits
 	Band                     Band
 	LegacyHighpassPrediction bool
 	KeepOrientation          bool
@@ -271,12 +252,12 @@ type ImageDescription struct {
 	CopyrightNotice     string
 }
 
-// EncodeOptions 指定编码格式、布局、精度、并发、元数据与资源上限，零值采用无损JXR及全部频带
+// EncodeOptions 指定编码格式、布局、精度、并发与元数据，零值采用无损JXR及全部频带
 // TileSize以编码网格像素计且须为十六倍数，仅Lossy或Quality(1至99)允许精度损失与Subsampling下采样，SeparateAlpha写入独立透明度码流
 // Quality取0保持默认无损或显式Quantization，取1至100且未手动指定Quantization时自动映射标准T.832量化参数；Resolution非nil时优先于源Info写入0xBC82/0xBC83
 // PreserveYCbCr为真时Encode与EncodeContext对边界对齐的4:4:4/4:2:2/4:2:0标准YCbCr保留原生YCC分量；Profiles、ICCProfile、ColorHint、ColorEncoding、EXIF、GPS、XMP、IPTC与Description非空时优先于源Info写入容器
 // Uncompressed启用0xBC03无压缩容器模式，Window指定编码窗口边距，ChromaCenteringX与ChromaCenteringY指定色度采样相位（0至4或7）
-// Scratch提供可选顺序流临时暂存，须支持从零点随机定位读写并可跨当前末尾定位扩展；Workers零值自动，MaxOutputBytes零值默认对齐工作内存上限（至少1GiB）
+// Scratch提供可选顺序流临时暂存，须支持从零点随机定位读写并可跨当前末尾定位扩展；Workers零值自动
 type EncodeOptions struct {
 	Format                   Format
 	Layout                   Layout
@@ -313,8 +294,6 @@ type EncodeOptions struct {
 	ChromaCenteringX         *uint8
 	ChromaCenteringY         *uint8
 	Scratch                  io.ReadWriteSeeker
-	MaxOutputBytes           uint64
-	Limits                   Limits
 }
 
 // PlaneOptions 指定透明度平面的频带、质量、数值和量化参数，不改变样本自身类型
@@ -480,26 +459,10 @@ type imageComponents struct {
 	words    []uint32
 }
 
-// DefaultLimits 返回默认输入、像素及工作内存上限（256MiB输入、134MP像素、1GiB工作内存）
-// 返回: Limits 资源上限
-func DefaultLimits() Limits {
-	return Limits{MaxInputBytes: 256 << 20, MaxPixels: 1 << 27, MaxMemoryBytes: rasterMaxWork}
-}
-
-// resolveJXRMaxOutputBytes 归一化编码输出字节上限，零值默认对齐工作内存上限（至少1GiB）
-// 入参: maxOutputBytes 调用方指定的最大输出字节数，零值使用默认上限, limits 资源限制配置
-// 返回: uint64 生效的最大输出字节数
-func resolveJXRMaxOutputBytes(maxOutputBytes uint64, limits Limits) uint64 {
-	if maxOutputBytes != 0 {
-		return maxOutputBytes
-	}
-	return max(defaultMaxOutputBytes, limits.normalized().MaxMemoryBytes)
-}
-
 // NewDecoderBytes 零拷贝直读只读字节切片并检查容器文件或独立码流的头部，不复制输入也不重建像素
-// data在解码器存续期间须保持内容稳定不变，关闭后仅释放引用；返回前预留常驻索引、元数据及一份Info副本的预算
-// 入参: ctx Context，nil采用Background, data 完整容器或独立码流字节切片, opts 解码选项，nil采用默认上限
-// 返回: *Decoder 解码器, error 输入、结构、能力、资源或取消错误
+// data在解码器存续期间须保持内容稳定不变，关闭后仅释放引用
+// 入参: ctx Context，nil采用Background, data 完整容器或独立码流字节切片, opts 解码选项
+// 返回: *Decoder 解码器, error 输入、结构、能力或取消错误
 func NewDecoderBytes(ctx context.Context, data []byte, opts *DecodeOptions) (*Decoder, error) {
 	if ctx == nil {
 		ctx = context.Background()
@@ -513,7 +476,7 @@ func NewDecoderBytes(ctx context.Context, data []byte, opts *DecodeOptions) (*De
 
 // newDecoderBytes 校验选项并调用核心零拷贝字节切片解析，由公开入口统一归一化错误
 // 入参: ctx 已规范化Context, data 只读输入字节切片, opts 解码选项
-// 返回: *Decoder 解码器, error 输入、结构、能力、资源或取消错误
+// 返回: *Decoder 解码器, error 输入、结构、能力或取消错误
 func newDecoderBytes(ctx context.Context, data []byte, opts *DecodeOptions) (*Decoder, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
@@ -527,21 +490,17 @@ func newDecoderBytes(ctx context.Context, data []byte, opts *DecodeOptions) (*De
 
 // newDecoderBytesResolved 在已校验解码选项前提下零拷贝借用只读切片构造解码器，供NewDecoderBytes与NewDecoderAt共用
 // 入参: ctx 已规范化Context, data 只读输入字节切片, resolved 已规范化解码选项, warning 并发安全警告回调
-// 返回: *Decoder 解码器, error 输入、结构、能力、资源或取消错误
+// 返回: *Decoder 解码器, error 输入、结构、能力或取消错误
 func newDecoderBytesResolved(ctx context.Context, data []byte, resolved DecodeOptions, warning func(Diagnostic)) (*Decoder, error) {
-	limits := resolved.Limits
-	if uint64(len(data)) > limits.MaxInputBytes {
-		return nil, &LimitError{Resource: "max input bytes", Limit: limits.MaxInputBytes, Required: uint64(len(data)), Detail: "input byte budget"}
-	}
 	if uint64(len(data)) > ^uint64(0)/8 {
-		return nil, &LimitError{Resource: "JPEG XR input bit capacity", Limit: ^uint64(0) / 8, Required: uint64(len(data))}
+		return nil, fmt.Errorf("%w: JPEG XR input bit offset overflow", ErrInvalid)
 	}
 	if len(data) < 8 {
 		return nil, fmt.Errorf("%w: JPEG XR file header", ErrInvalid)
 	}
 	data = data[:len(data):len(data)]
-	parser := jxrParser{ctx: ctx, limit: limits.MaxMemoryBytes, legacyHighpassPrediction: resolved.LegacyHighpassPrediction, warning: warning}
-	source, err := parser.rasterSource(data, limits.MaxPixels)
+	parser := jxrParser{ctx: ctx, legacyHighpassPrediction: resolved.LegacyHighpassPrediction, warning: warning}
+	source, err := parser.rasterSource(data)
 	if err != nil {
 		return nil, err
 	}
@@ -555,34 +514,26 @@ func newDecoderBytesResolved(ctx context.Context, data []byte, resolved DecodeOp
 	if err != nil {
 		return nil, err
 	}
-	extra := uint64(cap(source.container.exif)) + uint64(cap(source.container.gps))
-	decoder := &Decoder{data: data, borrowed: true, source: source, limits: limits, info: info, inputExtra: extra, legacyHighpassPrediction: resolved.LegacyHighpassPrediction, keepOrientation: resolved.KeepOrientation, warning: warning, diagnostics: parser.diagnostics}
+	decoder := &Decoder{data: data, borrowed: true, source: source, info: info, legacyHighpassPrediction: resolved.LegacyHighpassPrediction, keepOrientation: resolved.KeepOrientation, warning: warning, diagnostics: parser.diagnostics}
 	decoder.setWorkers(resolved.Workers)
 	decoder.setDecodeBand(resolved.Band)
-	if err := decoder.checkInfoCopy(); err != nil {
-		return nil, err
-	}
 	parser.emitWarnings()
 	return decoder, nil
 }
 
 // decodeConfigBytesResolved 在已校验解码选项前提下以轻量头模式零拷贝解析字节切片显示配置，跳过EXIF/XMP/ICC等无关元数据
 // 入参: ctx 已规范化Context, data 只读输入字节切片, resolved 已规范化解码选项, warning 并发安全警告回调
-// 返回: image.Config 标准显示配置, error 输入、结构、能力、资源或取消错误
+// 返回: image.Config 标准显示配置, error 输入、结构、能力或取消错误
 func decodeConfigBytesResolved(ctx context.Context, data []byte, resolved DecodeOptions, warning func(Diagnostic)) (image.Config, error) {
-	limits := resolved.Limits
-	if uint64(len(data)) > limits.MaxInputBytes {
-		return image.Config{}, &LimitError{Resource: "max input bytes", Limit: limits.MaxInputBytes, Required: uint64(len(data)), Detail: "input byte budget"}
-	}
 	if uint64(len(data)) > ^uint64(0)/8 {
-		return image.Config{}, &LimitError{Resource: "JPEG XR input bit capacity", Limit: ^uint64(0) / 8, Required: uint64(len(data))}
+		return image.Config{}, fmt.Errorf("%w: JPEG XR input bit offset overflow", ErrInvalid)
 	}
 	if len(data) < 8 {
 		return image.Config{}, fmt.Errorf("%w: JPEG XR file header", ErrInvalid)
 	}
 	data = data[:len(data):len(data)]
-	parser := jxrParser{ctx: ctx, limit: limits.MaxMemoryBytes, legacyHighpassPrediction: resolved.LegacyHighpassPrediction, configOnly: true, warning: warning}
-	source, err := parser.rasterSource(data, limits.MaxPixels)
+	parser := jxrParser{ctx: ctx, legacyHighpassPrediction: resolved.LegacyHighpassPrediction, configOnly: true, warning: warning}
+	source, err := parser.rasterSource(data)
 	if err != nil {
 		return image.Config{}, err
 	}
@@ -648,20 +599,6 @@ func jxrDescriptionEmpty(desc *ImageDescription) bool {
 	return desc.DocumentName == "" && desc.ImageDescription == "" && desc.EquipmentMake == "" && desc.EquipmentModel == "" &&
 		desc.PageName == "" && desc.PageNumber == nil && desc.SoftwareNameVersion == "" && desc.DateTime == "" &&
 		desc.ArtistName == "" && desc.HostComputer == "" && desc.CopyrightNotice == ""
-}
-
-// jxrDescriptionWork 计算图像描述标签结构在内存中占用的保守字节数
-// 入参: desc 图像描述指针
-// 返回: uint64 保守内存字节数
-func jxrDescriptionWork(desc *ImageDescription) uint64 {
-	if desc == nil {
-		return 0
-	}
-	work := uint64(256)
-	for _, s := range [10]string{desc.DocumentName, desc.ImageDescription, desc.EquipmentMake, desc.EquipmentModel, desc.PageName, desc.SoftwareNameVersion, desc.DateTime, desc.ArtistName, desc.HostComputer, desc.CopyrightNotice} {
-		work += uint64(len(s))
-	}
-	return work
 }
 
 // jxrInfoLinear 判断标准像素格式是否采用线性光编码，定点YCC为扩展色域非线性编码
@@ -852,26 +789,23 @@ func jxrRGBEByte(bits uint32) byte {
 	return byte(lo)
 }
 
-// checkJXRDimensions 分别校验标准尺寸、宿主坐标和像素预算，在乘法前拒绝不能表示的面积
-// 入参: width, height 正数轴长, maxPixels 像素预算
-// 返回: error 标准范围或资源容量错误
-func checkJXRDimensions(width, height, maxPixels uint64) error {
+// checkJXRDimensions 校验码流32位轴长字段合法性与宿主整型面积防溢出
+// 入参: width, height 正数轴长
+// 返回: error 字段格式或整型溢出错误
+func checkJXRDimensions(width, height uint64) error {
 	if width == 0 || height == 0 || width > jxrDimensionLimit || height > jxrDimensionLimit {
 		return fmt.Errorf("%w: JPEG XR image dimension fields", ErrInvalid)
 	}
 	maxInt := uint64(^uint(0) >> 1)
-	if width > maxInt || height > maxInt {
-		return &LimitError{Resource: "max dimension", Limit: maxInt, Required: max(width, height), Detail: "JPEG XR image dimension capacity"}
-	}
-	if width > maxPixels/height {
-		return &LimitError{Resource: "max pixels", Limit: maxPixels, Required: jxrSaturatedMul(width, height), Detail: "JPEG XR image pixel count"}
+	if width > maxInt || height > maxInt || width > maxInt/height {
+		return fmt.Errorf("%w: JPEG XR image dimension overflow", ErrInvalid)
 	}
 	return nil
 }
 
-// jxrWorkTotal 在指定额度内累计同时驻留容量，避免求和溢出后误判为较小工作量
-// 入参: maximum 工作额度, amounts 各项活动容量
-// 返回: uint64 总容量，超出额度时为零, bool 是否满足额度
+// jxrWorkTotal 在指定上限内累计同时驻留容量，避免求和溢出后误判为较小工作量
+// 入参: maximum 上限值, amounts 各项活动容量
+// 返回: uint64 总容量，超出上限时为零, bool 是否未超上限
 func jxrWorkTotal(maximum uint64, amounts ...uint64) (uint64, bool) {
 	work := uint64(0)
 	for _, amount := range amounts {
@@ -946,57 +880,50 @@ func jxrColorSpace(color uint8) ColorSpace {
 	}
 }
 
-// NewRaster 创建样本全零的原生图像并复制元数据，输入元数据不计入新图像内存预算
+// NewRaster 创建样本全零的原生图像并复制元数据
 // 缺省的Channels、采样间隔、分量范围、全采样定位及像素格式名称均由分量与数值编码自动补齐
-// 入参: info 图像及完整数值编码信息, limits 新图像资源限制，零值采用默认上限
-// 返回: *Raster 独立原生图像, error 元数据或资源错误
-func NewRaster(info Info, limits Limits) (*Raster, error) {
-	raster, err := newRasterContext(context.Background(), info, limits)
+// 入参: info 图像及完整数值编码信息
+// 返回: *Raster 独立原生图像, error 元数据或溢出错误
+func NewRaster(info Info) (*Raster, error) {
+	raster, err := newRasterContext(context.Background(), info)
 	if err != nil {
 		return nil, wrapJXRError("NewRaster", err)
 	}
 	return raster, nil
 }
 
-// newRasterContext 在分配前检查全部样本及元数据容量，分配和复制期间检查取消状态
-// 入参: ctx 已规范化Context, info 图像信息, limits 新图像资源限制
-// 返回: *Raster 独立原生图像, error 元数据、资源或取消错误
-func newRasterContext(ctx context.Context, info Info, limits Limits) (*Raster, error) {
+// newRasterContext 在分配前防整型溢出校验样本容量，分配和复制期间检查取消状态
+// 入参: ctx 已规范化Context, info 图像信息
+// 返回: *Raster 独立原生图像, error 元数据、溢出或取消错误
+func newRasterContext(ctx context.Context, info Info) (*Raster, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	limits = limits.normalized()
-	if len(info.Components) == 0 || len(info.Components) > rasterMaxComponents+1 {
+	if len(info.Components) == 0 || len(info.Components) > jxrStreamMaxChannels+1 {
 		return nil, fmt.Errorf("%w: raster component count", ErrInvalid)
 	}
-	memory := uint64(512) + uint64(len(info.Components))*256 + uint64(len(info.ICCProfile)) + uint64(len(info.EXIF)) + uint64(len(info.GPS)) + uint64(len(info.XMP)) + uint64(len(info.IPTC)) + jxrDescriptionWork(info.Description)
-	if info.ColorEncoding != nil {
-		memory += 4
-	}
-	if memory > limits.MaxMemoryBytes {
-		return nil, &LimitError{Resource: "max memory bytes", Limit: limits.MaxMemoryBytes, Required: memory, Detail: "raster metadata storage"}
-	}
-	if info.Bounds.Empty() || info.Bounds.Min != (image.Point{}) || uint64(info.Bounds.Max.X) > 1<<32 || uint64(info.Bounds.Max.Y) > 1<<32 {
+	if info.Bounds.Empty() || info.Bounds.Min != (image.Point{}) {
 		return nil, fmt.Errorf("%w: raster image bounds", ErrInvalid)
 	}
+	maxInt := uint64(^uint(0) >> 1)
 	width, height := uint64(info.Bounds.Dx()), uint64(info.Bounds.Dy())
-	if width > limits.MaxPixels/height {
-		return nil, &LimitError{Resource: "max pixels", Limit: limits.MaxPixels, Required: jxrSaturatedMul(width, height), Detail: "raster image pixels"}
+	if width > maxInt/height {
+		return nil, fmt.Errorf("%w: raster image pixel count overflow", ErrInvalid)
 	}
 	info.Components = cloneComponentInfo(info.Components)
 	if err := normalizeRasterInfo(&info); err != nil {
 		return nil, err
 	}
 	for _, component := range info.Components {
-		count := uint64(component.Bounds.Dx()) * uint64(component.Bounds.Dy())
+		cw, ch := uint64(component.Bounds.Dx()), uint64(component.Bounds.Dy())
+		if cw > maxInt/ch {
+			return nil, fmt.Errorf("%w: raster sample count overflow", ErrInvalid)
+		}
+		count := cw * ch
 		bytes := component.storageBytes()
-		if count > uint64(^uint(0)>>1)/bytes {
-			return nil, &LimitError{Resource: "max memory bytes", Limit: uint64(^uint(0) >> 1), Required: jxrSaturatedMul(count, bytes), Detail: "raster sample storage"}
+		if count > maxInt/bytes {
+			return nil, fmt.Errorf("%w: raster sample storage overflow", ErrInvalid)
 		}
-		if count > (limits.MaxMemoryBytes-memory)/bytes {
-			return nil, &LimitError{Resource: "max memory bytes", Limit: limits.MaxMemoryBytes, Required: jxrSaturatedAdd(memory, jxrSaturatedMul(count, bytes)), Detail: "raster sample storage"}
-		}
-		memory += count * bytes
 	}
 	raster := &Raster{info: info, planes: make([]imageComponents, len(info.Components))}
 	raster.info.ColorEncoding = cloneColorEncoding(info.ColorEncoding)
@@ -1037,30 +964,31 @@ func newRasterContext(ctx context.Context, info Info, limits Limits) (*Raster, e
 	return raster, nil
 }
 
-// newImageComponents 检查通道、样本宽度和存储预算后分配连续样本
-// 入参: bounds 图像范围, channels 颜色通道数, alpha 是否包含透明度, width 每个样本的存储字节数, maxPixels 剩余RGBA64等价容量
-// 返回: *imageComponents 原生分量图像, error 结构或资源错误
-func newImageComponents(bounds image.Rectangle, channels int, alpha bool, width uint64, maxPixels uint64) (*imageComponents, error) {
-	if bounds.Empty() || bounds.Min.X != 0 || bounds.Min.Y != 0 || channels < 1 || channels > rasterMaxComponents || width != 2 && width != 4 {
+// newImageComponents 防整型溢出校验后分配连续交织样本存储
+// 入参: bounds 图像范围, channels 颜色通道数, alpha 是否包含透明度, width 每个样本的存储字节数
+// 返回: *imageComponents 原生分量图像, error 结构或溢出错误
+func newImageComponents(bounds image.Rectangle, channels int, alpha bool, width uint64) (*imageComponents, error) {
+	if bounds.Empty() || bounds.Min.X != 0 || bounds.Min.Y != 0 || channels < 1 || channels > jxrStreamMaxChannels || width != 2 && width != 4 {
 		return nil, fmt.Errorf("%w: image component layout", ErrInvalid)
 	}
-	stride := channels
+	maxInt := uint64(^uint(0) >> 1)
+	stride := uint64(channels)
 	if alpha {
 		stride++
 	}
-	units := (uint64(stride)*width + 7) / 8
-	if err := checkJXRDimensions(uint64(bounds.Dx()), uint64(bounds.Dy()), maxPixels/units); err != nil {
-		return nil, err
+	bw, bh := uint64(bounds.Dx()), uint64(bounds.Dy())
+	if bw > maxInt/bh {
+		return nil, fmt.Errorf("%w: image component dimensions overflow", ErrInvalid)
 	}
-	count := uint64(bounds.Dx()) * uint64(bounds.Dy())
-	if count > uint64(^uint(0)>>1)/(width*uint64(stride)) {
-		return nil, fmt.Errorf("%w: image component storage", ErrLimit)
+	count := bw * bh
+	if stride > maxInt/width || count > maxInt/(width*stride) {
+		return nil, fmt.Errorf("%w: image component storage overflow", ErrInvalid)
 	}
 	output := &imageComponents{bounds: bounds, channels: channels, alpha: alpha}
 	if width == 4 {
-		output.words = make([]uint32, int(count)*stride)
+		output.words = make([]uint32, int(count)*int(stride))
 	} else {
-		output.values = make([]uint16, int(count)*stride)
+		output.values = make([]uint16, int(count)*int(stride))
 	}
 	return output, nil
 }
@@ -1076,7 +1004,7 @@ func normalizeRasterInfo(info *Info) error {
 	if info.Channels == 0 {
 		info.Channels = count
 	}
-	if count < 1 || count > rasterMaxComponents || info.Channels != count || info.Premultiplied && !info.Alpha || info.Format > FormatCodestream || info.ImageType&^3 != 0 || info.Orientation > OrientationRotate90FlipXY {
+	if count < 1 || count > jxrStreamMaxChannels || info.Channels != count || info.Premultiplied && !info.Alpha || info.Format > FormatCodestream || info.ImageType&^3 != 0 || info.Orientation > OrientationRotate90FlipXY {
 		return fmt.Errorf("%w: raster channels or format", ErrInvalid)
 	}
 	for _, resolution := range []float64{info.Resolution.X, info.Resolution.Y} {
@@ -2841,31 +2769,14 @@ func (c Component) rowAccess(op string, y, dstLen int) (int, int, int, error) {
 	return base, stride, width, nil
 }
 
-// normalized 补齐默认资源上限，并将工作内存额度限制在宿主可寻址范围内
-// 返回: Limits 完整资源上限
-func (l Limits) normalized() Limits {
-	defaults := DefaultLimits()
-	if l.MaxInputBytes == 0 {
-		l.MaxInputBytes = defaults.MaxInputBytes
-	}
-	if l.MaxPixels == 0 {
-		l.MaxPixels = defaults.MaxPixels
-	}
-	if l.MaxMemoryBytes == 0 {
-		l.MaxMemoryBytes = defaults.MaxMemoryBytes
-	}
-	l.MaxMemoryBytes = min(l.MaxMemoryBytes, uint64(^uint(0)))
-	return l
-}
-
-// Clone 复制元数据及原生样本，原图内存不计入副本资源限制
-// 入参: ctx Context，nil采用Background, limits 副本资源限制
-// 返回: *Raster 独立图像副本, error 图像、资源或取消错误
-func (r *Raster) Clone(ctx context.Context, limits Limits) (*Raster, error) {
+// Clone 复制元数据及原生样本
+// 入参: ctx Context，nil采用Background
+// 返回: *Raster 独立图像副本, error 图像或取消错误
+func (r *Raster) Clone(ctx context.Context) (*Raster, error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	result, err := r.clone(ctx, limits)
+	result, err := r.clone(ctx)
 	if err != nil {
 		return nil, wrapJXRError("Raster.Clone", err)
 	}
@@ -2873,16 +2784,16 @@ func (r *Raster) Clone(ctx context.Context, limits Limits) (*Raster, error) {
 }
 
 // clone 执行原生图像元数据及样本的完整深拷贝，由公开入口统一归一化错误
-// 入参: ctx 已规范化Context, limits 副本资源限制
-// 返回: *Raster 独立图像副本, error 图像、资源或取消错误
-func (r *Raster) clone(ctx context.Context, limits Limits) (*Raster, error) {
+// 入参: ctx 已规范化Context
+// 返回: *Raster 独立图像副本, error 图像或取消错误
+func (r *Raster) clone(ctx context.Context) (*Raster, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
 	if r == nil {
 		return nil, fmt.Errorf("%w: nil raster", ErrInvalid)
 	}
-	result, err := newRasterContext(ctx, r.info, limits)
+	result, err := newRasterContext(ctx, r.info)
 	if err != nil {
 		return nil, err
 	}

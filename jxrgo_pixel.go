@@ -61,11 +61,10 @@ var (
 // ResampleFilter 指定原生分量的显式几何滤波，不改变传递函数、ICC或颜色空间
 type ResampleFilter uint8
 
-// ResampleOptions 指定滤波及输出资源限制，零值采用最近邻，不计入调用方保留的原图
+// ResampleOptions 指定原生分量的几何重采样滤波，零值采用最近邻
 // 双线性按原生数值域计算并向最近偶数舍入，不执行线性光或颜色空间转换
 type ResampleOptions struct {
 	Filter ResampleFilter
-	Limits Limits
 }
 
 // jxrUncompressedLayout 描述容器无压缩模式的原始字节布局与单行容量
@@ -311,31 +310,24 @@ func putJXRPixelScratch(buf *jxrPixelScratch) {
 	}
 }
 
-// acquireJXRStripCache 在完整执行预算与网格校验后从有界池分配十六行临时行带缓存，仅限库内部同步行带复用
-// 入参: ctx 已规范化Context, info 行带图像信息, limits 预算与像素上限
-// 返回: *jxrStripCache 可归还行带缓存, error 元数据、资源或取消错误
-func acquireJXRStripCache(ctx context.Context, info Info, limits Limits) (*jxrStripCache, error) {
+// acquireJXRStripCache 在完整执行网格与防溢出校验后从有界池分配十六行临时行带缓存，仅限库内部同步行带复用
+// 入参: ctx 已规范化Context, info 行带图像信息
+// 返回: *jxrStripCache 可归还行带缓存, error 元数据、溢出或取消错误
+func acquireJXRStripCache(ctx context.Context, info Info) (*jxrStripCache, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	limits = limits.normalized()
 	count := len(info.Components)
-	if count == 0 || count > rasterMaxComponents+1 {
+	if count == 0 {
 		return nil, fmt.Errorf("%w: raster component count", ErrInvalid)
 	}
-	memory := uint64(512) + uint64(count)*256 + uint64(len(info.ICCProfile)) + uint64(len(info.EXIF)) + uint64(len(info.GPS)) + uint64(len(info.XMP)) + uint64(len(info.IPTC)) + jxrDescriptionWork(info.Description)
-	if info.ColorEncoding != nil {
-		memory += 4
-	}
-	if memory > limits.MaxMemoryBytes {
-		return nil, &LimitError{Resource: "max memory bytes", Limit: limits.MaxMemoryBytes, Required: memory, Detail: "raster metadata storage"}
-	}
-	if info.Bounds.Empty() || info.Bounds.Min != (image.Point{}) || uint64(info.Bounds.Max.X) > 1<<32 || uint64(info.Bounds.Max.Y) > 1<<32 {
+	if info.Bounds.Empty() || info.Bounds.Min != (image.Point{}) {
 		return nil, fmt.Errorf("%w: raster image bounds", ErrInvalid)
 	}
+	maxInt := uint64(^uint(0) >> 1)
 	width, height := uint64(info.Bounds.Dx()), uint64(info.Bounds.Dy())
-	if width > limits.MaxPixels/height {
-		return nil, &LimitError{Resource: "max pixels", Limit: limits.MaxPixels, Required: jxrSaturatedMul(width, height), Detail: "raster image pixels"}
+	if width > maxInt/height {
+		return nil, fmt.Errorf("%w: raster image pixel count overflow", ErrInvalid)
 	}
 	var cache *jxrStripCache
 	if cached := jxrStripCachePool.Get(); cached != nil {
@@ -356,17 +348,17 @@ func acquireJXRStripCache(ctx context.Context, info Info, limits Limits) (*jxrSt
 		return nil, err
 	}
 	for _, component := range info.Components {
-		samples := uint64(component.Bounds.Dx()) * uint64(component.Bounds.Dy())
+		cw, ch := uint64(component.Bounds.Dx()), uint64(component.Bounds.Dy())
+		if cw > maxInt/ch {
+			cache.release()
+			return nil, fmt.Errorf("%w: raster sample count overflow", ErrInvalid)
+		}
+		samples := cw * ch
 		bytes := component.storageBytes()
-		if samples > uint64(^uint(0)>>1)/bytes {
+		if samples > maxInt/bytes {
 			cache.release()
-			return nil, &LimitError{Resource: "max memory bytes", Limit: uint64(^uint(0) >> 1), Required: jxrSaturatedMul(samples, bytes), Detail: "raster sample storage"}
+			return nil, fmt.Errorf("%w: raster sample storage overflow", ErrInvalid)
 		}
-		if samples > (limits.MaxMemoryBytes-memory)/bytes {
-			cache.release()
-			return nil, &LimitError{Resource: "max memory bytes", Limit: limits.MaxMemoryBytes, Required: jxrSaturatedAdd(memory, jxrSaturatedMul(samples, bytes)), Detail: "raster sample storage"}
-		}
-		memory += samples * bytes
 	}
 	cache.raster.info = info
 	if count <= len(cache.planeBuf) {
@@ -611,7 +603,7 @@ func jxrIntegerInputConfig(h *jxrHeader, p *jxrPlane, alpha bool) (uint8, int, i
 	default:
 		return 0, 0, 0, 0, 0, 0, fmt.Errorf("%w: JPEG XR integer input color", ErrUnsupported)
 	}
-	if count < 1 || count > rasterMaxComponents {
+	if count < 1 {
 		return 0, 0, 0, 0, 0, 0, fmt.Errorf("%w: JPEG XR integer input component count", ErrInvalid)
 	}
 	bias, precision := int64(0), uint8(0)
@@ -2857,25 +2849,25 @@ func jxrMakeUncompressedLayout(id byte, format jxrPixelFormat, width, height uin
 	case 0x09:
 		l.packedBits = 15
 		if width > math.MaxUint32/2 {
-			return jxrUncompressedLayout{}, fmt.Errorf("%w: JPEG XR uncompressed row bytes", ErrLimit)
+			return jxrUncompressedLayout{}, fmt.Errorf("%w: JPEG XR uncompressed row bytes", ErrInvalid)
 		}
 		l.rowBytes = width * 2
 	case 0x0a:
 		l.packedBits = 16
 		if width > math.MaxUint32/2 {
-			return jxrUncompressedLayout{}, fmt.Errorf("%w: JPEG XR uncompressed row bytes", ErrLimit)
+			return jxrUncompressedLayout{}, fmt.Errorf("%w: JPEG XR uncompressed row bytes", ErrInvalid)
 		}
 		l.rowBytes = width * 2
 	case 0x14:
 		l.packedBits = 30
 		if width > math.MaxUint32/4 {
-			return jxrUncompressedLayout{}, fmt.Errorf("%w: JPEG XR uncompressed row bytes", ErrLimit)
+			return jxrUncompressedLayout{}, fmt.Errorf("%w: JPEG XR uncompressed row bytes", ErrInvalid)
 		}
 		l.rowBytes = width * 4
 	case 0x3d:
 		l.rgbe = true
 		if width > math.MaxUint32/4 {
-			return jxrUncompressedLayout{}, fmt.Errorf("%w: JPEG XR uncompressed row bytes", ErrLimit)
+			return jxrUncompressedLayout{}, fmt.Errorf("%w: JPEG XR uncompressed row bytes", ErrInvalid)
 		}
 		l.rowBytes = width * 4
 	default:
@@ -2902,17 +2894,17 @@ func jxrMakeUncompressedLayout(id byte, format jxrPixelFormat, width, height uin
 	}
 	if l.planar {
 		if width > math.MaxUint32/l.sampleBytes {
-			return jxrUncompressedLayout{}, fmt.Errorf("%w: JPEG XR uncompressed planar row", ErrLimit)
+			return jxrUncompressedLayout{}, fmt.Errorf("%w: JPEG XR uncompressed planar row", ErrInvalid)
 		}
 		l.rowBytes = width * l.sampleBytes
 		l.uvRowBytes = uvWidth * l.sampleBytes
 		if height > math.MaxUint32/l.rowBytes || uvHeight > math.MaxUint32/l.uvRowBytes {
-			return jxrUncompressedLayout{}, fmt.Errorf("%w: JPEG XR uncompressed planar size", ErrLimit)
+			return jxrUncompressedLayout{}, fmt.Errorf("%w: JPEG XR uncompressed planar size", ErrInvalid)
 		}
 		l.ySize = l.rowBytes * height
 		l.uvSize = l.uvRowBytes * uvHeight
 		if l.uvSize > math.MaxUint32/2 || l.ySize > math.MaxUint32-l.uvSize*2 {
-			return jxrUncompressedLayout{}, fmt.Errorf("%w: JPEG XR uncompressed planar total", ErrLimit)
+			return jxrUncompressedLayout{}, fmt.Errorf("%w: JPEG XR uncompressed planar total", ErrInvalid)
 		}
 		l.mainBytes = l.ySize + l.uvSize*2
 		if l.hasAlpha {
@@ -2920,7 +2912,7 @@ func jxrMakeUncompressedLayout(id byte, format jxrPixelFormat, width, height uin
 				l.alphaRowBytes, l.alphaBytes = l.rowBytes, l.ySize
 			} else {
 				if l.ySize > math.MaxUint32-l.mainBytes {
-					return jxrUncompressedLayout{}, fmt.Errorf("%w: JPEG XR uncompressed planar alpha total", ErrLimit)
+					return jxrUncompressedLayout{}, fmt.Errorf("%w: JPEG XR uncompressed planar alpha total", ErrInvalid)
 				}
 				l.mainBytes += l.ySize
 			}
@@ -2929,7 +2921,7 @@ func jxrMakeUncompressedLayout(id byte, format jxrPixelFormat, width, height uin
 	}
 	if l.bitPacked || l.packedBits != 0 || l.rgbe {
 		if height > math.MaxUint32/l.rowBytes {
-			return jxrUncompressedLayout{}, fmt.Errorf("%w: JPEG XR uncompressed image bytes", ErrLimit)
+			return jxrUncompressedLayout{}, fmt.Errorf("%w: JPEG XR uncompressed image bytes", ErrInvalid)
 		}
 		l.mainBytes = l.rowBytes * height
 		return l, nil
@@ -2940,20 +2932,20 @@ func jxrMakeUncompressedLayout(id byte, format jxrPixelFormat, width, height uin
 	}
 	pixelBytes := uint64(l.slots) * l.sampleBytes
 	if width > math.MaxUint32/pixelBytes {
-		return jxrUncompressedLayout{}, fmt.Errorf("%w: JPEG XR uncompressed row bytes", ErrLimit)
+		return jxrUncompressedLayout{}, fmt.Errorf("%w: JPEG XR uncompressed row bytes", ErrInvalid)
 	}
 	l.rowBytes = width * pixelBytes
 	if height > math.MaxUint32/l.rowBytes {
-		return jxrUncompressedLayout{}, fmt.Errorf("%w: JPEG XR uncompressed image bytes", ErrLimit)
+		return jxrUncompressedLayout{}, fmt.Errorf("%w: JPEG XR uncompressed image bytes", ErrInvalid)
 	}
 	l.mainBytes = l.rowBytes * height
 	if l.hasAlpha && l.separateAlpha {
 		if width > math.MaxUint32/l.sampleBytes {
-			return jxrUncompressedLayout{}, fmt.Errorf("%w: JPEG XR uncompressed alpha row", ErrLimit)
+			return jxrUncompressedLayout{}, fmt.Errorf("%w: JPEG XR uncompressed alpha row", ErrInvalid)
 		}
 		l.alphaRowBytes = width * l.sampleBytes
 		if height > math.MaxUint32/l.alphaRowBytes {
-			return jxrUncompressedLayout{}, fmt.Errorf("%w: JPEG XR uncompressed alpha bytes", ErrLimit)
+			return jxrUncompressedLayout{}, fmt.Errorf("%w: JPEG XR uncompressed alpha bytes", ErrInvalid)
 		}
 		l.alphaBytes = l.alphaRowBytes * height
 	}
@@ -3161,16 +3153,12 @@ func (c *jxrStripCache) release() {
 }
 
 // decodeSubsampled 在独立网格中保留YCC420或YCC422分量，不进行未请求的色度上采样
-// 入参: ctx Context, state 重建主平面, views 主平面样本视图, alpha 透明度视图, alphaHeader 透明度头, alphaPlane 透明度参数, maxPixels RGBA64等价输出容量
-// 返回: *Raster 原生网格图像, error 分量、数值、资源或取消错误
-func (s *jxrRasterSource) decodeSubsampled(ctx context.Context, state *jxrCoefficientImage, views []jxrComponentView, alpha *jxrComponentView, alphaHeader *jxrHeader, alphaPlane *jxrCoefficients, maxPixels uint64) (*Raster, error) {
+// 入参: ctx Context, state 重建主平面, views 主平面样本视图, alpha 透明度视图, alphaHeader 透明度头, alphaPlane 透明度参数
+// 返回: *Raster 原生网格图像, error 分量、数值、溢出或取消错误
+func (s *jxrRasterSource) decodeSubsampled(ctx context.Context, state *jxrCoefficientImage, views []jxrComponentView, alpha *jxrComponentView, alphaHeader *jxrHeader, alphaPlane *jxrCoefficients) (*Raster, error) {
 	count := s.sampleCount()
-	units := count / 4
-	if count%4 != 0 {
-		units++
-	}
-	if count > uint64(^uint(0)>>1)/s.sampleBytes() || units > maxPixels {
-		return nil, fmt.Errorf("%w: subsampled output storage", ErrLimit)
+	if count > uint64(^uint(0)>>1)/s.sampleBytes() {
+		return nil, fmt.Errorf("%w: subsampled output storage overflow", ErrInvalid)
 	}
 	if err := ctx.Err(); err != nil {
 		return nil, err
@@ -3241,8 +3229,8 @@ func (s *jxrRasterSource) decodeSubsampled(ctx context.Context, state *jxrCoeffi
 
 // Resample 将原生分量重采样到指定尺寸的完整采样网格并同步调整分辨率，保持颜色空间、ICC与预乘状态，opts为nil默认最近邻
 // 边界采用端点延拓，未知色度相位按标准居中相位处理，RGBE双线性及双线性非有限插值返回错误，返回独立新图像
-// 入参: ctx Context，nil采用Background, size 输出可见尺寸, opts 滤波及输出限制
-// 返回: *Raster 独立完整采样原生图像, error 参数、能力、数值、资源或取消错误
+// 入参: ctx Context，nil采用Background, size 输出可见尺寸, opts 滤波选项
+// 返回: *Raster 独立完整采样原生图像, error 参数、能力、数值或取消错误
 func (r *Raster) Resample(ctx context.Context, size image.Point, opts *ResampleOptions) (*Raster, error) {
 	if ctx == nil {
 		ctx = context.Background()
@@ -3255,8 +3243,8 @@ func (r *Raster) Resample(ctx context.Context, size image.Point, opts *ResampleO
 }
 
 // resample 执行原生分量的几何重采样，由公开入口统一归一化错误
-// 入参: ctx 已规范化Context, size 输出可见尺寸, opts 滤波及输出限制
-// 返回: *Raster 独立完整采样原生图像, error 参数、能力、数值、资源或取消错误
+// 入参: ctx 已规范化Context, size 输出可见尺寸, opts 滤波选项
+// 返回: *Raster 独立完整采样原生图像, error 参数、能力、数值或取消错误
 func (r *Raster) resample(ctx context.Context, size image.Point, opts *ResampleOptions) (*Raster, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
@@ -3264,19 +3252,12 @@ func (r *Raster) resample(ctx context.Context, size image.Point, opts *ResampleO
 	if r == nil || r.Bounds().Empty() || size.X < 1 || size.Y < 1 || len(r.info.Components) == 0 {
 		return nil, fmt.Errorf("%w: resampling geometry", ErrInvalid)
 	}
-	filter, limits := ResampleNearest, DefaultLimits()
+	filter := ResampleNearest
 	if opts != nil {
-		filter, limits = opts.Filter, opts.Limits.normalized()
+		filter = opts.Filter
 	}
 	if filter > ResampleBilinear {
 		return nil, fmt.Errorf("%w: resampling filter", ErrInvalid)
-	}
-	metadata := uint64(512) + uint64(len(r.info.Components))*128
-	if metadata >= limits.MaxMemoryBytes {
-		return nil, &LimitError{Resource: "max memory bytes", Limit: limits.MaxMemoryBytes, Required: jxrSaturatedAdd(metadata, 1), Detail: "resampling output storage"}
-	}
-	if uint64(size.X) > limits.MaxPixels/uint64(size.Y) {
-		return nil, &LimitError{Resource: "max pixels", Limit: limits.MaxPixels, Required: jxrSaturatedMul(uint64(size.X), uint64(size.Y)), Detail: "resampling output pixels"}
 	}
 	for _, component := range r.info.Components {
 		if filter == ResampleBilinear && component.Format == SampleRGBE {
@@ -3294,8 +3275,7 @@ func (r *Raster) resample(ctx context.Context, size image.Point, opts *ResampleO
 		component.XOffset, component.YOffset = 0, 0
 		component.XPositionKnown, component.YPositionKnown = true, true
 	}
-	limits.MaxMemoryBytes -= metadata
-	output, err := newRasterContext(ctx, info, limits)
+	output, err := newRasterContext(ctx, info)
 	if err != nil {
 		return nil, err
 	}

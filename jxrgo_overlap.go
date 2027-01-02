@@ -349,17 +349,6 @@ func jxrOverlap2Fast(a, b int64) (int64, int64) {
 	return a, b
 }
 
-// jxrCoefficientRangeError 构造带准确幅值上限与实测值的系数超限错误
-// 入参: resource 超限资源描述, value 触发超限的有符号系数值
-// 返回: error 包含上限与实测绝对值的资源错误
-func jxrCoefficientRangeError(resource string, value int64) error {
-	required := uint64(value)
-	if value < 0 {
-		required = uint64(-(value + 1)) + 1
-	}
-	return &LimitError{Resource: resource, Limit: uint64(jxrCoefficientLimit), Required: required}
-}
-
 // jxrPrefilter4x4 执行规范性重叠后滤波的可逆预滤波，输入及输出均为行优先排列
 // 入参: v 有界的十六个输入值，原地替换为预滤波结果, check 局部变量校验状态
 func jxrPrefilter4x4(v *[16]int64, check *jxrArithmetic) {
@@ -769,9 +758,6 @@ func (v *jxrComponentView) chromaCornerResidual(left, top, right, bottom int, di
 					return fmt.Errorf("%w: JPEG XR %d-bit coefficient range", ErrInvalid, v.wordBits)
 				}
 			}
-			if value < -jxrCoefficientLimit || value > jxrCoefficientLimit {
-				return jxrCoefficientRangeError("JPEG XR chroma corner coefficient range", value)
-			}
 			if value < jxrLongWordMin || value > jxrLongWordMax {
 				return fmt.Errorf("%w: JPEG XR 32-bit coefficient range", ErrInvalid)
 			}
@@ -817,9 +803,6 @@ func (v *jxrComponentView) filterChromaPatch2x2(x, y int, pre bool) error {
 		return err
 	}
 	for _, value := range [4]int64{a, b, c, d} {
-		if value < -jxrCoefficientLimit || value > jxrCoefficientLimit {
-			return jxrCoefficientRangeError("JPEG XR chroma 2x2 overlap coefficient range", value)
-		}
 		if value < jxrLongWordMin || value > jxrLongWordMax {
 			return fmt.Errorf("%w: JPEG XR 32-bit coefficient range", ErrInvalid)
 		}
@@ -862,9 +845,6 @@ func (v *jxrComponentView) filterChromaPatch2(x, y, width, height int, pre bool)
 		return err
 	}
 	for _, value := range [2]int64{a, b} {
-		if value < -jxrCoefficientLimit || value > jxrCoefficientLimit {
-			return jxrCoefficientRangeError("JPEG XR chroma 2-point overlap coefficient range", value)
-		}
 		if value < jxrLongWordMin || value > jxrLongWordMax {
 			return fmt.Errorf("%w: JPEG XR 32-bit coefficient range", ErrInvalid)
 		}
@@ -1309,9 +1289,6 @@ func (v *jxrComponentView) applyPatch4x4(values *[16]int64, pre bool) error {
 		return err
 	}
 	for _, value := range values {
-		if value < -jxrCoefficientLimit || value > jxrCoefficientLimit {
-			return jxrCoefficientRangeError("JPEG XR 4x4 overlap coefficient range", value)
-		}
 		if value < jxrLongWordMin || value > jxrLongWordMax {
 			return fmt.Errorf("%w: JPEG XR 32-bit coefficient range", ErrInvalid)
 		}
@@ -1384,9 +1361,6 @@ func (v *jxrComponentView) filterPatch4(x, y, width, height int, pre bool) error
 		return err
 	}
 	for _, value := range [4]int64{a, b, c, d} {
-		if value < -jxrCoefficientLimit || value > jxrCoefficientLimit {
-			return jxrCoefficientRangeError("JPEG XR 4-point overlap coefficient range", value)
-		}
 		if value < jxrLongWordMin || value > jxrLongWordMax {
 			return fmt.Errorf("%w: JPEG XR 32-bit coefficient range", ErrInvalid)
 		}

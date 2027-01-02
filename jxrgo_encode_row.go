@@ -26,14 +26,11 @@ import (
 // jxrRowStageCopyBytes 定义顺序输出暂存拷贝块大小
 const jxrRowStageCopyBytes = 32768
 
-// jxrMemWriteSeeker 提供受输出字节上限、内存上限与Context取消约束的有界内存暂存定位写入器
+// jxrMemWriteSeeker 提供受Context取消约束的内存暂存定位写入器
 type jxrMemWriteSeeker struct {
-	ctx       context.Context
-	data      []byte
-	pos       int64
-	maxBytes  uint64
-	maxMemory uint64
-	budget    *jxrWriteBudget
+	ctx  context.Context
+	data []byte
+	pos  int64
 }
 
 // jxrOffsetReadWriteSeeker 将外部暂存的偏移子区间映射为零起点独立io.ReadWriteSeeker，支持单暂存分区复用
@@ -45,7 +42,7 @@ type jxrOffsetReadWriteSeeker struct {
 }
 
 // RowEncoder 提供面向顺序io.Writer与io.WriteSeeker的推式单遍流式JPEG XR行编码器
-// 内部采用与EncodeRows相同的有界环形行缓存实时编码并提交已就绪分块，非转置顺序无压缩流直写目标Writer实现常量行内存，Close幂等安全且不关闭底层输出流
+// 内部采用与EncodeRows相同的环形行缓存实时编码并提交已就绪分块，非转置顺序无压缩流直写目标Writer实现常量行内存，Close幂等安全且不关闭底层输出流
 type RowEncoder struct {
 	mu           sync.Mutex
 	finalWriter  io.Writer
@@ -71,11 +68,9 @@ type RowEncoder struct {
 	separateOff  jxrContainerOffsets
 	mainStart    uint64
 	fileSizeAt   uint64
-	fileMaxBytes uint64
 	packetStream *jxrPacketStream
 	streamPlan   jxrHardTileStreamPlan
 	coders       []jxrTileCoder
-	sharedBudget jxrSharedWriteBudget
 	nextOrdinal  int
 	nextTile     int
 	nextPlan     jxrHardTileInput
@@ -93,10 +88,10 @@ type RowEncoder struct {
 	uncNeedSeek  bool
 }
 
-// NewRowEncoder 初始化推式单遍流式行编码器并完成元数据、方向、预算及输出头预检
-// w实现io.WriteSeeker时原地直写回填且须位于目标起点；普通顺序io.Writer在非转置无压缩且未提供Scratch时（无需定位回填布局）直写目标Writer，否则优先借用opts.Scratch或有界内存暂存回填后流式拷贝，不关闭底层输出流
+// NewRowEncoder 初始化推式单遍流式行编码器并完成元数据、方向及输出头预检
+// w实现io.WriteSeeker时原地直写回填且须位于目标起点；普通顺序io.Writer在非转置无压缩且未提供Scratch时（无需定位回填布局）直写目标Writer，否则优先借用opts.Scratch或内存暂存回填后流式拷贝，不关闭底层输出流
 // 入参: ctx Context，nil采用Background, w 目标输出流, info 完整原生图像元数据, opts 可选编码选项
-// 返回: *RowEncoder 推式行编码器, error 参数、格式、预算、取消或输出错误
+// 返回: *RowEncoder 推式行编码器, error 参数、格式、取消或输出错误
 func NewRowEncoder(ctx context.Context, w io.Writer, info Info, opts *EncodeOptions) (*RowEncoder, error) {
 	if ctx == nil {
 		ctx = context.Background()
@@ -173,12 +168,8 @@ func encodeJXRRowsSequential(ctx context.Context, w io.Writer, info Info, read R
 		}
 		return enc.finish(ctx)
 	}
-	limits := settings.Limits.normalized()
 	if sameInterfaceTarget(w, settings.Scratch) {
 		return fmt.Errorf("%w: row output scratch aliases output", ErrInvalid)
-	}
-	if limits.MaxMemoryBytes <= jxrRowStageCopyBytes {
-		return &LimitError{Resource: "max memory bytes", Limit: limits.MaxMemoryBytes, Required: jxrRowStageCopyBytes + 1, Detail: "sequential row copy buffer"}
 	}
 	var stage io.ReadWriteSeeker
 	if settings.SeparateAlpha && !settings.Uncompressed {
@@ -196,8 +187,6 @@ func encodeJXRRowsSequential(ctx context.Context, w io.Writer, info Info, read R
 		stage = settings.Scratch
 		settings.Scratch = nil
 	}
-	limits.MaxMemoryBytes -= jxrRowStageCopyBytes
-	settings.Limits = limits
 	if err := encodeJXRRows(ctx, stage, info, read, &settings, file); err != nil {
 		return err
 	}
@@ -210,10 +199,10 @@ func encodeJXRRowsSequential(ctx context.Context, w io.Writer, info Info, read R
 
 // jxrAlphaRowByteLength 计算单通道透明度原始行样本暂存所需的精确字节长度
 // 入参: info 原始图像描述
-// 返回: uint64 精确暂存字节数, error 元数据或容量错误
+// 返回: uint64 精确暂存字节数, error 元数据或溢出错误
 func jxrAlphaRowByteLength(info Info) (uint64, error) {
 	count := len(info.Components)
-	if count < 1 || count > rasterMaxComponents+1 || info.Bounds.Empty() || info.Bounds.Min != (image.Point{}) || uint64(info.Bounds.Max.X) > 1<<32 || uint64(info.Bounds.Max.Y) > 1<<32 {
+	if count < 1 || info.Bounds.Empty() || info.Bounds.Min != (image.Point{}) || uint64(info.Bounds.Max.X) > 1<<32 || uint64(info.Bounds.Max.Y) > 1<<32 {
 		return 0, fmt.Errorf("%w: row source geometry", ErrInvalid)
 	}
 	if !info.Alpha || count < 2 || info.Channels != 0 && info.Channels != count-1 {
@@ -226,14 +215,14 @@ func jxrAlphaRowByteLength(info Info) (uint64, error) {
 	}
 	dx, dy := uint64(info.Bounds.Dx()), uint64(info.Bounds.Dy())
 	if dx > uint64(math.MaxInt64)/sampleBytes/dy {
-		return 0, &LimitError{Resource: "row alpha scratch extent", Limit: uint64(math.MaxInt64), Required: jxrSaturatedMul(jxrSaturatedMul(dx, dy), sampleBytes)}
+		return 0, fmt.Errorf("%w: row alpha scratch extent overflow", ErrInvalid)
 	}
 	return dx * dy * sampleBytes, nil
 }
 
 // newRowEncoder 校验并初始化推式流式行编码器的全部状态、环形行缓存、输出暂存及码流前缀
 // 入参: ctx 已规范化Context, w 目标输出流, info 完整原生图像元数据, opts 可选编码选项
-// 返回: *RowEncoder 推式行编码器, error 参数、格式、预算、取消或输出错误
+// 返回: *RowEncoder 推式行编码器, error 参数、格式、取消或输出错误
 func newRowEncoder(ctx context.Context, w io.Writer, info Info, opts *EncodeOptions) (*RowEncoder, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
@@ -257,22 +246,9 @@ func newRowEncoder(ctx context.Context, w io.Writer, info Info, opts *EncodeOpti
 	} else {
 		settings.Format = FormatCodestream
 	}
-	limits := settings.Limits.normalized()
-	maxBytes := resolveJXRMaxOutputBytes(settings.MaxOutputBytes, limits)
-	if file {
-		maxBytes = min(maxBytes, uint64(math.MaxUint32))
-	}
-	settings.MaxOutputBytes = maxBytes
 	count := len(info.Components)
-	metadata := uint64(4096) + uint64(count)*512
-	if count < 1 || count > rasterMaxComponents+1 || info.Bounds.Empty() || info.Bounds.Min != (image.Point{}) || uint64(info.Bounds.Max.X) > 1<<32 || uint64(info.Bounds.Max.Y) > 1<<32 {
+	if count < 1 || info.Bounds.Empty() || info.Bounds.Min != (image.Point{}) || uint64(info.Bounds.Max.X) > 1<<32 || uint64(info.Bounds.Max.Y) > 1<<32 {
 		return nil, fmt.Errorf("%w: row encoder geometry", ErrInvalid)
-	}
-	if metadata >= limits.MaxMemoryBytes {
-		return nil, &LimitError{Resource: "row encoder descriptors", Limit: limits.MaxMemoryBytes, Required: jxrSaturatedAdd(metadata, 1)}
-	}
-	if uint64(info.Bounds.Dx()) > limits.MaxPixels/uint64(info.Bounds.Dy()) {
-		return nil, &LimitError{Resource: "row encoder pixels", Limit: limits.MaxPixels, Required: jxrSaturatedMul(uint64(info.Bounds.Dx()), uint64(info.Bounds.Dy()))}
 	}
 	cleanInfo := jxrStripContainerMetadata(info)
 	if file {
@@ -307,10 +283,6 @@ func newRowEncoder(ctx context.Context, w io.Writer, info Info, opts *EncodeOpti
 		if sameInterfaceTarget(w, settings.Scratch) {
 			return nil, fmt.Errorf("%w: row encoder scratch aliases output", ErrInvalid)
 		}
-		if limits.MaxMemoryBytes <= jxrRowStageCopyBytes+metadata {
-			return nil, &LimitError{Resource: "max memory bytes", Limit: limits.MaxMemoryBytes, Required: jxrRowStageCopyBytes + metadata + 1, Detail: "row encoder copy buffer"}
-		}
-		limits.MaxMemoryBytes -= jxrRowStageCopyBytes
 		if settings.SeparateAlpha && !settings.Uncompressed {
 			alphaLen, err := jxrAlphaRowByteLength(cleanInfo)
 			if err != nil {
@@ -328,11 +300,10 @@ func newRowEncoder(ctx context.Context, w io.Writer, info Info, opts *EncodeOpti
 			settings.Scratch = nil
 		}
 	} else {
-		mem := &jxrMemWriteSeeker{ctx: ctx, maxBytes: maxBytes, maxMemory: limits.MaxMemoryBytes}
+		mem := &jxrMemWriteSeeker{ctx: ctx}
 		enc.memStage = mem
 		enc.stageWriter, enc.stageReader = mem, mem
 	}
-	settings.Limits = limits
 	if settings.Uncompressed {
 		if err := enc.initUncompressed(ctx, info, settings); err != nil {
 			return nil, err
@@ -347,7 +318,7 @@ func newRowEncoder(ctx context.Context, w io.Writer, info Info, opts *EncodeOpti
 		}
 		settings.TileSize = tileSize
 	}
-	if err := enc.initCompressed(ctx, info, formatInfo, settings, metadata); err != nil {
+	if err := enc.initCompressed(ctx, info, formatInfo, settings); err != nil {
 		return nil, err
 	}
 	return enc, nil
@@ -389,7 +360,7 @@ func (e *RowEncoder) WrittenRows() int {
 // WriteRow 将原生行带按步长推入流式编码器并立即编码刷出全部已就绪分块
 // src宽度须等于图像宽度、高度为RowStep正整数倍且不超过剩余未写行数，颜色空间、分量编码及采样步长须严格一致
 // 入参: ctx Context，nil采用Background, src 源原生行带或条带
-// 返回: error 参数、状态、预算、精度、取消或写入错误
+// 返回: error 参数、状态、精度、取消或写入错误
 func (e *RowEncoder) WriteRow(ctx context.Context, src *Raster) error {
 	if e == nil {
 		return wrapJXRError("RowEncoder.WriteRow", ErrClosed)
@@ -407,7 +378,7 @@ func (e *RowEncoder) WriteRow(ctx context.Context, src *Raster) error {
 
 // WriteRowNRGBA 将单行八位非预乘RGBA扫描行零分配推入八位或十六位非预乘RGB流式编码器
 // 入参: ctx Context，nil采用Background, src 源八位RGBA字节缓冲
-// 返回: error 参数、格式、状态、预算、精度、取消或写入错误
+// 返回: error 参数、格式、状态、精度、取消或写入错误
 func (e *RowEncoder) WriteRowNRGBA(ctx context.Context, src []byte) error {
 	return e.writeRowFast(ctx, "RowEncoder.WriteRowNRGBA", func(row *Raster) error {
 		return row.writeRowRGBABytes(0, src, false)
@@ -416,7 +387,7 @@ func (e *RowEncoder) WriteRowNRGBA(ctx context.Context, src []byte) error {
 
 // WriteRowNRGBA64 将单行大端十六位非预乘RGBA扫描行零分配推入十六位非预乘RGB流式编码器
 // 入参: ctx Context，nil采用Background, src 源大端十六位RGBA字节缓冲
-// 返回: error 参数、格式、状态、预算、精度、取消或写入错误
+// 返回: error 参数、格式、状态、精度、取消或写入错误
 func (e *RowEncoder) WriteRowNRGBA64(ctx context.Context, src []byte) error {
 	return e.writeRowFast(ctx, "RowEncoder.WriteRowNRGBA64", func(row *Raster) error {
 		return row.writeRowRGBA64Bytes(0, src, false)
@@ -425,7 +396,7 @@ func (e *RowEncoder) WriteRowNRGBA64(ctx context.Context, src []byte) error {
 
 // WriteRowGray 将单行八位灰度扫描行零分配推入八位或十六位无Alpha灰度流式编码器
 // 入参: ctx Context，nil采用Background, src 源八位灰度字节缓冲
-// 返回: error 参数、格式、状态、预算、精度、取消或写入错误
+// 返回: error 参数、格式、状态、精度、取消或写入错误
 func (e *RowEncoder) WriteRowGray(ctx context.Context, src []byte) error {
 	return e.writeRowFast(ctx, "RowEncoder.WriteRowGray", func(row *Raster) error {
 		return row.writeRowGray(0, src)
@@ -434,7 +405,7 @@ func (e *RowEncoder) WriteRowGray(ctx context.Context, src []byte) error {
 
 // WriteRowGray16 将单行大端十六位灰度扫描行零分配推入十六位无Alpha灰度流式编码器
 // 入参: ctx Context，nil采用Background, src 源大端十六位灰度字节缓冲
-// 返回: error 参数、格式、状态、预算、精度、取消或写入错误
+// 返回: error 参数、格式、状态、精度、取消或写入错误
 func (e *RowEncoder) WriteRowGray16(ctx context.Context, src []byte) error {
 	return e.writeRowFast(ctx, "RowEncoder.WriteRowGray16", func(row *Raster) error {
 		return row.writeRowGray16(0, src)
@@ -443,7 +414,7 @@ func (e *RowEncoder) WriteRowGray16(ctx context.Context, src []byte) error {
 
 // WriteRowCMYK 将单行八位CMYK扫描行零分配推入八位或十六位非预乘CMYK流式编码器
 // 入参: ctx Context，nil采用Background, src 源八位CMYK字节缓冲
-// 返回: error 参数、格式、状态、预算、精度、取消或写入错误
+// 返回: error 参数、格式、状态、精度、取消或写入错误
 func (e *RowEncoder) WriteRowCMYK(ctx context.Context, src []byte) error {
 	return e.writeRowFast(ctx, "RowEncoder.WriteRowCMYK", func(row *Raster) error {
 		return row.writeRowCMYK(0, src, nil)
@@ -452,7 +423,7 @@ func (e *RowEncoder) WriteRowCMYK(ctx context.Context, src []byte) error {
 
 // WriteRowCMYKAlpha 将单行八位CMYK及可选独立八位Alpha扫描行零分配推入八位或十六位非预乘CMYK流式编码器
 // 入参: ctx Context，nil采用Background, cmyk 源八位CMYK字节缓冲, alpha 可选源八位Alpha字节缓冲
-// 返回: error 参数、格式、状态、预算、精度、取消或写入错误
+// 返回: error 参数、格式、状态、精度、取消或写入错误
 func (e *RowEncoder) WriteRowCMYKAlpha(ctx context.Context, cmyk, alpha []byte) error {
 	return e.writeRowFast(ctx, "RowEncoder.WriteRowCMYKAlpha", func(row *Raster) error {
 		return row.writeRowCMYK(0, cmyk, alpha)
@@ -461,7 +432,7 @@ func (e *RowEncoder) WriteRowCMYKAlpha(ctx context.Context, cmyk, alpha []byte) 
 
 // WriteRowRGB 将单行紧凑二十四位八位RGB扫描行零分配推入八位或十六位非预乘RGB流式编码器
 // 入参: ctx Context，nil采用Background, src 源紧凑八位RGB字节缓冲
-// 返回: error 参数、格式、状态、预算、精度、取消或写入错误
+// 返回: error 参数、格式、状态、精度、取消或写入错误
 func (e *RowEncoder) WriteRowRGB(ctx context.Context, src []byte) error {
 	return e.writeRowFast(ctx, "RowEncoder.WriteRowRGB", func(row *Raster) error {
 		return row.writeRowRGB(0, src)
@@ -470,7 +441,7 @@ func (e *RowEncoder) WriteRowRGB(ctx context.Context, src []byte) error {
 
 // WriteRowRGBA 将单行八位预乘RGBA扫描行零分配推入八位或十六位预乘RGB流式编码器
 // 入参: ctx Context，nil采用Background, src 源八位预乘RGBA字节缓冲
-// 返回: error 参数、格式、状态、预算、精度、取消或写入错误
+// 返回: error 参数、格式、状态、精度、取消或写入错误
 func (e *RowEncoder) WriteRowRGBA(ctx context.Context, src []byte) error {
 	return e.writeRowFast(ctx, "RowEncoder.WriteRowRGBA", func(row *Raster) error {
 		return row.writeRowRGBABytes(0, src, true)
@@ -479,7 +450,7 @@ func (e *RowEncoder) WriteRowRGBA(ctx context.Context, src []byte) error {
 
 // WriteRowRGBA64 将单行大端十六位预乘RGBA扫描行零分配推入十六位预乘RGB流式编码器
 // 入参: ctx Context，nil采用Background, src 源大端十六位预乘RGBA字节缓冲
-// 返回: error 参数、格式、状态、预算、精度、取消或写入错误
+// 返回: error 参数、格式、状态、精度、取消或写入错误
 func (e *RowEncoder) WriteRowRGBA64(ctx context.Context, src []byte) error {
 	return e.writeRowFast(ctx, "RowEncoder.WriteRowRGBA64", func(row *Raster) error {
 		return row.writeRowRGBA64Bytes(0, src, true)
@@ -488,7 +459,7 @@ func (e *RowEncoder) WriteRowRGBA64(ctx context.Context, src []byte) error {
 
 // WriteRowBlackWhite 将单行高位优先一位打包黑白扫描行零分配推入原生一位黑白流式编码器
 // 入参: ctx Context，nil采用Background, src 源一位打包字节缓冲
-// 返回: error 参数、格式、状态、预算、精度、取消或写入错误
+// 返回: error 参数、格式、状态、精度、取消或写入错误
 func (e *RowEncoder) WriteRowBlackWhite(ctx context.Context, src []byte) error {
 	return e.writeRowFast(ctx, "RowEncoder.WriteRowBlackWhite", func(row *Raster) error {
 		return row.writeRowBlackWhite(0, src)
@@ -497,7 +468,7 @@ func (e *RowEncoder) WriteRowBlackWhite(ctx context.Context, src []byte) error {
 
 // WriteRowCMYK16 将单行大端十六位CMYK扫描行零分配推入十六位非预乘CMYK流式编码器
 // 入参: ctx Context，nil采用Background, src 源大端十六位CMYK字节缓冲
-// 返回: error 参数、格式、状态、预算、精度、取消或写入错误
+// 返回: error 参数、格式、状态、精度、取消或写入错误
 func (e *RowEncoder) WriteRowCMYK16(ctx context.Context, src []byte) error {
 	return e.writeRowFast(ctx, "RowEncoder.WriteRowCMYK16", func(row *Raster) error {
 		return row.writeRowCMYK16(0, src, nil)
@@ -506,7 +477,7 @@ func (e *RowEncoder) WriteRowCMYK16(ctx context.Context, src []byte) error {
 
 // WriteRowCMYK16Alpha 将单行大端十六位CMYK及可选独立大端十六位Alpha扫描行零分配推入十六位非预乘CMYK流式编码器
 // 入参: ctx Context，nil采用Background, cmyk 源大端十六位CMYK字节缓冲, alpha 可选源大端十六位Alpha字节缓冲
-// 返回: error 参数、格式、状态、预算、精度、取消或写入错误
+// 返回: error 参数、格式、状态、精度、取消或写入错误
 func (e *RowEncoder) WriteRowCMYK16Alpha(ctx context.Context, cmyk, alpha []byte) error {
 	return e.writeRowFast(ctx, "RowEncoder.WriteRowCMYK16Alpha", func(row *Raster) error {
 		return row.writeRowCMYK16(0, cmyk, alpha)
@@ -514,14 +485,14 @@ func (e *RowEncoder) WriteRowCMYK16Alpha(ctx context.Context, cmyk, alpha []byte
 }
 
 // Close 完成剩余分块编码、索引回填、顺序输出拷贝并释放全部内部缓冲，重复调用幂等安全
-// 返回: error 未写满行、编码、预算或写入错误
+// 返回: error 未写满行、编码或写入错误
 func (e *RowEncoder) Close() error {
 	return e.closeWithOp(context.Background(), "RowEncoder.Close")
 }
 
 // CloseContext 在Context取消约束下完成剩余分块编码、索引回填与顺序输出拷贝并释放内部缓冲，重复调用幂等安全
 // 入参: ctx Context，nil采用Background
-// 返回: error 未写满行、编码、预算、取消或写入错误
+// 返回: error 未写满行、编码、取消或写入错误
 func (e *RowEncoder) CloseContext(ctx context.Context) error {
 	if ctx == nil {
 		ctx = context.Background()
@@ -531,7 +502,7 @@ func (e *RowEncoder) CloseContext(ctx context.Context) error {
 
 // closeWithOp 共用关闭收尾流程并按公开入口操作名包装错误
 // 入参: ctx 已规范化Context, op 公开操作名
-// 返回: error 未写满行、编码、预算、取消或写入错误
+// 返回: error 未写满行、编码、取消或写入错误
 func (e *RowEncoder) closeWithOp(ctx context.Context, op string) error {
 	if e == nil {
 		return nil
@@ -549,27 +520,9 @@ func (e *RowEncoder) closeWithOp(ctx context.Context, op string) error {
 	return nil
 }
 
-// availableLimit 计算内存暂存当前允许达到的最大总容量，结合共享写缓冲预算防止超额
-// 返回: uint64 当前允许的最大总字节容量
-func (m *jxrMemWriteSeeker) availableLimit() uint64 {
-	limit := m.maxMemory
-	if m.budget != nil {
-		used := m.budget.used
-		if m.budget.shared != nil {
-			used = m.budget.shared.used.Load()
-		}
-		free := uint64(0)
-		if m.budget.limit > used {
-			free = m.budget.limit - used
-		}
-		limit = min(limit, jxrSaturatedAdd(uint64(cap(m.data)), free))
-	}
-	return limit
-}
-
-// Write 将字节写入有界内存暂存并检查Context、输出上限与共享内存上限
+// Write 将字节写入内存暂存并检查Context取消与地址溢出
 // 入参: p 待写入字节切片
-// 返回: int 实际写入字节数, error 取消或上限错误
+// 返回: int 实际写入字节数, error 取消或溢出错误
 func (m *jxrMemWriteSeeker) Write(p []byte) (int, error) {
 	if m.ctx != nil {
 		if err := m.ctx.Err(); err != nil {
@@ -577,18 +530,14 @@ func (m *jxrMemWriteSeeker) Write(p []byte) (int, error) {
 		}
 	}
 	if m.pos < 0 || uint64(len(p)) > math.MaxInt64-uint64(m.pos) {
-		return 0, fmt.Errorf("%w: sequential row stage position", ErrLimit)
+		return 0, fmt.Errorf("%w: sequential row stage position", ErrInvalid)
 	}
 	end := uint64(m.pos) + uint64(len(p))
-	if end > m.maxBytes {
-		return 0, &LimitError{Resource: "max output bytes", Limit: m.maxBytes, Required: end, Detail: "sequential row output stage"}
+	maxInt := uint64(^uint(0) >> 1)
+	if end > maxInt {
+		return 0, fmt.Errorf("%w: sequential row stage capacity", ErrInvalid)
 	}
 	if end > uint64(cap(m.data)) {
-		limit := m.availableLimit()
-		maxInt := uint64(^uint(0) >> 1)
-		if end > maxInt || end > limit {
-			return 0, &LimitError{Resource: "max memory bytes", Limit: limit, Required: end, Detail: "sequential row output stage memory"}
-		}
 		target := uint64(cap(m.data)) * 2
 		if target < 4096 {
 			target = 4096
@@ -596,23 +545,10 @@ func (m *jxrMemWriteSeeker) Write(p []byte) (int, error) {
 		if target < end {
 			target = end
 		}
-		target = min(target, limit, m.maxBytes, maxInt)
-		oldCap := uint64(cap(m.data))
-		if m.budget != nil && m.budget.shared != nil {
-			reqDelta := end - oldCap
-			desDelta := target - oldCap
-			grant, ok := m.budget.shared.tryAcquire(reqDelta, desDelta)
-			if !ok {
-				return 0, &LimitError{Resource: "max memory bytes", Limit: m.budget.shared.limit, Required: jxrSaturatedAdd(oldCap, reqDelta), Detail: "sequential row output stage memory"}
-			}
-			target = oldCap + grant
-		}
+		target = min(target, maxInt)
 		grown := make([]byte, len(m.data), int(target))
 		copy(grown, m.data)
 		m.data = grown
-		if m.budget != nil && m.budget.shared == nil {
-			m.budget.used += uint64(cap(m.data)) - oldCap
-		}
 	}
 	if int(end) > len(m.data) {
 		m.data = m.data[:int(end)]
@@ -622,7 +558,7 @@ func (m *jxrMemWriteSeeker) Write(p []byte) (int, error) {
 	return len(p), nil
 }
 
-// Seek 在已分配内存暂存范围内移动读写游标
+// Seek 在内存暂存范围内移动读写游标
 // 入参: offset 偏移量, whence 定位基准
 // 返回: int64 新偏移量, error 定位错误
 func (m *jxrMemWriteSeeker) Seek(offset int64, whence int) (int64, error) {
@@ -640,9 +576,8 @@ func (m *jxrMemWriteSeeker) Seek(offset int64, whence int) (int64, error) {
 		return 0, fmt.Errorf("%w: sequential row stage seek range", ErrInvalid)
 	}
 	next := base + offset
-	limit := m.availableLimit()
-	if uint64(next) > m.maxBytes || uint64(next) > limit {
-		return 0, &LimitError{Resource: "max memory bytes", Limit: min(m.maxBytes, limit), Required: uint64(next), Detail: "sequential row stage seek"}
+	if uint64(next) > uint64(^uint(0)>>1) {
+		return 0, fmt.Errorf("%w: sequential row stage seek capacity", ErrInvalid)
 	}
 	m.pos = next
 	return m.pos, nil
@@ -725,24 +660,21 @@ func (s *jxrOffsetReadWriteSeeker) Seek(offset int64, whence int) (int64, error)
 
 // initUncompressed 初始化无压缩模式的推式行编码器，非转置顺序流无需定位时直接向最终Writer写出以达成常量行内存
 // 入参: ctx 已规范化Context, origInfo 含容器元数据的原始描述, settings 已校验无压缩选项
-// 返回: error 格式、资源、取消或I/O错误
+// 返回: error 格式、取消或I/O错误
 func (e *RowEncoder) initUncompressed(ctx context.Context, origInfo Info, settings EncodeOptions) error {
-	info, retained, err := attachJXRTileMetadata(ctx, e.info, origInfo, settings)
+	info, err := attachJXRTileMetadata(ctx, e.info, origInfo, settings)
 	if err != nil {
 		return err
 	}
 	e.info = info
-	limits := settings.Limits.normalized()
-	maxBytes := min(settings.MaxOutputBytes, uint64(math.MaxUint32))
-	prefix, err := prepareJXRUncompressedPrefix(ctx, info, settings, maxBytes, limits.MaxMemoryBytes-retained)
+	prefix, err := prepareJXRUncompressedPrefix(ctx, info, settings, uint64(math.MaxUint32))
 	if err != nil {
 		return err
 	}
-	rowInfo, rowRasterWork, err := jxrRegionInfo(jxrStripContainerMetadata(info), image.Rect(0, 0, e.width, e.step))
+	rowInfo, err := jxrRegionInfo(jxrStripContainerMetadata(info), image.Rect(0, 0, e.width, e.step))
 	if err != nil {
 		return err
 	}
-	baseHeld := retained + uint64(cap(prefix.header))
 	e.uncLayout, e.uncTransform = prefix.layout, prefix.transform
 	e.uncMainStart, e.uncAlphaAt, e.uncTotal, e.uncPadMain = prefix.mainLocal, prefix.alphaLocal, prefix.totalLocal, prefix.padMain
 	if prefix.transform&4 != 0 {
@@ -754,14 +686,10 @@ func (e *RowEncoder) initUncompressed(ctx context.Context, origInfo Info, settin
 			return fmt.Errorf("%w: uncompressed row encoder output position", ErrInvalid)
 		}
 		e.uncHeader = prefix.header
-		rawTotal := prefix.layout.mainBytes + prefix.layout.alphaBytes
-		if rawTotal > uint64(^uint(0)>>1) {
-			return &LimitError{Resource: "max memory bytes", Limit: uint64(^uint(0) >> 1), Required: rawTotal, Detail: "uncompressed transposed payload capacity"}
+		if prefix.layout.mainBytes > uint64(^uint(0)>>1) || prefix.layout.alphaBytes > uint64(^uint(0)>>1) {
+			return fmt.Errorf("%w: uncompressed transposed payload capacity", ErrInvalid)
 		}
-		if _, ok := jxrWorkTotal(limits.MaxMemoryBytes, baseHeld, rowRasterWork, rawTotal); !ok {
-			return &LimitError{Resource: "max memory bytes", Limit: limits.MaxMemoryBytes, Required: jxrSaturatedAdd(baseHeld, jxrSaturatedAdd(rowRasterWork, rawTotal)), Detail: "uncompressed transposed row encoder memory"}
-		}
-		ring, err := newRasterContext(ctx, rowInfo, Limits{MaxPixels: limits.MaxPixels, MaxMemoryBytes: rowRasterWork})
+		ring, err := newRasterContext(ctx, rowInfo)
 		if err != nil {
 			return err
 		}
@@ -773,13 +701,8 @@ func (e *RowEncoder) initUncompressed(ctx context.Context, origInfo Info, settin
 		}
 		return ctx.Err()
 	}
-	bufWork := prefix.layout.rowBufferWork()
-	if bufWork > uint64(^uint(0)>>1) {
-		return &LimitError{Resource: "max memory bytes", Limit: uint64(^uint(0) >> 1), Required: bufWork, Detail: "uncompressed row encoder buffer capacity"}
-	}
-	held, ok := jxrWorkTotal(limits.MaxMemoryBytes, baseHeld, rowRasterWork, bufWork)
-	if !ok {
-		return &LimitError{Resource: "max memory bytes", Limit: limits.MaxMemoryBytes, Required: jxrSaturatedAdd(baseHeld, jxrSaturatedAdd(rowRasterWork, bufWork)), Detail: "uncompressed row encoder memory"}
+	if prefix.layout.rowBufferWork() > uint64(^uint(0)>>1) {
+		return fmt.Errorf("%w: uncompressed row encoder buffer capacity", ErrInvalid)
 	}
 	e.uncNeedSeek = prefix.layout.planar || prefix.layout.separateAlpha || prefix.transform&1 != 0
 	if e.memStage != nil && !e.uncNeedSeek {
@@ -795,14 +718,8 @@ func (e *RowEncoder) initUncompressed(ctx context.Context, origInfo Info, settin
 		if position != 0 {
 			return fmt.Errorf("%w: uncompressed row encoder output position", ErrInvalid)
 		}
-		if e.memStage != nil {
-			e.memStage.maxMemory = limits.MaxMemoryBytes - held
-			if prefix.totalLocal > e.memStage.maxMemory {
-				return &LimitError{Resource: "max memory bytes", Limit: e.memStage.maxMemory, Required: prefix.totalLocal, Detail: "sequential row output stage memory"}
-			}
-		}
 	}
-	ring, err := newRasterContext(ctx, rowInfo, Limits{MaxPixels: limits.MaxPixels, MaxMemoryBytes: rowRasterWork})
+	ring, err := newRasterContext(ctx, rowInfo)
 	if err != nil {
 		return err
 	}
@@ -833,15 +750,13 @@ func (e *RowEncoder) initUncompressed(ctx context.Context, origInfo Info, settin
 }
 
 // initCompressed 初始化压缩模式的推式行编码器，分配环形行缓存、码流前缀与可复用工作槽
-// 入参: ctx 已规范化Context, origInfo 含容器元数据的原始描述, formatInfo 像素格式, settings 已解析编码选项, metadata 固定描述额度
-// 返回: error 布局、预算、取消或I/O错误
-func (e *RowEncoder) initCompressed(ctx context.Context, origInfo Info, formatInfo jxrPixelFormat, settings EncodeOptions, metadata uint64) error {
-	limits := settings.Limits.normalized()
+// 入参: ctx 已规范化Context, origInfo 含容器元数据的原始描述, formatInfo 像素格式, settings 已解析编码选项
+// 返回: error 布局、取消或I/O错误
+func (e *RowEncoder) initCompressed(ctx context.Context, origInfo Info, formatInfo jxrPixelFormat, settings EncodeOptions) error {
 	cleanInfo := e.info
 	if settings.SeparateAlpha {
-		var held uint64
 		var err error
-		e.alphaStorage, held, err = makeJXRAlphaRowStorage(cleanInfo, settings.Scratch, limits.MaxMemoryBytes-metadata)
+		e.alphaStorage, err = makeJXRAlphaRowStorage(cleanInfo, settings.Scratch)
 		if err != nil {
 			return err
 		}
@@ -853,22 +768,16 @@ func (e *RowEncoder) initCompressed(ctx context.Context, origInfo Info, formatIn
 				return err
 			}
 		}
-		limits.MaxMemoryBytes -= held
 	}
 	ringHeight, err := jxrRingHeight(cleanInfo, formatInfo.color, settings)
 	if err != nil {
 		return err
 	}
-	cacheInfo, ringWork, err := jxrRegionInfo(cleanInfo, image.Rect(0, 0, e.width, ringHeight))
+	cacheInfo, err := jxrRegionInfo(cleanInfo, image.Rect(0, 0, e.width, ringHeight))
 	if err != nil {
 		return err
 	}
-	if ringWork >= limits.MaxMemoryBytes-metadata {
-		return &LimitError{Resource: "row ring storage", Limit: limits.MaxMemoryBytes, Required: jxrSaturatedAdd(metadata, jxrSaturatedAdd(ringWork, 1))}
-	}
-	limits.MaxMemoryBytes -= ringWork + metadata
-	settings.Limits = limits
-	info, retained, err := attachJXRTileMetadata(ctx, cleanInfo, origInfo, settings)
+	info, err := attachJXRTileMetadata(ctx, cleanInfo, origInfo, settings)
 	if err != nil {
 		return err
 	}
@@ -877,12 +786,12 @@ func (e *RowEncoder) initCompressed(ctx context.Context, origInfo Info, formatIn
 	var streamOpts jxrStreamOutput
 	var codedInfo Info
 	if settings.SeparateAlpha {
-		input, err := makeJXRSeparateTileInput(ctx, info, settings, retained)
+		input, err := makeJXRSeparateTileInput(ctx, info, settings)
 		if err != nil {
 			return err
 		}
 		e.separateIn = input
-		header, offsets, err := makeJXRFilePrefixParts(ctx, input.file.info, &input.file.layout[0], &input.file.layout[1], input.file.maxPixels, min(input.file.maximum, uint64(math.MaxUint32)), input.file.prefixMemory)
+		header, offsets, err := makeJXRFilePrefixParts(ctx, input.file.info, &input.file.layout[0], &input.file.layout[1])
 		if err != nil {
 			return err
 		}
@@ -893,50 +802,35 @@ func (e *RowEncoder) initCompressed(ctx context.Context, origInfo Info, formatIn
 		if position != 0 {
 			return fmt.Errorf("%w: incremental separate alpha output position", ErrInvalid)
 		}
-		if uint64(len(header)) >= min(input.file.maximum, uint64(math.MaxUint32)) {
-			return &LimitError{Resource: "incremental separate alpha file capacity", Limit: min(input.file.maximum, uint64(math.MaxUint32)), Required: jxrSaturatedAdd(uint64(len(header)), 1)}
-		}
-		if e.memStage != nil {
-			e.memStage.maxMemory = input.file.prefixMemory
+		if uint64(len(header)) >= math.MaxUint32 {
+			return fmt.Errorf("%w: incremental separate alpha header offset overflow", ErrInvalid)
 		}
 		if err := writeEncoderOutput(ctx, e.stageWriter, header); err != nil {
 			return err
 		}
 		e.separateOff = offsets
 		e.mainStart = uint64(len(header))
-		e.fileMaxBytes = min(input.file.maximum, uint64(math.MaxUint32))
 		source = input.file.layout[0]
 		streamOpts = input.output[0]
-		streamOpts.maxBytes = e.fileMaxBytes - e.mainStart
 		streamOpts.rowOrder = true
 		codedInfo = input.info[0]
 	} else {
 		metadataRaster := Raster{info: info}
-		planSource, output, err := makeJXREncodingPlanRetained(ctx, &metadataRaster, &settings, retained)
+		planSource, output, err := makeJXREncodingPlanChecked(ctx, &metadataRaster, &settings)
 		if err != nil {
-			return jxrPlanLimitError(err, output.stream.maxMemory, retained)
+			return err
 		}
 		source = planSource
 		streamOpts = output.stream
 		streamOpts.rowOrder = true
 		codedInfo = info
 		if e.file {
-			settingsWork, err := streamOpts.tileWork(ctx, streamOpts.maxMemory)
+			header, sizeAt, err := makeJXRFilePrefix(ctx, info, &source)
 			if err != nil {
 				return err
 			}
-			working := source.headerWork() + settingsWork
-			if retained >= streamOpts.maxMemory || working >= streamOpts.maxMemory-retained {
-				return fmt.Errorf("%w: incremental file metadata memory", ErrLimit)
-			}
-			maxFileBytes := min(streamOpts.maxBytes, uint64(math.MaxUint32))
-			prefixMemory := streamOpts.maxMemory - retained - working
-			header, sizeAt, err := makeJXRFilePrefix(ctx, info, &source, streamOpts.maxPixels, maxFileBytes, prefixMemory)
-			if err != nil {
-				return err
-			}
-			if uint64(len(header)) >= maxFileBytes {
-				return fmt.Errorf("%w: incremental file codestream capacity", ErrLimit)
+			if uint64(len(header)) >= math.MaxUint32 {
+				return fmt.Errorf("%w: incremental file header offset overflow", ErrInvalid)
 			}
 			position, err := e.stageWriter.Seek(0, io.SeekCurrent)
 			if err != nil {
@@ -945,23 +839,17 @@ func (e *RowEncoder) initCompressed(ctx context.Context, origInfo Info, formatIn
 			if position != 0 {
 				return fmt.Errorf("%w: incremental file output position", ErrInvalid)
 			}
-			if e.memStage != nil {
-				e.memStage.maxMemory = prefixMemory
-			}
 			if err := writeEncoderOutput(ctx, e.stageWriter, header); err != nil {
 				return err
 			}
 			e.fileSizeAt = sizeAt
 			e.mainStart = uint64(len(header))
-			e.fileMaxBytes = maxFileBytes
-			streamOpts.maxBytes = maxFileBytes - e.mainStart
 		}
-		streamOpts.maxMemory -= retained
 	}
 	if err := e.initStreamState(ctx, codedInfo, &source, streamOpts); err != nil {
 		return err
 	}
-	ring, err := newRasterContext(ctx, cacheInfo, Limits{MaxPixels: uint64(cacheInfo.Bounds.Dx()) * uint64(cacheInfo.Bounds.Dy()), MaxMemoryBytes: ringWork})
+	ring, err := newRasterContext(ctx, cacheInfo)
 	if err != nil {
 		return err
 	}
@@ -978,15 +866,15 @@ func (e *RowEncoder) initRowView(info Info) {
 	e.rowStorage.planes = make([]imageComponents, len(info.Components))
 }
 
-// initStreamState 规划码流全部块的最大工作预算、写出码流头与占位索引并预分配复用的单块或并发工作槽
-// 入参: ctx Context, codedInfo 当前主码流原生描述, source 主码流头部, options 码流输出预算与参数
-// 返回: error 布局、预算、取消或I/O错误
+// initStreamState 规划码流全部块的工作区模板、写出码流头与占位索引并预分配复用的单块或并发工作槽
+// 入参: ctx Context, codedInfo 当前主码流原生描述, source 主码流头部, options 码流输出参数
+// 返回: error 布局、取消或I/O错误
 func (e *RowEncoder) initStreamState(ctx context.Context, codedInfo Info, source *jxrStream, options jxrStreamOutput) error {
-	streamPlan, err := planJXRHardTileStream(ctx, codedInfo, source, options.maxMemory)
+	streamPlan, err := planJXRHardTileStream(ctx, codedInfo, source)
 	if err != nil {
 		return err
 	}
-	ps, _, err := beginJXRPacketStream(ctx, e.stageWriter, source, options, streamPlan.retained+streamPlan.tileMax)
+	ps, err := beginJXRPacketStream(ctx, e.stageWriter, source, options)
 	if err != nil {
 		return err
 	}
@@ -994,30 +882,10 @@ func (e *RowEncoder) initStreamState(ctx context.Context, codedInfo Info, source
 	if source.header.transform&4 != 0 {
 		rowTiles = len(source.header.rows) - 1
 	}
-	freePacket := ps.budget.limit
-	if ps.budget.used < freePacket {
-		freePacket -= ps.budget.used
-	} else {
-		freePacket = 0
-	}
-	tilePacketBound := min(ps.maximum-ps.total, jxrSaturatedAdd(streamPlan.largest.rawWork, jxrSaturatedAdd(streamPlan.largest.rawWork/2, 8192)))
-	slots := jxrTileCoderSlots(options.workers, rowTiles, streamPlan.tileMax, tilePacketBound, freePacket, e.memStage != nil)
-	if slots > 1 {
-		ps.budget.limit -= uint64(slots-1) * streamPlan.tileMax
-		e.sharedBudget.limit = ps.budget.limit
-		if e.memStage != nil {
-			e.memStage.maxMemory = min(e.memStage.maxMemory, ps.budget.limit)
-		}
-	}
+	slots := resolveJXRWorkers(options.workers, rowTiles)
 	coders := make([]jxrTileCoder, slots)
 	for slot := range slots {
-		var budget *jxrWriteBudget
-		if slots == 1 {
-			budget = &ps.budget
-		} else {
-			coders[slot].budget = jxrWriteBudget{limit: ps.budget.limit, shared: &e.sharedBudget}
-		}
-		if err := coders[slot].init(ctx, codedInfo, &streamPlan, &ps.stream, &options, ps.maximum-ps.total, budget); err != nil {
+		if err := coders[slot].init(ctx, codedInfo, &streamPlan, &ps.stream, &options); err != nil {
 			for prev := range slot {
 				coders[prev].release()
 			}
@@ -1206,9 +1074,9 @@ func (e *RowEncoder) commitUncompressedRow(ctx context.Context) error {
 	return jxrWriteUncompressedRowStreamStep(ctx, dst, cleanInfo, e.rowStorage.planes, &e.uncLayout, e.uncRowBuf, e.uncAlphaBuf, e.uncTransform, e.pushed, e.step, e.uncMainStart, e.uncAlphaAt, e.uncNeedSeek)
 }
 
-// flushReadyTiles 按显示行序编码并写出全部所需显示行均已到达的分块，多列就绪且预算充足时按批并发编码并按序提交
+// flushReadyTiles 按显示行序编码并写出全部所需显示行均已到达的分块，多列就绪时按批并发编码并按序提交
 // 入参: ctx 已规范化Context
-// 返回: error 变换、编码、预算、取消或写入错误
+// 返回: error 变换、编码、取消或写入错误
 func (e *RowEncoder) flushReadyTiles(ctx context.Context) error {
 	codedInfo := e.info
 	if e.separate {
@@ -1240,26 +1108,9 @@ func (e *RowEncoder) flushReadyTiles(ctx context.Context) error {
 				return err
 			}
 		}
-		if slots > 1 && e.memStage != nil {
-			memCap := uint64(cap(e.memStage.data))
-			if memCap >= ps.budget.limit {
-				return &LimitError{Resource: "max memory bytes", Limit: ps.budget.limit, Required: jxrSaturatedAdd(memCap, 1), Detail: "sequential row output stage memory"}
-			}
-			sharedLimit := ps.budget.limit - memCap
-			if e.sharedBudget.used.Load() > sharedLimit {
-				for slot := range slots {
-					e.coders[slot].resetPackets(e.streamPlan.bands)
-				}
-			}
-			e.sharedBudget.limit = sharedLimit
-			for slot := range slots {
-				e.coders[slot].setPacketLimit(e.streamPlan.bands, sharedLimit)
-			}
-		}
-		packetMax := ps.maximum - ps.total
 		if len(batch) == 1 {
 			coder := &e.coders[0]
-			local, err := resizeJXRHardTile(ctx, codedInfo, batch[0].plan, e.streamPlan.largest.rawWork, coder.local)
+			local, err := resizeJXRHardTile(ctx, codedInfo, batch[0].plan, coder.local)
 			if err != nil {
 				return err
 			}
@@ -1267,13 +1118,13 @@ func (e *RowEncoder) flushReadyTiles(ctx context.Context) error {
 			if err := jxrProjectRingRegion(ctx, e.ring, local, batch[0].plan.region); err != nil {
 				return err
 			}
-			if err := coder.encodeLocal(ctx, &ps.stream, &ps.options, &e.streamPlan, batch[0].tile, &batch[0].plan, packetMax); err != nil {
+			if err := coder.encodeLocal(ctx, &ps.stream, &ps.options, &e.streamPlan, batch[0].tile, &batch[0].plan); err != nil {
 				return err
 			}
 		} else {
 			if err := runJXRWorkers(ctx, len(batch), len(batch), func(runCtx context.Context, i int) error {
 				coder := &e.coders[i]
-				local, err := resizeJXRHardTile(runCtx, codedInfo, batch[i].plan, e.streamPlan.largest.rawWork, coder.local)
+				local, err := resizeJXRHardTile(runCtx, codedInfo, batch[i].plan, coder.local)
 				if err != nil {
 					return err
 				}
@@ -1281,13 +1132,10 @@ func (e *RowEncoder) flushReadyTiles(ctx context.Context) error {
 				if err := jxrProjectRingRegion(runCtx, e.ring, local, batch[i].plan.region); err != nil {
 					return err
 				}
-				return coder.encodeLocal(runCtx, &ps.stream, &ps.options, &e.streamPlan, batch[i].tile, &batch[i].plan, packetMax)
+				return coder.encodeLocal(runCtx, &ps.stream, &ps.options, &e.streamPlan, batch[i].tile, &batch[i].plan)
 			}); err != nil {
 				return err
 			}
-		}
-		if slots > 1 && e.memStage != nil {
-			ps.budget.used = uint64(cap(e.memStage.data)) + e.sharedBudget.used.Load()
 		}
 		for i := range batch {
 			if err := ps.commitTile(ctx, e.stageWriter, batch[i].tile, &e.coders[i].packets); err != nil {
@@ -1364,7 +1212,7 @@ func (e *RowEncoder) finish(ctx context.Context) error {
 		if err != nil {
 			return err
 		}
-		if endPos < 0 || uint64(endPos) < e.mainStart || uint64(endPos)-e.mainStart > e.packetStream.options.maxBytes {
+		if endPos < 0 || uint64(endPos) < e.mainStart || uint64(endPos) > math.MaxUint32 {
 			return fmt.Errorf("%w: incremental file output extent", ErrInvalid)
 		}
 		if err := patchJXRFileSize(ctx, e.stageWriter, e.fileSizeAt, uint64(endPos)-e.mainStart, uint64(endPos)); err != nil {
@@ -1382,7 +1230,7 @@ func (e *RowEncoder) finishSeparateAlpha(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	if mainEnd < 0 || uint64(mainEnd) < e.mainStart || uint64(mainEnd) > e.fileMaxBytes {
+	if mainEnd < 0 || uint64(mainEnd) < e.mainStart || uint64(mainEnd) > math.MaxUint32 {
 		return fmt.Errorf("%w: incremental separate alpha main extent", ErrInvalid)
 	}
 	for index := range e.coders {
@@ -1390,12 +1238,11 @@ func (e *RowEncoder) finishSeparateAlpha(ctx context.Context) error {
 	}
 	e.coders = nil
 	e.packetStream = nil
-	e.sharedBudget = jxrSharedWriteBudget{}
 	mainSize := uint64(mainEnd) - e.mainStart
 	cursor := uint64(mainEnd)
 	if cursor&1 != 0 {
-		if cursor == e.fileMaxBytes {
-			return &LimitError{Resource: "incremental separate alpha alignment", Limit: e.fileMaxBytes, Required: jxrSaturatedAdd(cursor, 1)}
+		if cursor == math.MaxUint32 {
+			return fmt.Errorf("%w: incremental separate alpha alignment overflow", ErrInvalid)
 		}
 		if err := writeEncoderOutput(ctx, e.stageWriter, []byte{0}); err != nil {
 			return err
@@ -1403,8 +1250,8 @@ func (e *RowEncoder) finishSeparateAlpha(ctx context.Context) error {
 		cursor++
 	}
 	alphaStart := cursor
-	if alphaStart >= e.fileMaxBytes {
-		return &LimitError{Resource: "incremental separate alpha stream capacity", Limit: e.fileMaxBytes, Required: jxrSaturatedAdd(alphaStart, 1)}
+	if alphaStart >= math.MaxUint32 {
+		return fmt.Errorf("%w: incremental separate alpha offset overflow", ErrInvalid)
 	}
 	if e.alphaStorage.position != e.alphaStorage.length {
 		return fmt.Errorf("%w: incomplete row alpha scratch", ErrInvalid)
@@ -1426,16 +1273,7 @@ func (e *RowEncoder) finishSeparateAlpha(ctx context.Context) error {
 		},
 	}
 	selected := e.separateIn.output[1]
-	selected.maxBytes, selected.rowOrder = e.fileMaxBytes-alphaStart, true
-	if e.memStage != nil {
-		e.memStage.budget = nil
-		memCap := uint64(cap(e.memStage.data))
-		if memCap >= selected.maxMemory {
-			return &LimitError{Resource: "max memory bytes", Limit: selected.maxMemory, Required: jxrSaturatedAdd(memCap, 1), Detail: "sequential separate alpha output stage memory"}
-		}
-		e.memStage.maxMemory = selected.maxMemory
-		selected.maxMemory -= memCap
-	}
+	selected.rowOrder = true
 	if err := encodeJXRProjectedTilesTo(ctx, e.stageWriter, e.separateIn.file.info, e.separateIn.info[1], &e.separateIn.file.layout[1], selected, alphaSource.load, true); err != nil {
 		return err
 	}
@@ -1443,7 +1281,7 @@ func (e *RowEncoder) finishSeparateAlpha(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	if alphaEnd < 0 || uint64(alphaEnd) < alphaStart || uint64(alphaEnd) > e.fileMaxBytes {
+	if alphaEnd < 0 || uint64(alphaEnd) < alphaStart || uint64(alphaEnd) > math.MaxUint32 {
 		return fmt.Errorf("%w: incremental separate alpha output extent", ErrInvalid)
 	}
 	return patchJXRSeparateAlphaFields(ctx, e.stageWriter, 0, e.separateOff, mainSize, alphaStart, uint64(alphaEnd)-alphaStart, uint64(alphaEnd))
@@ -1501,7 +1339,6 @@ func (e *RowEncoder) release() {
 		e.coders[index].release()
 	}
 	e.coders = nil
-	e.sharedBudget = jxrSharedWriteBudget{}
 	e.uncHeader = nil
 	e.uncRowBuf = nil
 	e.uncAlphaBuf = nil
